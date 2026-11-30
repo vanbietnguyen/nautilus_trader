@@ -4951,6 +4951,48 @@ mod quotes_sessions {
         assert_eq!(fixture.engine.request_pipeline_count(), 0);
     }
 
+    /// Twenty-five thousand quotes and as many trades, one after the other, every trade with an
+    /// aggressor, read page by page with `quotes_at = "unsided_trades"`: the requester gets the
+    /// trades in runs cut at the run cap and only the last quote, at its place before the last
+    /// trade, under one identity, and one terminal.
+    #[rstest]
+    fn test_quotes_at_unsided_trades_sends_the_trades_and_only_the_last_quote_of_sided_prints(
+        audusd_sim: CurrencyPair,
+        stub_msgbus: Rc<RefCell<MessageBus>>,
+        client_id: ClientId,
+        venue: Venue,
+    ) {
+        let _ = stub_msgbus;
+        let instrument_id = audusd_sim.id;
+        let rows = 25_000;
+        let mut fixture = Fixture::new(
+            vec![audusd_sim],
+            client_id,
+            venue,
+            feed(every(T0, 2, rows)),
+            feed(every(T0 + 1, 2, rows)),
+        );
+
+        let (request_id, tapped) =
+            fixture.request(instrument_id, json!({"quotes_at": "unsided_trades"}));
+
+        let trades = every(T0 + 1, 2, rows);
+        let expected = vec![
+            trades_of(&trades[..RUN_CAP]),
+            trades_of(&trades[RUN_CAP..2 * RUN_CAP]),
+            trades_of(&trades[2 * RUN_CAP..trades.len() - 1]),
+            quotes_of(&[T0 + 2 * (rows - 1)]),
+            trades_of(&trades[trades.len() - 1..]),
+            Sent::End(None),
+        ];
+        let tapped = tapped.borrow();
+        assert_eq!(tapped.sent, expected);
+        assert_eq!(tapped.identities.len(), 1);
+        assert_eq!(tapped.identities[0].correlation_id, request_id);
+        assert_eq!(fixture.counts.dropped(), 2);
+        assert_eq!(fixture.engine.request_pipeline_count(), 0);
+    }
+
     /// A quote page that ends at stamp 9 and a next one starting at 10, the trades holding a
     /// trade at 10: the quote at 10 goes out before the trade at 10.
     #[rstest]

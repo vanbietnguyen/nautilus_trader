@@ -3163,6 +3163,23 @@ pub trait DataActor {
     /// `skip_catalog_data` params; no catalog is registered, or the engine is built without
     /// `streaming`; or it names more than one instrument.
     ///
+    /// With `params["quotes_at"] = "unsided_trades"` as well, the answer keeps only the quotes a
+    /// reader of its unsided trades needs: for each trade without an aggressor (`NoAggressor`),
+    /// its instrument's last quote before it in the merged order (a quote at the trade's own
+    /// stamp included), once however many such trades follow that quote; and each instrument's
+    /// last quote of the answer. So a handler that reads the last quote it was given when such a
+    /// trade arrives reads the quote it reads without the parameter, and ends holding the same
+    /// last quote. Every trade is given as without it, in the same order; each quote kept goes
+    /// out at its place among them, so a run of trades is split only where one sits (or where a
+    /// part reaches its row count). A quote whose place falls in a part already sent goes out
+    /// before the next. The quotes left out also go to no cache and no aggregator. The engine
+    /// refuses such a request before dispatching anything, with one terminal envelope naming
+    /// the reason, when: the value is not `"unsided_trades"`; the request is not a trades
+    /// request that sets `quotes`; a bar type in its `bar_types` is not priced from `LAST`
+    /// (its builder reads every quote); or it has no `start` (its bar clock would start at the
+    /// answer's first record, which may be a quote it leaves out). Without the parameter every
+    /// quote is given.
+    ///
     /// Coverage is the catalog's file intervals, not the rows they hold. Each part of the window
     /// the catalog's trade files or its quote files do not cover is asked of the request's
     /// client for both feeds, a trades request and a quotes request over that part; their rows

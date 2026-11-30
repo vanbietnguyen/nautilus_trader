@@ -42,6 +42,10 @@ pub(super) const INTERLEAVE: &str = "interleave";
 pub(super) const FILTER_EXPR: &str = "filter_expr";
 const QUOTES: &str = "quotes";
 pub(super) const QUOTES_REFUSED: &str = "Cannot answer the quotes of a `quotes` request";
+const QUOTES_AT: &str = "quotes_at";
+const UNSIDED_TRADES: &str = "unsided_trades";
+pub(super) const QUOTES_AT_REFUSED: &str =
+    "Cannot keep only the quotes a `quotes_at` request reads";
 pub(super) const INTERLEAVE_REFUSED: &str = "Cannot answer an `interleave` request in live order";
 
 #[derive(Debug, Clone)]
@@ -366,6 +370,81 @@ pub(super) fn carries_quotes(req: &RequestCommand) -> bool {
         && request_params(req)
             .and_then(|params| params.get(QUOTES))
             .is_some_and(|value| value.as_bool() != Some(false))
+}
+
+/// Which quotes of a `quotes` request's merged answer are sent (its `quotes_at` param, see
+/// [`admit_quotes_at`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum QuotesAt {
+    /// Every quote (without the param).
+    Every,
+    /// Only the quote in force at each trade without an aggressor, and each instrument's last.
+    UnsidedTrades,
+}
+
+/// Returns which quotes the merged answer of `req`, an admitted `quotes` request, sends.
+pub(super) fn quotes_at(req: Option<&RequestCommand>) -> QuotesAt {
+    let value = req
+        .and_then(request_params)
+        .and_then(|params| params.get(QUOTES_AT));
+
+    match value.and_then(Value::as_str) {
+        Some(UNSIDED_TRADES) => QuotesAt::UnsidedTrades,
+        _ => QuotesAt::Every,
+    }
+}
+
+/// Admits a request that sets `quotes_at`, or refuses it with a reason naming the first shape
+/// whose quotes cannot be left out. Without the param the request is admitted at once, unread.
+///
+/// # Errors
+///
+/// Returns an error if the request sets `quotes_at` and:
+/// - The value is not `"unsided_trades"`.
+/// - It is not a trades request that sets `quotes` (no merged answer to keep quotes of).
+/// - A bar type in its `bar_types` is not priced from `LAST` (its builder reads every quote).
+///   The error names the first. A `bar_types` that does not parse is admitted here and fails
+///   later with the error it gets without the param.
+/// - It has no `start`: its bar clock would start at the answer's first record, which may be a
+///   quote the request leaves out, so its bars could differ from the whole answer's.
+pub(super) fn admit_quotes_at(req: &RequestCommand) -> anyhow::Result<()> {
+    let params = request_params(req);
+    let Some(value) = params.and_then(|params| params.get(QUOTES_AT)) else {
+        return Ok(());
+    };
+
+    if value.as_str() != Some(UNSIDED_TRADES) {
+        anyhow::bail!(
+            "{QUOTES_AT_REFUSED}: `quotes_at` must be \"{UNSIDED_TRADES}\", received {value}"
+        );
+    }
+
+    if !carries_quotes(req) {
+        anyhow::bail!(
+            "{QUOTES_AT_REFUSED}: only a trades request that sets `quotes` can set `quotes_at`"
+        );
+    }
+
+    if let Ok(Some(state)) = request_bar_aggregation_from_params(params)
+        && let Some(bar_type) = state
+            .bar_types
+            .iter()
+            .find(|bar_type| bar_type.spec().price_type != PriceType::Last)
+    {
+        anyhow::bail!(
+            "{QUOTES_AT_REFUSED}: its bar type {bar_type} is not priced from `LAST`, so its \
+             builder reads every quote"
+        );
+    }
+
+    if matches!(req, RequestCommand::Trades(cmd) if cmd.start.is_none()) {
+        anyhow::bail!(
+            "{QUOTES_AT_REFUSED}: it has no `start`, so its bar clock would start at the \
+             answer's first record, which may be a quote it leaves out"
+        );
+    }
+
+    Ok(())
 }
 
 /// Returns the failure reason of a request that builds bars when no source covers `[start, end]`

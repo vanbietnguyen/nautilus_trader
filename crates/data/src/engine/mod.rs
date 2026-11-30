@@ -140,9 +140,9 @@ use option_chain::{
 use requests::QUOTES_REFUSED;
 use requests::{
     ContinuousFutureRequest, ContinuousFutureRequestState, ContinuousFutureSegment,
-    ContinuousFutureSource, RequestBarAggregation, carries_quotes,
+    ContinuousFutureSource, RequestBarAggregation, admit_quotes_at, carries_quotes,
     continuous_future_request_from_bars, continuous_future_subscription_from_bars,
-    has_continuous_future_params, request_bar_aggregation_from_params, request_params,
+    has_continuous_future_params, quotes_at, request_bar_aggregation_from_params, request_params,
     response_params, sets_quotes,
 };
 use responses::{
@@ -1653,6 +1653,8 @@ impl DataEngine {
         self.validate_catalog_update(&req)?;
         // An `interleave` request is admitted on its whole route before any of it runs
         self.admit_interleave(&req)?;
+        // So is a request that sets `quotes_at`
+        admit_quotes_at(&req)?;
 
         // A `quotes` request is admitted on its whole route and plan before any of it runs
         if carries_quotes(&req) {
@@ -2465,7 +2467,10 @@ impl DataEngine {
     /// runs of trades (plus, when interleaving, the splits and the bars): about twice the runs
     /// of trades, so a window whose quotes and trades alternate tick by tick sends about two
     /// parts per trade. A run is cut at 10,000 rows as well, at the end of a stamp (see
-    /// [`quote_and_trade_runs`]), so a longer run of one type is several parts.
+    /// [`quote_and_trade_runs`]), so a longer run of one type is several parts. With
+    /// `quotes_at = "unsided_trades"` (admitted by `admit_quotes_at`) the merge sends only the
+    /// quotes the request's unsided trades read and each instrument's last, each at its place, so
+    /// the parts number about the runs of trades cut at 10,000 rows plus twice those quotes.
     ///
     /// Memory, per request (the parts are new buffers, not views of the answer): the catalog
     /// leg holds no rows of its window; each of its sessions holds the chunk it is read from
@@ -2523,6 +2528,7 @@ impl DataEngine {
             trades,
             quote_sources,
             trade_sources,
+            quotes_at(parent),
             |part| match part {
                 DataResponse::Quotes(run) => self.send_interleaved_quotes(trades, run),
                 part => {

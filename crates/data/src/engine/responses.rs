@@ -16,13 +16,16 @@
 use std::{iter::Fuse, ops::Range, sync::Arc};
 
 use nautilus_common::messages::data::{InstrumentsResponse, QuotesResponse, TradesResponse};
-use nautilus_model::data::{BatchView, DataBatch, QuoteTick, TradeTick};
+use nautilus_model::{
+    data::{BatchView, DataBatch, QuoteTick, TradeTick},
+    enums::AggressorSide,
+};
 
 use super::{
     BookDeltasResponse, BookType, CustomData, CustomDataResponse, Data, DataEngine, DataResponse,
     DataResponseEnvelope, Display, FromStr, HasTsInit, InstrumentAny, InstrumentId,
     NANOSECONDS_IN_DAY, OrderBook, OrderBookDeltas, RecordFlag, RequestCommand, UUID4, UnixNanos,
-    bar::trades_part, type_name,
+    bar::trades_part, requests::QuotesAt, type_name,
 };
 use crate::replay::{DataIterator, ReplayBatch, ReplayPoll, ReplaySource};
 
@@ -314,6 +317,9 @@ const MERGED_PART_ROWS: usize = 10_000;
 /// each run is sent as it is cut, so no two parts are held at once. Each part carries the
 /// identity and window of `quotes` or `trades`, whose rows are not read.
 ///
+/// With `quotes_at` set to [`QuotesAt::UnsidedTrades`] only the quotes its unsided trades read
+/// are sent, and every trade as above (see [`cut_unsided_trade_runs`]).
+///
 /// # Errors
 ///
 /// Returns an error if a source cannot be admitted or the replay iterator fails; the parts sent
@@ -323,6 +329,7 @@ pub(super) fn quote_and_trade_runs(
     trades: &TradesResponse,
     quote_sources: Vec<Box<dyn ReplaySource>>,
     trade_sources: Vec<Box<dyn ReplaySource>>,
+    quotes_at: QuotesAt,
     send: impl FnMut(DataResponse),
 ) -> anyhow::Result<TradesResponse> {
     let mut replay = DataIterator::new();
@@ -333,7 +340,10 @@ pub(super) fn quote_and_trade_runs(
         replay.add_source(&format!("{feed}-{slot}"), source, true)?;
     }
 
-    cut_quote_and_trade_runs(&mut replay, quotes, trades, send)
+    match quotes_at {
+        QuotesAt::Every => cut_quote_and_trade_runs(&mut replay, quotes, trades, send),
+        QuotesAt::UnsidedTrades => cut_unsided_trade_runs(&mut replay, quotes, trades, send),
+    }
 }
 
 /// Takes the rows out of the quotes and trades legs of a merged answer, in leg order, each leg's
@@ -523,6 +533,123 @@ fn cut_quote_and_trade_runs(
     Ok(trades_part(trades, trade_run.take()))
 }
 
+/// Cuts the runs of a merged answer that keeps only the quotes its trades without an aggressor
+/// read (`quotes_at = "unsided_trades"`). Every trade is sent as [`cut_quote_and_trade_runs`]
+/// sends it, in its order. A quote is held instead, with its place among the trades, each
+/// instrument's latest replacing the one before, and sent only:
+/// - when a trade of its instrument without an aggressor (`NoAggressor`) comes after it, so it is
+///   the instrument's last quote that trade's reader was handed, as in the whole answer; once,
+///   however many such trades come before the instrument's next quote;
+/// - at the end of the answer, when it is the instrument's last quote and was not sent above.
+///
+/// A held quote goes out at its place: after the trades before it, before the trades after it.
+/// Where the trades around that place have already been sent, as part of a run cut at 10,000
+/// rows or before another instrument's kept quote, it goes out before the open run, after trades
+/// stamped later than it. The last quotes held at one place go out as one part, in the merge's
+/// order (by `ts_init`, then instrument). A run of trades is cut only where a kept quote sits,
+/// or at 10,000 rows as above. Besides the open run it holds one quote and its place per
+/// instrument.
+fn cut_unsided_trade_runs(
+    replay: &mut DataIterator,
+    quotes: &QuotesResponse,
+    trades: &TradesResponse,
+    mut send: impl FnMut(DataResponse),
+) -> anyhow::Result<TradesResponse> {
+    let mut held: Vec<HeldQuote> = Vec::new();
+    let mut trade_run = OpenRun::new(|trade: &TradeTick| trade.instrument_id);
+
+    loop {
+        match replay.next()? {
+            ReplayPoll::Ready(Data::Quote(quote)) => {
+                let quote = HeldQuote {
+                    quote,
+                    at: trade_run.len(),
+                };
+                let instrument_id = quote.quote.instrument_id;
+
+                match held
+                    .iter_mut()
+                    .find(|held| held.instrument_id() == instrument_id)
+                {
+                    Some(held) => *held = quote,
+                    None => held.push(quote),
+                }
+            }
+            ReplayPoll::Ready(Data::Trade(trade)) => {
+                if trade.aggressor_side == AggressorSide::NoAggressor
+                    && let Some(index) = held
+                        .iter()
+                        .position(|held| held.instrument_id() == trade.instrument_id)
+                {
+                    let kept = held.swap_remove(index);
+                    send_trades_before(&mut trade_run, kept.at, &mut held, trades, &mut send);
+                    send(DataResponse::Quotes(quotes_part(quotes, vec![kept.quote])));
+                }
+
+                if let Some(run) = trade_run.push(trade) {
+                    send(DataResponse::Trades(trades_part(trades, run)));
+                    // The held quotes sat in the run sent, so before the trade that opens the next
+                    for held in &mut held {
+                        held.at = 0;
+                    }
+                }
+            }
+            ReplayPoll::Ready(other) => {
+                anyhow::bail!("The replay of quotes and trades yielded {other:?}")
+            }
+            ReplayPoll::Pending { .. } => {
+                anyhow::bail!("The replay of quotes and trades is pending on static input")
+            }
+            ReplayPoll::Complete => break,
+        }
+    }
+
+    // Each instrument's last quote, unless sent above, so its reader ends holding it
+    while let Some(at) = held.iter().map(|held| held.at).min() {
+        let (mut last, rest): (Vec<_>, Vec<_>) = held.into_iter().partition(|held| held.at == at);
+        held = rest;
+        send_trades_before(&mut trade_run, at, &mut held, trades, &mut send);
+        last.sort_by_key(|held| (held.quote.ts_init, held.quote.instrument_id));
+        let last = last.into_iter().map(|held| held.quote).collect();
+        send(DataResponse::Quotes(quotes_part(quotes, last)));
+    }
+
+    Ok(trades_part(trades, trade_run.take()))
+}
+
+/// A quote of a merged answer that keeps only the quotes its unsided trades read, held until it
+/// is sent or replaced: the latest of its instrument not yet sent.
+struct HeldQuote {
+    quote: QuoteTick,
+    /// Its place in the open run of trades: the count of the run's trades before it.
+    at: usize,
+}
+
+impl HeldQuote {
+    const fn instrument_id(&self) -> InstrumentId {
+        self.quote.instrument_id
+    }
+}
+
+// Sends the trades of the open run before `at` as one part, when there are any, and moves the
+// place of each quote still held by the trades sent
+fn send_trades_before(
+    trade_run: &mut OpenRun<TradeTick>,
+    at: usize,
+    held: &mut [HeldQuote],
+    trades: &TradesResponse,
+    send: &mut impl FnMut(DataResponse),
+) {
+    let before = trade_run.take_before(at);
+
+    if !before.is_empty() {
+        for held in held.iter_mut() {
+            held.at = held.at.saturating_sub(before.len());
+        }
+        send(DataResponse::Trades(trades_part(trades, before)));
+    }
+}
+
 /// The open run of one type of a merged answer: its rows, of which those from `group` on are the
 /// rows of its last stamp.
 struct OpenRun<T> {
@@ -563,6 +690,25 @@ impl<T: HasTsInit> OpenRun<T> {
         }
         self.rows.push(row);
         part
+    }
+
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// Takes the rows before `at`, the run's length when a row of the other type came (all of
+    /// them when `at` is the run's length); the rows after it stay the open run.
+    ///
+    /// The rows before `at` are stamped before that row and the rows after it at or after its
+    /// stamp (the merge's order, a quote before a trade at an equal stamp), so `at` ends a group:
+    /// it is the run's length or no later than the last stamp's group, never inside a group.
+    fn take_before(&mut self, at: usize) -> Vec<T> {
+        if at >= self.rows.len() {
+            return self.take();
+        }
+        let after = self.rows.split_off(at);
+        self.group = self.group.saturating_sub(at);
+        std::mem::replace(&mut self.rows, after)
     }
 
     /// Ends the last stamp's group and takes the run's rows, leaving it empty.
@@ -780,8 +926,29 @@ mod tests {
         Box::new(WindowSource::new(chunks(rows), None, None).unwrap())
     }
 
+    // An unsided trade of `instrument` at `ts`, its slot carried as its `ts_event`
+    fn unsided_of(instrument: &str, ts: u64, slot: u64) -> TradeTick {
+        let mut trade = trade(ts, slot);
+        trade.instrument_id = InstrumentId::from(instrument);
+        trade.aggressor_side = AggressorSide::NoAggressor;
+        trade
+    }
+
+    fn unsided(ts: u64, slot: u64) -> TradeTick {
+        unsided_of("AUD/USD.SIM", ts, slot)
+    }
+
     // Each part as its type and its rows' (stamp, slot), the last trades run included
     fn merged_parts(
+        quote_sources: Vec<Box<dyn ReplaySource>>,
+        trade_sources: Vec<Box<dyn ReplaySource>>,
+    ) -> Vec<(&'static str, Vec<(u64, u64)>)> {
+        merged_parts_at(QuotesAt::Every, quote_sources, trade_sources)
+    }
+
+    // The parts of `merged_parts` when the answer sends the quotes `quotes_at` keeps
+    fn merged_parts_at(
+        quotes_at: QuotesAt,
         quote_sources: Vec<Box<dyn ReplaySource>>,
         trade_sources: Vec<Box<dyn ReplaySource>>,
     ) -> Vec<(&'static str, Vec<(u64, u64)>)> {
@@ -814,23 +981,23 @@ mod tests {
         };
 
         let mut parts = Vec::new();
-        let last =
-            quote_and_trade_runs(
-                &quotes,
-                &trades,
-                quote_sources,
-                trade_sources,
-                |part| match part {
-                    DataResponse::Quotes(part) => {
-                        let rows = part.data.iter();
-                        let rows = rows.map(|row| (row.ts_init.as_u64(), row.ts_event.as_u64()));
-                        parts.push(("quotes", rows.collect()));
-                    }
-                    DataResponse::Trades(part) => parts.push(("trades", trade_rows(&part))),
-                    part => panic!("a quotes or trades part: {part:?}"),
-                },
-            )
-            .unwrap();
+        let last = quote_and_trade_runs(
+            &quotes,
+            &trades,
+            quote_sources,
+            trade_sources,
+            quotes_at,
+            |part| match part {
+                DataResponse::Quotes(part) => {
+                    let rows = part.data.iter();
+                    let rows = rows.map(|row| (row.ts_init.as_u64(), row.ts_event.as_u64()));
+                    parts.push(("quotes", rows.collect()));
+                }
+                DataResponse::Trades(part) => parts.push(("trades", trade_rows(&part))),
+                part => panic!("a quotes or trades part: {part:?}"),
+            },
+        )
+        .unwrap();
         parts.push(("trades", trade_rows(&last)));
         parts
     }
@@ -882,6 +1049,207 @@ mod tests {
                 ("trades", vec![(15, 3)]),
                 ("quotes", vec![(20, 2)]),
                 ("trades", vec![]),
+            ]
+        );
+    }
+
+    fn quote_rows(rows: Vec<QuoteTick>) -> Vec<Box<dyn ReplaySource>> {
+        vec![source(vec![DataBatch::Quote(rows.into())])]
+    }
+
+    fn trade_rows(rows: Vec<TradeTick>) -> Vec<Box<dyn ReplaySource>> {
+        vec![source(vec![DataBatch::Trade(rows.into())])]
+    }
+
+    // Quotes (slot 1) and trades (slot 2) alternating, with unsided trades right after a quote
+    // (4), several trades after its last quote (13) and at a quote's stamp (15)
+    fn alternating() -> (Vec<QuoteTick>, Vec<TradeTick>) {
+        let quotes = [1, 3, 5, 10, 15, 20].map(|ts| quote(ts, 1)).to_vec();
+        let trades = vec![
+            trade(2, 2),
+            unsided(4, 2),
+            trade(6, 2),
+            trade(11, 2),
+            trade(12, 2),
+            unsided(13, 2),
+            unsided(15, 2),
+            trade(21, 2),
+        ];
+        (quotes, trades)
+    }
+
+    #[rstest]
+    fn test_merged_answer_without_quotes_at_sends_every_quote() {
+        let (quotes, trades) = alternating();
+
+        let parts = merged_parts(quote_rows(quotes), trade_rows(trades));
+
+        assert_eq!(
+            parts,
+            [
+                ("quotes", vec![(1, 1)]),
+                ("trades", vec![(2, 2)]),
+                ("quotes", vec![(3, 1)]),
+                ("trades", vec![(4, 2)]),
+                ("quotes", vec![(5, 1)]),
+                ("trades", vec![(6, 2)]),
+                ("quotes", vec![(10, 1)]),
+                ("trades", vec![(11, 2), (12, 2), (13, 2)]),
+                ("quotes", vec![(15, 1)]),
+                ("trades", vec![(15, 2)]),
+                ("quotes", vec![(20, 1)]),
+                ("trades", vec![(21, 2)]),
+            ]
+        );
+    }
+
+    #[rstest]
+    fn test_merged_answer_at_unsided_trades_sends_the_quote_each_reads_and_every_trade() {
+        let (quotes, trades) = alternating();
+
+        let parts = merged_parts_at(
+            QuotesAt::UnsidedTrades,
+            quote_rows(quotes),
+            trade_rows(trades),
+        );
+
+        // The quote at 10 keeps its place before the trades at 11 and 12; the one at 20 is the
+        // last, sent at its place
+        assert_eq!(
+            parts,
+            [
+                ("trades", vec![(2, 2)]),
+                ("quotes", vec![(3, 1)]),
+                ("trades", vec![(4, 2), (6, 2)]),
+                ("quotes", vec![(10, 1)]),
+                ("trades", vec![(11, 2), (12, 2), (13, 2)]),
+                ("quotes", vec![(15, 1)]),
+                ("trades", vec![(15, 2)]),
+                ("quotes", vec![(20, 1)]),
+                ("trades", vec![(21, 2)]),
+            ]
+        );
+    }
+
+    #[rstest]
+    fn test_merged_answer_at_unsided_trades_sends_no_quote_for_one_with_none_before_it() {
+        let quotes = vec![quote(2, 1)];
+        let trades = vec![unsided(1, 2), trade(3, 2)];
+
+        let parts = merged_parts_at(
+            QuotesAt::UnsidedTrades,
+            quote_rows(quotes),
+            trade_rows(trades),
+        );
+
+        assert_eq!(
+            parts,
+            [
+                ("trades", vec![(1, 2)]),
+                ("quotes", vec![(2, 1)]),
+                ("trades", vec![(3, 2)]),
+            ]
+        );
+    }
+
+    #[rstest]
+    #[case::sent_for_an_unsided_trade(vec![1, 5], vec![("trades", vec![(2, 2)]), ("quotes", vec![(5, 1)]), ("trades", vec![(6, 2), (7, 2)])])]
+    #[case::after_the_last_trade(vec![1, 5, 9], vec![("trades", vec![(2, 2)]), ("quotes", vec![(5, 1)]), ("trades", vec![(6, 2), (7, 2)]), ("quotes", vec![(9, 1)]), ("trades", vec![])])]
+    fn test_merged_answer_at_unsided_trades_sends_the_last_quote_once_last(
+        #[case] stamps: Vec<u64>,
+        #[case] expected: Vec<(&'static str, Vec<(u64, u64)>)>,
+    ) {
+        let quotes = stamps.into_iter().map(|ts| quote(ts, 1)).collect();
+        let trades = vec![trade(2, 2), unsided(6, 2), unsided(7, 2)];
+
+        let parts = merged_parts_at(
+            QuotesAt::UnsidedTrades,
+            quote_rows(quotes),
+            trade_rows(trades),
+        );
+
+        assert_eq!(parts, expected);
+    }
+
+    #[rstest]
+    fn test_merged_answer_at_unsided_trades_sends_a_quote_whose_place_was_cut_before_the_open_run()
+    {
+        // The quote at 1, then 10,001 trades with an aggressor (the run is cut at 10,000, the
+        // quote's place among them), then an unsided trade at 20,000
+        let quotes = vec![quote(1, 1)];
+        let mut trades: Vec<_> = (2..=10_002).map(|ts| trade(ts, 2)).collect();
+        trades.push(unsided(20_000, 2));
+        let sent_order: Vec<_> = trades
+            .iter()
+            .map(|trade| (trade.ts_init.as_u64(), trade.ts_event.as_u64()))
+            .collect();
+
+        let parts = merged_parts_at(
+            QuotesAt::UnsidedTrades,
+            quote_rows(quotes),
+            trade_rows(trades),
+        );
+
+        // The reader of the unsided trade was handed exactly the quote at 1 last before it
+        let rows: Vec<_> = parts
+            .iter()
+            .flat_map(|(kind, rows)| rows.iter().map(move |row| (*kind, *row)))
+            .collect();
+        let unsided_at = rows
+            .iter()
+            .position(|row| *row == ("trades", (20_000, 2)))
+            .unwrap();
+        let last_quote = rows[..unsided_at]
+            .iter()
+            .rev()
+            .find(|(kind, _)| *kind == "quotes");
+        assert_eq!(last_quote, Some(&("quotes", (1, 1))));
+        // That quote is the only one sent, after the cut run, and no trade is reordered
+        let quote_parts: Vec<_> = parts.iter().filter(|(kind, _)| *kind == "quotes").collect();
+        assert_eq!(quote_parts, [&("quotes", vec![(1, 1)])]);
+        assert_eq!(parts[0].1.len(), MERGED_PART_ROWS);
+        assert_eq!(parts[1], ("quotes", vec![(1, 1)]));
+        let trades_sent: Vec<_> = rows
+            .iter()
+            .filter(|(kind, _)| *kind == "trades")
+            .map(|(_, row)| *row)
+            .collect();
+        assert_eq!(trades_sent, sent_order);
+    }
+
+    #[rstest]
+    fn test_merged_answer_at_unsided_trades_keeps_each_instruments_last_quote_apart() {
+        // AUD/USD in slot 1, EUR/USD in slot 3
+        let eur = |ts: u64| {
+            let mut quote = quote(ts, 3);
+            quote.instrument_id = InstrumentId::from("EUR/USD.SIM");
+            quote
+        };
+        let quotes = vec![quote(1, 1), eur(2), quote(4, 1), eur(7)];
+        let trades = vec![
+            unsided_of("EUR/USD.SIM", 3, 4),
+            trade(5, 2),
+            unsided(6, 2),
+            trade(8, 2),
+        ];
+
+        let parts = merged_parts_at(
+            QuotesAt::UnsidedTrades,
+            quote_rows(quotes),
+            trade_rows(trades),
+        );
+
+        // EUR/USD's trade at 3 reads its quote at 2, not AUD/USD's at 1; AUD/USD's at 6 reads
+        // its own at 4; EUR/USD's last, at 7, goes out at its place
+        assert_eq!(
+            parts,
+            [
+                ("quotes", vec![(2, 3)]),
+                ("trades", vec![(3, 4)]),
+                ("quotes", vec![(4, 1)]),
+                ("trades", vec![(5, 2), (6, 2)]),
+                ("quotes", vec![(7, 3)]),
+                ("trades", vec![(8, 2)]),
             ]
         );
     }
