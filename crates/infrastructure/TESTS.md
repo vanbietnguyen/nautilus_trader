@@ -9,7 +9,9 @@ All required services are defined in `.docker/docker-compose.yml`.
 The integration tests require the following services to be running:
 
 - PostgreSQL on `localhost:5432`
-- Redis on `localhost:6379`
+- Redis on the port `NAUTILUS_TEST_REDIS_PORT` names (for example a throwaway `valkey-server --port 6391
+  --save '' --appendonly no`). Without it every Redis test returns at once, so no test reaches a server
+  it was not pointed at.
 
 ### Service configuration
 

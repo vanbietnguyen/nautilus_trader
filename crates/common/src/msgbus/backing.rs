@@ -95,8 +95,8 @@ pub trait MessageBusBacking {
     /// Returns `true` if this backing publishes an entry of `topic` over Pub/Sub rather than
     /// writing it to a stream.
     ///
-    /// The bus asks it before the types filter, which keeps payload types off the stream only: a
-    /// filtered type on a topic routed to Pub/Sub is still published.
+    /// The bus asks it for a payload of a filtered type: the types filter keeps payload types off
+    /// the stream only, so a filtered type on a topic routed to Pub/Sub is still published.
     ///
     /// The default returns `false`: a backing without Pub/Sub routes writes every entry to its
     /// stream.
@@ -171,8 +171,8 @@ pub trait MessageBusExternalEgress {
     /// Returns `true` if the backing behind this egress publishes an entry of `topic` over
     /// Pub/Sub rather than writing it to a stream.
     ///
-    /// The bus asks it before the types filter, which keeps payload types off the stream only: a
-    /// filtered type on a topic routed to Pub/Sub is still published.
+    /// The bus asks it for a payload of a filtered type: the types filter keeps payload types off
+    /// the stream only, so a filtered type on a topic routed to Pub/Sub is still published.
     ///
     /// The default returns `false`: every entry goes to the stream and the types filter applies.
     fn routes_to_pubsub(&self, topic: Ustr) -> bool {

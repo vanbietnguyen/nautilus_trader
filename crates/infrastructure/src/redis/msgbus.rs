@@ -5698,12 +5698,40 @@ mod serial_tests {
 
     use super::*;
 
+    /// Names the port of the Redis these tests run against.
+    const TEST_REDIS_PORT_VAR: &str = "NAUTILUS_TEST_REDIS_PORT";
+
+    /// Returns the port of the test Redis from [`TEST_REDIS_PORT_VAR`], or `None` when it is
+    /// unset. No test falls back to a default port, so none reaches a server it was not pointed at.
+    fn test_redis_port() -> Option<u16> {
+        std::env::var(TEST_REDIS_PORT_VAR)
+            .ok()
+            .map(|port| port.parse().expect("the test Redis port is a number"))
+    }
+
+    /// Returns `true`, after saying so, when no test Redis is named: the test then returns at once.
+    fn skip_without_test_redis() -> bool {
+        let skip = test_redis_port().is_none();
+        if skip {
+            eprintln!("skipped: {TEST_REDIS_PORT_VAR} is unset");
+        }
+        skip
+    }
+
+    /// Returns the bus backing's config on the test Redis.
+    fn redis_config() -> RedisMessageBusConfig {
+        RedisMessageBusConfig {
+            port: Some(test_redis_port().expect("the test Redis is named")),
+            ..Default::default()
+        }
+    }
+
     #[fixture]
     async fn redis_connection() -> ConnectionManager {
         let config = RedisMessageBusConfig {
             connection_timeout: 1,
             number_of_retries: 0,
-            ..Default::default()
+            ..redis_config()
         };
         create_redis_connection(MSGBUS_STREAM, &config)
             .await
@@ -5732,6 +5760,10 @@ mod serial_tests {
     #[rstest]
     #[tokio::test(flavor = "multi_thread")]
     async fn test_stream_messages_terminate_signal(#[future] redis_connection: ConnectionManager) {
+        if skip_without_test_redis() {
+            return;
+        }
+
         let _con = redis_connection.await;
         let (tx, mut rx) = tokio::sync::mpsc::channel::<BusMessage>(100);
 
@@ -5749,14 +5781,9 @@ mod serial_tests {
 
         // Start the message streaming task
         let handle = tokio::spawn(async move {
-            stream_messages(
-                tx,
-                RedisMessageBusConfig::default(),
-                external_streams,
-                stream_signal_clone,
-            )
-            .await
-            .unwrap();
+            stream_messages(tx, redis_config(), external_streams, stream_signal_clone)
+                .await
+                .unwrap();
         });
 
         stream_signal.store(true, Ordering::Relaxed);
@@ -5772,6 +5799,10 @@ mod serial_tests {
     async fn test_stream_messages_when_receiver_closed(
         #[future] redis_connection: ConnectionManager,
     ) {
+        if skip_without_test_redis() {
+            return;
+        }
+
         let mut con = redis_connection.await;
         let (tx, mut rx) = tokio::sync::mpsc::channel::<BusMessage>(100);
 
@@ -5807,14 +5838,9 @@ mod serial_tests {
 
         // Start the message streaming task
         let handle = tokio::spawn(async move {
-            stream_messages(
-                tx,
-                RedisMessageBusConfig::default(),
-                external_streams,
-                stream_signal_clone,
-            )
-            .await
-            .unwrap();
+            stream_messages(tx, redis_config(), external_streams, stream_signal_clone)
+                .await
+                .unwrap();
         });
 
         // Shutdown and cleanup
@@ -5824,6 +5850,10 @@ mod serial_tests {
     #[rstest]
     #[tokio::test(flavor = "multi_thread")]
     async fn test_stream_messages(#[future] redis_connection: ConnectionManager) {
+        if skip_without_test_redis() {
+            return;
+        }
+
         let mut con = redis_connection.await;
         let (tx, mut rx) = tokio::sync::mpsc::channel::<BusMessage>(100);
 
@@ -5856,14 +5886,9 @@ mod serial_tests {
 
         // Start the message streaming task
         let handle = tokio::spawn(async move {
-            stream_messages(
-                tx,
-                RedisMessageBusConfig::default(),
-                external_streams,
-                stream_signal_clone,
-            )
-            .await
-            .unwrap();
+            stream_messages(tx, redis_config(), external_streams, stream_signal_clone)
+                .await
+                .unwrap();
         });
 
         // Receive and verify the message
@@ -5882,6 +5907,10 @@ mod serial_tests {
     async fn test_stream_messages_skips_preexisting_entries(
         #[future] redis_connection: ConnectionManager,
     ) {
+        if skip_without_test_redis() {
+            return;
+        }
+
         let mut con = redis_connection.await;
         let (tx, mut rx) = tokio::sync::mpsc::channel::<BusMessage>(100);
 
@@ -5901,14 +5930,9 @@ mod serial_tests {
             .unwrap();
 
         let handle = tokio::spawn(async move {
-            stream_messages(
-                tx,
-                RedisMessageBusConfig::default(),
-                external_streams,
-                stream_signal_clone,
-            )
-            .await
-            .unwrap();
+            stream_messages(tx, redis_config(), external_streams, stream_signal_clone)
+                .await
+                .unwrap();
         });
 
         let future_id = (get_atomic_clock_realtime().get_time_ms() + 1_000_000).to_string();
@@ -5956,7 +5980,7 @@ mod serial_tests {
         let handle = tokio::spawn(async move {
             stream_messages_from(
                 tx,
-                RedisMessageBusConfig::default(),
+                redis_config(),
                 external_streams,
                 start,
                 stream_signal_clone,
@@ -5998,6 +6022,10 @@ mod serial_tests {
     async fn test_stream_messages_from_beginning_replays_backlog_then_tails(
         #[future] redis_connection: ConnectionManager,
     ) {
+        if skip_without_test_redis() {
+            return;
+        }
+
         let mut con = redis_connection.await;
 
         let received = read_backlog_then_live(&mut con, StreamStart::Beginning).await;
@@ -6017,6 +6045,10 @@ mod serial_tests {
     async fn test_stream_messages_skips_malformed_entry(
         #[future] redis_connection: ConnectionManager,
     ) {
+        if skip_without_test_redis() {
+            return;
+        }
+
         let mut con = redis_connection.await;
         let (tx, mut rx) = tokio::sync::mpsc::channel::<BusMessage>(100);
 
@@ -6047,14 +6079,9 @@ mod serial_tests {
             .unwrap();
 
         let handle = tokio::spawn(async move {
-            stream_messages(
-                tx,
-                RedisMessageBusConfig::default(),
-                external_streams,
-                stream_signal_clone,
-            )
-            .await
-            .unwrap();
+            stream_messages(tx, redis_config(), external_streams, stream_signal_clone)
+                .await
+                .unwrap();
         });
 
         let msg = receive_bus_message(&mut rx, Duration::from_secs(2)).await;
@@ -6092,6 +6119,10 @@ mod serial_tests {
         #[future] redis_connection: ConnectionManager,
         #[case] payload_type: BusPayloadType,
     ) {
+        if skip_without_test_redis() {
+            return;
+        }
+
         let mut con = redis_connection.await;
         let (tx, rx) = publish_channel();
 
@@ -6106,15 +6137,9 @@ mod serial_tests {
 
         // Start the publish_messages task
         let handle = tokio::spawn(async move {
-            publish_messages(
-                rx,
-                trader_id,
-                instance_id,
-                config,
-                RedisMessageBusConfig::default(),
-            )
-            .await
-            .unwrap();
+            publish_messages(rx, trader_id, instance_id, config, redis_config())
+                .await
+                .unwrap();
         });
 
         // Send a test message
@@ -6165,6 +6190,10 @@ mod serial_tests {
     async fn test_publish_messages_applies_autotrim_maxlen(
         #[future] redis_connection: ConnectionManager,
     ) {
+        if skip_without_test_redis() {
+            return;
+        }
+
         let mut con = redis_connection.await;
         let (tx, rx) = publish_channel();
         let trader_id = TraderId::from("tester-001");
@@ -6180,15 +6209,9 @@ mod serial_tests {
         let stream_key = get_stream_key(trader_id, instance_id, &config);
 
         let handle = tokio::spawn(async move {
-            publish_messages(
-                rx,
-                trader_id,
-                instance_id,
-                config,
-                RedisMessageBusConfig::default(),
-            )
-            .await
-            .unwrap();
+            publish_messages(rx, trader_id, instance_id, config, redis_config())
+                .await
+                .unwrap();
         });
         let msg = BusMessage::with_str_topic(
             "test_topic",
@@ -6222,6 +6245,10 @@ mod serial_tests {
         #[future] redis_connection: ConnectionManager,
         #[case] buffer_interval_ms: Option<u32>,
     ) {
+        if skip_without_test_redis() {
+            return;
+        }
+
         let mut con = redis_connection.await;
         let proxy = RedisProxy::start().await;
         let (tx, rx) = publish_channel();
@@ -6285,6 +6312,10 @@ mod serial_tests {
         #[future] redis_connection: ConnectionManager,
         #[case] autotrim_mins: Option<u32>,
     ) {
+        if skip_without_test_redis() {
+            return;
+        }
+
         let mut con = redis_connection.await;
         let proxy = RedisProxy::start().await;
         let (tx, rx) = publish_channel();
@@ -6331,8 +6362,12 @@ mod serial_tests {
     async fn test_two_live_nodes_publish_and_ingest_external_redis_stream(
         #[future] redis_connection: ConnectionManager,
     ) {
+        if skip_without_test_redis() {
+            return;
+        }
+
         let _con = redis_connection.await;
-        let redis_config = RedisMessageBusConfig::default();
+        let redis_config = redis_config();
         let trader_a = TraderId::from("NODEA-001");
         let instance_a = UUID4::new();
         let node_a_msgbus = MessageBusConfig {
@@ -6489,6 +6524,10 @@ mod serial_tests {
     #[rstest]
     #[tokio::test(flavor = "multi_thread")]
     async fn test_stream_messages_multiple_streams(#[future] redis_connection: ConnectionManager) {
+        if skip_without_test_redis() {
+            return;
+        }
+
         let mut con = redis_connection.await;
         let (tx, mut rx) = tokio::sync::mpsc::channel::<BusMessage>(100);
 
@@ -6505,14 +6544,9 @@ mod serial_tests {
 
         // Start streaming task
         let handle = tokio::spawn(async move {
-            stream_messages(
-                tx,
-                RedisMessageBusConfig::default(),
-                external_streams,
-                stream_signal_clone,
-            )
-            .await
-            .unwrap();
+            stream_messages(tx, redis_config(), external_streams, stream_signal_clone)
+                .await
+                .unwrap();
         });
 
         // Publish to stream 1 at higher ID
@@ -6552,6 +6586,10 @@ mod serial_tests {
     async fn test_stream_messages_interleaved_at_different_rates(
         #[future] redis_connection: ConnectionManager,
     ) {
+        if skip_without_test_redis() {
+            return;
+        }
+
         let mut con = redis_connection.await;
         let (tx, mut rx) = tokio::sync::mpsc::channel::<BusMessage>(100);
 
@@ -6572,14 +6610,9 @@ mod serial_tests {
         let base_id = clock.get_time_ms() + 1_000_000;
 
         let handle = tokio::spawn(async move {
-            stream_messages(
-                tx,
-                RedisMessageBusConfig::default(),
-                external_streams,
-                stream_signal_clone,
-            )
-            .await
-            .unwrap();
+            stream_messages(tx, redis_config(), external_streams, stream_signal_clone)
+                .await
+                .unwrap();
         });
 
         // Stream 1 advances with high ID
@@ -6627,6 +6660,10 @@ mod serial_tests {
     #[rstest]
     #[tokio::test(flavor = "multi_thread")]
     async fn test_close() {
+        if skip_without_test_redis() {
+            return;
+        }
+
         let trader_id = TraderId::from("tester-001");
         let instance_id = UUID4::new();
         let config = MessageBusConfig {
@@ -6634,13 +6671,8 @@ mod serial_tests {
             ..Default::default()
         };
 
-        let mut db = RedisMessageBusBacking::new(
-            trader_id,
-            instance_id,
-            config,
-            RedisMessageBusConfig::default(),
-        )
-        .unwrap();
+        let mut db =
+            RedisMessageBusBacking::new(trader_id, instance_id, config, redis_config()).unwrap();
 
         // Close the message bus backing (test should not hang)
         MessageBusBacking::close(&mut db);
@@ -6767,7 +6799,7 @@ mod serial_tests {
             .collect()
     }
 
-    /// A loopback TCP proxy to the local Redis that can drop its connections and close new ones.
+    /// A loopback TCP proxy to the test Redis that can drop its connections and close new ones.
     struct RedisProxy {
         port: u16,
         accepting: Arc<AtomicBool>,
@@ -6777,6 +6809,7 @@ mod serial_tests {
 
     impl RedisProxy {
         async fn start() -> Self {
+            let upstream = test_redis_port().expect("the test Redis is named");
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let accepting = Arc::new(AtomicBool::new(true));
@@ -6801,7 +6834,7 @@ mod serial_tests {
 
                     tokio::spawn(async move {
                         if let Ok(mut outbound) =
-                            tokio::net::TcpStream::connect("127.0.0.1:6379").await
+                            tokio::net::TcpStream::connect(("127.0.0.1", upstream)).await
                         {
                             tokio::select! {
                                 _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}

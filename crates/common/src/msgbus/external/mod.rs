@@ -164,9 +164,10 @@ where
         }
 
         // The types filter keeps payload types off the stream; a topic routed to Pub/Sub never
-        // reaches the stream, so its route decides and the filter applies to stream topics only
-        if !external_egress.borrow().routes_to_pubsub(*topic)
-            && bus.types_filter().contains(&payload_type)
+        // reaches the stream, so its route decides and the filter applies to stream topics only.
+        // Only a filtered type pays for the route check
+        if bus.types_filter().contains(&payload_type)
+            && !external_egress.borrow().routes_to_pubsub(*topic)
         {
             return;
         }

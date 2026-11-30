@@ -28,3 +28,31 @@ mod position_flip;
 
 #[cfg(all(target_os = "linux", any(feature = "redis", feature = "postgres")))]
 mod position_reopen;
+
+/// Names the port of the Redis the Redis tests run against.
+#[cfg(all(feature = "redis", any(target_os = "linux", feature = "defi")))]
+const TEST_REDIS_PORT_VAR: &str = "NAUTILUS_TEST_REDIS_PORT";
+
+/// Returns the port of the test Redis from [`TEST_REDIS_PORT_VAR`]. No test falls back to a
+/// default port, so none reaches a server it was not pointed at.
+///
+/// # Panics
+///
+/// Panics when it is unset or not a port: each Redis test checks [`skip_without_test_redis`] first.
+#[cfg(all(feature = "redis", any(target_os = "linux", feature = "defi")))]
+fn test_redis_port() -> u16 {
+    std::env::var(TEST_REDIS_PORT_VAR)
+        .expect("the test Redis is named")
+        .parse()
+        .expect("the test Redis port is a number")
+}
+
+/// Returns `true`, after saying so, when no test Redis is named: the test then returns at once.
+#[cfg(all(feature = "redis", any(target_os = "linux", feature = "defi")))]
+fn skip_without_test_redis() -> bool {
+    let skip = std::env::var_os(TEST_REDIS_PORT_VAR).is_none();
+    if skip {
+        eprintln!("skipped: {TEST_REDIS_PORT_VAR} is unset");
+    }
+    skip
+}

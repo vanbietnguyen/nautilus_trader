@@ -401,6 +401,7 @@ mod redis_tests {
                     ..Default::default()
                 },
                 RedisCacheConfig {
+                    port: Some(crate::test_redis_port()),
                     connection_timeout: 2,
                     number_of_retries: 0,
                     ..Default::default()
@@ -417,6 +418,10 @@ mod redis_tests {
     #[case::instrument("instrument")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn wrong_type_token_key_rejects_cache_mutation(#[case] key_kind: &str) {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let key = format!("DEFI-{}", UUID4::new());
         let database = adapter(&key, SerializationEncoding::Json).await;
         let mut con = database.database.con.clone();
@@ -468,6 +473,10 @@ mod redis_tests {
     #[case(true)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn renamed_contract_is_rejected(#[case] old_record: bool) {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let child = std::env::var(READER_CASE).ok();
         let key = child
             .clone()
@@ -551,6 +560,10 @@ mod redis_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn independent_writers_reject_symbol_aliases() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let child = std::env::var(READER_CASE).ok();
         let key = child
             .clone()
@@ -599,6 +612,10 @@ mod redis_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn legacy_instrument_updates_remain_unmarked() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let key = format!("DEFI-{}", UUID4::new());
         let database = adapter(&key, SerializationEncoding::MsgPack).await;
         let mut con = database.database.con.clone();
@@ -666,6 +683,10 @@ mod redis_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn fresh_process() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let child = std::env::var(READER_CASE).ok();
         let key = child
             .clone()
@@ -748,6 +769,10 @@ mod redis_tests {
     #[case(true)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn currency_roles_are_immutable(#[case] downgrade: bool) {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let key = format!("DEFI-{}", UUID4::new());
         let adapter = adapter(&key, SerializationEncoding::Json).await;
         let pair = instrument(823_124, true);
@@ -794,6 +819,10 @@ mod redis_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn independent_writers_reject_precision_conflict() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let child = std::env::var(READER_CASE).ok();
         let key = child
             .clone()
@@ -850,6 +879,10 @@ mod redis_tests {
     #[case(SerializationEncoding::MsgPack)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn missing_metadata_fails(#[case] encoding: SerializationEncoding) {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let key = format!("DEFI-{}", UUID4::new());
         let mut database = adapter(&key, encoding).await;
         let pair = instrument(823_102, true);
@@ -886,6 +919,10 @@ mod redis_tests {
     #[case(true)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn precision_conflict_in_both_orders(#[case] reversed: bool) {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let key = format!("DEFI-{}", UUID4::new());
         let mut database = adapter(&key, SerializationEncoding::Json).await;
         let pair = conflict_instrument(if reversed { 823_107 } else { 823_106 }, reversed);
@@ -926,6 +963,10 @@ mod redis_tests {
     #[case("unavailable")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn historical_replacement(#[case] mode: &str) {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let key = format!("DEFI-{}", UUID4::new());
         let adapter = adapter(&key, SerializationEncoding::Json).await;
         let legacy = legacy_instrument();
