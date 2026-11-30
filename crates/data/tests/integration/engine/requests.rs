@@ -4736,6 +4736,47 @@ fn test_quotes_at_request_is_refused_before_dispatch(
     assert_eq!(fixture.engine.borrow().request_pipeline_count(), 0);
 }
 
+/// A request that sets `quotes_at` with no `start` is refused the same way: its bar clock would
+/// start at the answer's first record, which may be a quote it leaves out.
+#[cfg(feature = "streaming")]
+#[rstest]
+fn test_quotes_at_without_a_start_is_refused_before_dispatch(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let fixture = join_fixture(audusd_sim, client_id, venue, NY_2026_11_12_2000);
+    let _catalog_dir = register_quoted_catalog(&fixture, "quotes-at-no-start", &COUNTEREXAMPLE);
+    let mut params = quoted_params(&fixture, QuotedBars::InterleavedTicks, Some(true));
+    params["quotes_at"] = json!("unsided_trades");
+    let RequestCommand::Trades(mut cmd) = windowed_trades_request(&fixture, (1_000, 2_999), params)
+    else {
+        unreachable!("a trades request");
+    };
+    cmd.start = None;
+    let request_id = cmd.request_id;
+    let tap = QuotedResponses::install(request_id);
+
+    let result = fixture
+        .engine
+        .borrow_mut()
+        .execute_request(RequestCommand::Trades(cmd));
+
+    let reason = format!(
+        "{QUOTES_AT_REFUSED}: it has no `start`, so its bar clock would start at the answer's \
+         first record, which may be a quote it leaves out"
+    );
+    assert_eq!(result.map_err(|e| e.to_string()), Err(reason.clone()));
+    assert_eq!(
+        tap.take(),
+        vec![quoted_end(QuotedPart::Nothing, Some(&reason))]
+    );
+    assert!(fixture.recorder.borrow().is_empty());
+    assert_eq!(fixture.engine.borrow().request_pipeline_count(), 0);
+}
+
 /// A quotes request that sets `quotes_at` is refused the same way.
 #[cfg(feature = "streaming")]
 #[rstest]

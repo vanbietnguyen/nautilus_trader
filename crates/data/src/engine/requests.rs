@@ -405,6 +405,8 @@ pub(super) fn quotes_at(req: Option<&RequestCommand>) -> QuotesAt {
 /// - A bar type in its `bar_types` is not priced from `LAST` (its builder reads every quote).
 ///   The error names the first. A `bar_types` that does not parse is admitted here and fails
 ///   later with the error it gets without the param.
+/// - It has no `start`: its bar clock would start at the answer's first record, which may be a
+///   quote the request leaves out, so its bars could differ from the whole answer's.
 pub(super) fn admit_quotes_at(req: &RequestCommand) -> anyhow::Result<()> {
     let params = request_params(req);
     let Some(value) = params.and_then(|params| params.get(QUOTES_AT)) else {
@@ -432,6 +434,13 @@ pub(super) fn admit_quotes_at(req: &RequestCommand) -> anyhow::Result<()> {
         anyhow::bail!(
             "{QUOTES_AT_REFUSED}: its bar type {bar_type} is not priced from `LAST`, so its \
              builder reads every quote"
+        );
+    }
+
+    if matches!(req, RequestCommand::Trades(cmd) if cmd.start.is_none()) {
+        anyhow::bail!(
+            "{QUOTES_AT_REFUSED}: it has no `start`, so its bar clock would start at the \
+             answer's first record, which may be a quote it leaves out"
         );
     }
 

@@ -1172,6 +1172,52 @@ mod tests {
     }
 
     #[rstest]
+    fn test_merged_answer_at_unsided_trades_sends_a_quote_whose_place_was_cut_before_the_open_run()
+    {
+        // The quote at 1, then 10,001 trades with an aggressor (the run is cut at 10,000, the
+        // quote's place among them), then an unsided trade at 20,000
+        let quotes = vec![quote(1, 1)];
+        let mut trades: Vec<_> = (2..=10_002).map(|ts| trade(ts, 2)).collect();
+        trades.push(unsided(20_000, 2));
+        let sent_order: Vec<_> = trades
+            .iter()
+            .map(|trade| (trade.ts_init.as_u64(), trade.ts_event.as_u64()))
+            .collect();
+
+        let parts = merged_parts_at(
+            QuotesAt::UnsidedTrades,
+            quote_rows(quotes),
+            trade_rows(trades),
+        );
+
+        // The reader of the unsided trade was handed exactly the quote at 1 last before it
+        let rows: Vec<_> = parts
+            .iter()
+            .flat_map(|(kind, rows)| rows.iter().map(move |row| (*kind, *row)))
+            .collect();
+        let unsided_at = rows
+            .iter()
+            .position(|row| *row == ("trades", (20_000, 2)))
+            .unwrap();
+        let last_quote = rows[..unsided_at]
+            .iter()
+            .rev()
+            .find(|(kind, _)| *kind == "quotes");
+        assert_eq!(last_quote, Some(&("quotes", (1, 1))));
+        // That quote is the only one sent, after the cut run, and no trade is reordered
+        let quote_parts: Vec<_> = parts.iter().filter(|(kind, _)| *kind == "quotes").collect();
+        assert_eq!(quote_parts, [&("quotes", vec![(1, 1)])]);
+        assert_eq!(parts[0].1.len(), MERGED_PART_ROWS);
+        assert_eq!(parts[1], ("quotes", vec![(1, 1)]));
+        let trades_sent: Vec<_> = rows
+            .iter()
+            .filter(|(kind, _)| *kind == "trades")
+            .map(|(_, row)| *row)
+            .collect();
+        assert_eq!(trades_sent, sent_order);
+    }
+
+    #[rstest]
     fn test_merged_answer_at_unsided_trades_keeps_each_instruments_last_quote_apart() {
         // AUD/USD in slot 1, EUR/USD in slot 3
         let eur = |ts: u64| {

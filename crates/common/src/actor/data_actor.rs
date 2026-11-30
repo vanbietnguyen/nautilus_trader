@@ -3175,8 +3175,10 @@ pub trait DataActor {
     /// before the next. The quotes left out also go to no cache and no aggregator. The engine
     /// refuses such a request before dispatching anything, with one terminal envelope naming
     /// the reason, when: the value is not `"unsided_trades"`; the request is not a trades
-    /// request that sets `quotes`; or a bar type in its `bar_types` is not priced from `LAST`
-    /// (its builder reads every quote). Without the parameter every quote is given.
+    /// request that sets `quotes`; a bar type in its `bar_types` is not priced from `LAST`
+    /// (its builder reads every quote); or it has no `start` (its bar clock would start at the
+    /// answer's first record, which may be a quote it leaves out). Without the parameter every
+    /// quote is given.
     ///
     /// Coverage is the catalog's file intervals, not the rows they hold. Each part of the window
     /// the catalog's trade files or its quote files do not cover is asked of the request's
