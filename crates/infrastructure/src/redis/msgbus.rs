@@ -131,7 +131,11 @@ const FORMING_BAR_CHANNEL_SUFFIX: &str = ":forming";
 const DEPTH_CHANNEL_SUFFIX: &str = ":depth";
 /// The topic prefixes of ephemeral payloads published via Redis Pub/Sub, each with the suffix its
 /// channel adds to the stream key: forming bar snapshots, and order book depth snapshots on both
-/// depth topic families (live and pipeline).
+/// depth topic families (live and pipeline), with anything a publisher sends beside them under
+/// those prefixes (such as a book's last trade on `data.book.depth.last.<venue>.<symbol>`).
+///
+/// They are the only topics published whatever the types filter, which keeps payload types off
+/// the stream: ordinary market data topics (`data.trades.*`, `data.quotes.*`) stay filtered.
 const PUBSUB_ROUTES: [(&str, &str); 3] = [
     ("data.bars.forming.", FORMING_BAR_CHANNEL_SUFFIX),
     ("data.book.depth.", DEPTH_CHANNEL_SUFFIX),
@@ -473,6 +477,12 @@ impl MessageBusBacking for RedisMessageBusBacking {
         let source = self.sources.reserve(topic)?;
         RESERVED_AT.set(Some((source, tokio::time::Instant::now())));
         Ok(Some(source))
+    }
+
+    /// Returns whether `topic` is published via Redis Pub/Sub ([`PUBSUB_ROUTES`]): the bus then
+    /// publishes its payload whatever the types filter, which keeps types off the stream only.
+    fn routes_to_pubsub(&self, topic: Ustr) -> bool {
+        pubsub_channel_suffix(topic.as_str()).is_some()
     }
 
     /// Queues a serialized bus message for external publication.
@@ -2538,15 +2548,15 @@ mod tests {
     use nautilus_common::{
         msgbus::{
             MessageBus, external_egress_from_backing, external_io_from_backing, get_message_bus,
-            publish_depth, publish_quote, set_message_bus, switchboard,
+            publish_depth, publish_quote, publish_trade, set_message_bus, switchboard,
         },
         testing::{wait_until, wait_until_async},
     };
     use nautilus_core::UnixNanos;
     use nautilus_model::{
-        data::{BookOrder, OrderBookDepth, QuoteTick},
-        enums::OrderSide,
-        identifiers::InstrumentId,
+        data::{BookOrder, OrderBookDepth, QuoteTick, TradeTick},
+        enums::{AggressorSide, OrderSide},
+        identifiers::{InstrumentId, TradeId},
         types::{Price, Quantity},
     };
     use redis::{ToRedisArgs, Value};
@@ -3734,6 +3744,119 @@ mod tests {
             assert_eq!(envelope["instance_id"], instance_id.as_str());
             assert_eq!(envelope["payload"], serde_json::to_value(&depth).unwrap());
         }
+    }
+
+    /// With `TradeTick`, `OrderBookDepth` and `Bar` in the types filter, a trade on its ordinary
+    /// topic gives no XADD and no PUBLISH, while a trade on the depth-side last-trade topic, the
+    /// depth and the forming bar are published on their channels, in order, with no XADD and no
+    /// stream sequence: the quote behind them is the stream's first entry.
+    #[rstest]
+    #[case::single_stream(false)]
+    #[case::stream_per_topic(true)]
+    fn test_types_filter_keeps_stream_topics_only(#[case] stream_per_topic: bool) {
+        let fake = get_runtime().block_on(FakeRedis::start("unused"));
+        fake.accept_writes.store(true, Ordering::SeqCst);
+        let instance_id = UUID4::new();
+        let config = MessageBusConfig {
+            encoding: SerializationEncoding::Json,
+            stream_per_topic,
+            ..Default::default()
+        };
+        install_way_out(&fake, instance_id, config);
+        get_message_bus().borrow_mut().set_types_filter(vec![
+            "TradeTick".to_string(),
+            "OrderBookDepth".to_string(),
+            "Bar".to_string(),
+        ]);
+
+        let instrument_id = InstrumentId::from("MNQZ6.XCME");
+        let trade = TradeTick::new(
+            instrument_id,
+            Price::from("100.25"),
+            Quantity::from(2),
+            AggressorSide::Buy,
+            TradeId::new("T-1"),
+            UnixNanos::from(1_000),
+            UnixNanos::from(1_500),
+        );
+        let depth = OrderBookDepth::new(
+            instrument_id,
+            [BookOrder::new(
+                OrderSide::Buy,
+                Price::from("100.00"),
+                Quantity::from(3),
+                0,
+            )],
+            [BookOrder::new(
+                OrderSide::Sell,
+                Price::from("100.25"),
+                Quantity::from(2),
+                0,
+            )],
+            [1],
+            [1],
+            0,
+            42,
+            UnixNanos::from(1_000),
+            UnixNanos::from(2_000),
+        );
+        let trades_topic = switchboard::get_trades_topic(instrument_id);
+        assert_eq!(trades_topic.as_ref(), "data.trades.XCME.MNQZ6");
+        let last_trade_topic = "data.book.depth.last.XCME.MNQZ6";
+        let forming_topic = "data.bars.forming.MNQZ6.XCME-1-MINUTE-LAST-INTERNAL";
+        let bar = nautilus_model::data::Bar::default();
+
+        publish_trade(trades_topic, &trade);
+        publish_trade(last_trade_topic.into(), &trade);
+        publish_depth(switchboard::get_book_depth_topic(instrument_id), &depth);
+        nautilus_common::msgbus::publish_bar(forming_topic.into(), &bar);
+        publish_quote("data.quotes.A".into(), &QuoteTick::default());
+
+        wait_until(
+            || fake.written().len() == 1 && fake.published().len() == 3,
+            Duration::from_secs(5),
+        );
+        close_way_out();
+
+        let written = fake.written();
+        assert_eq!(
+            written.len(),
+            1,
+            "only the unfiltered quote reaches the stream"
+        );
+        assert_eq!(written[0].sequence(), 1);
+        assert_eq!(written[0].field("topic").as_deref(), Some("data.quotes.A"));
+
+        let published = fake.published();
+        assert_eq!(
+            published
+                .iter()
+                .map(|publish| publish.channel.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "trader-TESTER-007:stream:depth",
+                "trader-TESTER-007:stream:depth",
+                "trader-TESTER-007:stream:forming",
+            ]
+        );
+        let envelopes: Vec<serde_json::Value> = published
+            .iter()
+            .map(|publish| serde_json::from_slice(&publish.payload).unwrap())
+            .collect();
+        assert_eq!(envelopes[0]["topic"], last_trade_topic);
+        assert_eq!(envelopes[0]["type"], "TradeTick");
+        assert_eq!(
+            envelopes[0]["payload"],
+            serde_json::to_value(trade).unwrap()
+        );
+        assert_eq!(envelopes[1]["topic"], "data.book.depth.XCME.MNQZ6");
+        assert_eq!(envelopes[1]["type"], "OrderBookDepth");
+        assert_eq!(
+            envelopes[1]["payload"],
+            serde_json::to_value(&depth).unwrap()
+        );
+        assert_eq!(envelopes[2]["topic"], forming_topic);
+        assert_eq!(envelopes[2]["type"], "Bar");
     }
 
     #[rstest]

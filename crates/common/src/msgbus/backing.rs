@@ -92,6 +92,19 @@ pub trait MessageBusBacking {
         Ok(None)
     }
 
+    /// Returns `true` if this backing publishes an entry of `topic` over Pub/Sub rather than
+    /// writing it to a stream.
+    ///
+    /// The bus asks it before the types filter, which keeps payload types off the stream only: a
+    /// filtered type on a topic routed to Pub/Sub is still published.
+    ///
+    /// The default returns `false`: a backing without Pub/Sub routes writes every entry to its
+    /// stream.
+    fn routes_to_pubsub(&self, topic: Ustr) -> bool {
+        let _ = topic;
+        false
+    }
+
     /// Queues a serialized bus message for external egress.
     fn publish(&self, message: BusMessage);
 
@@ -153,6 +166,18 @@ pub trait MessageBusExternalEgress {
     fn reserve_source(&self, topic: Ustr) -> anyhow::Result<Option<BusMessageSource>> {
         let _ = topic;
         Ok(None)
+    }
+
+    /// Returns `true` if the backing behind this egress publishes an entry of `topic` over
+    /// Pub/Sub rather than writing it to a stream.
+    ///
+    /// The bus asks it before the types filter, which keeps payload types off the stream only: a
+    /// filtered type on a topic routed to Pub/Sub is still published.
+    ///
+    /// The default returns `false`: every entry goes to the stream and the types filter applies.
+    fn routes_to_pubsub(&self, topic: Ustr) -> bool {
+        let _ = topic;
+        false
     }
 
     /// Queues a serialized bus message for external egress.
@@ -246,6 +271,10 @@ impl MessageBusExternalEgress for BackingExternalEgress {
 
     fn reserve_source(&self, topic: Ustr) -> anyhow::Result<Option<BusMessageSource>> {
         self.backing.borrow().reserve_source(topic)
+    }
+
+    fn routes_to_pubsub(&self, topic: Ustr) -> bool {
+        self.backing.borrow().routes_to_pubsub(topic)
     }
 
     fn publish(&self, message: BusMessage) {

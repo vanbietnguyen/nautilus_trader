@@ -481,7 +481,9 @@ impl MessageBus {
         Ok(())
     }
 
-    /// Sets the payload type names excluded from external publishing.
+    /// Sets the payload type names kept off the stream: excluded from external publishing on a
+    /// stream topic. Pub/Sub topics are chosen by route
+    /// ([`MessageBusExternalEgress::routes_to_pubsub`]).
     pub fn set_types_filter(&mut self, filter: Vec<String>) {
         self.types_filter.clear();
 
