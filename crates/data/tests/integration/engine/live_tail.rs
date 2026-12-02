@@ -281,14 +281,14 @@ impl Rig {
     }
 
     /// Answers `request_id` with `history`'s trades (named by their seconds after `OPEN`), its
-    /// last trade's exchange time and, when clamped, the available end `E` (its `end` then
-    /// `E` minus 1 ns), at `now` seconds after `OPEN`.
+    /// last trade's exchange time and, when clamped, the available end `E` in UNIX nanoseconds
+    /// (its `end` then `E` minus 1 ns), at `now` seconds after `OPEN`.
     fn answer(
         &mut self,
         request_id: UUID4,
         history: &[(&str, u64)],
         last_trade_second: Option<u64>,
-        available_end_second: Option<u64>,
+        available_end: Option<u64>,
         now: u64,
     ) {
         self.clock
@@ -299,10 +299,10 @@ impl Rig {
         if let Some(second) = last_trade_second {
             params[PARAMS_LAST_TRADE_EXCHANGE_TS] = json!(at(second));
         }
-        let end = match available_end_second {
-            Some(second) => {
-                params[PARAMS_AVAILABLE_END] = json!(at(second));
-                at(second) - 1
+        let end = match available_end {
+            Some(available_end) => {
+                params[PARAMS_AVAILABLE_END] = json!(available_end);
+                available_end - 1
             }
             None => SENT,
         };
@@ -497,8 +497,8 @@ fn test_answer_short_of_the_first_held_trade_is_refused_and_drops_the_hold(
         failure(&saver).unwrap(),
         format!(
             "{REFUSED}: its answer does not reach the live data of AAPL.XNAS: its last trade is \
-             before the first held trade (real end {SENT}, last trade's exchange time {}, first \
-             held trade {}, close none; held 1 trades and 1 quotes)",
+             before the first held trade (real end {SENT}, available end none, last trade's \
+             exchange time {}, first held trade {}, close none; held 1 trades and 1 quotes)",
             at(290),
             at(295),
         ),
@@ -510,22 +510,24 @@ fn test_answer_short_of_the_first_held_trade_is_refused_and_drops_the_hold(
 }
 
 /// With no trade held (a closed session: the venue closed at 280 s, before the request), an
-/// answer is admitted when the request gave the venue's close and the answer's real end reaches
-/// it or the answer was not clamped; the held quote follows the mark, after the bar due before it.
-/// A clamped answer short of the close is refused, and so is any answer of an open session (no
-/// close given).
+/// answer is admitted when the request gave the venue's close and the answer was not clamped or
+/// its available end `E`, which the source excludes, is at or after the close (`E` at the close
+/// holds every trade before it); the held quote follows the mark, after the bar due before it.
+/// A clamped answer whose `E` is short of the close, by 1 ns included, is refused, and so is any
+/// answer of an open session (no close given).
 #[rstest]
-#[case::clamped_past_the_close(Some(280), Some(290), None)]
+#[case::clamped_past_the_close(Some(280), Some(at(290)), None)]
+#[case::clamped_at_the_close(Some(280), Some(at(280)), None)]
 #[case::not_clamped(Some(280), None, None)]
-#[case::clamped_short_of_the_close(
+#[case::clamped_one_ns_short_of_the_close(
     Some(280),
-    Some(275),
-    Some("no trade is held and its real end is before the venue's close")
+    Some(at(280) - 1),
+    Some("no trade is held and its available end is before the venue's close")
 )]
 #[case::open_session(None, None, Some("no trade is held and no venue close was given"))]
 fn test_answer_with_no_trade_held_is_admitted_only_through_the_venues_close(
     #[case] close_second: Option<u64>,
-    #[case] available_end_second: Option<u64>,
+    #[case] available_end: Option<u64>,
     #[case] refusal: Option<&str>,
     stub_msgbus: Rc<RefCell<MessageBus>>,
     client_id: ClientId,
@@ -539,13 +541,7 @@ fn test_answer_with_no_trade_held_is_admitted_only_through_the_venues_close(
     let (request_id, saver) = rig.request(&extra);
 
     rig.live_quote(340);
-    rig.answer(
-        request_id,
-        &[("h1", 270)],
-        Some(270),
-        available_end_second,
-        345,
-    );
+    rig.answer(request_id, &[("h1", 270)], Some(270), available_end, 345);
 
     match refusal {
         None => {

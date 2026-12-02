@@ -317,12 +317,16 @@ impl LiveHold {
     /// Admits the answer when it reaches the held data, or returns the reason it does not:
     /// - With a trade held, its last trade's exchange time is at or after the first held trade's
     ///   `ts_event` (the history overlaps the live stream).
-    /// - With no trade held and a venue close given, its real end (its `end`) is at or after the
-    ///   close, or it was not clamped ([`PARAMS_AVAILABLE_END`]).
+    /// - With no trade held and a venue close given, it was not clamped, or its available end
+    ///   ([`PARAMS_AVAILABLE_END`], which the source excludes) is at or after the close: it then
+    ///   holds every trade before the close.
     /// - Otherwise it is refused.
     fn admit(&self, answer: Option<&TradesResponse>) -> Result<(), String> {
         let params = answer.and_then(|answer| answer.params.as_ref());
         let clamped = params.is_some_and(|params| params.contains_key(PARAMS_AVAILABLE_END));
+        let available_end = params
+            .and_then(|params| params.get_u64(PARAMS_AVAILABLE_END))
+            .map(UnixNanos::from);
         let real_end = answer.and_then(|answer| answer.end);
         let last_trade = answer.and_then(last_trade_exchange_ts);
         let first_trade = self.held.iter().find_map(Held::trade).map(|t| t.ts_event);
@@ -330,18 +334,20 @@ impl LiveHold {
         let why = match (first_trade, self.close) {
             (Some(first), _) if last_trade.is_some_and(|last| last >= first) => return Ok(()),
             (Some(_), _) => "its last trade is before the first held trade",
-            (None, Some(close)) if !clamped || real_end.is_some_and(|end| end >= close) => {
+            (None, Some(close)) if !clamped || available_end.is_some_and(|end| end >= close) => {
                 return Ok(());
             }
-            (None, Some(_)) => "no trade is held and its real end is before the venue's close",
+            (None, Some(_)) => "no trade is held and its available end is before the venue's close",
             (None, None) => "no trade is held and no venue close was given",
         };
 
         Err(format!(
             "{HOLD_LIVE_REFUSED}: its answer does not reach the live data of {}: {why} (real \
-             end {}, last trade's exchange time {}, first held trade {}, close {}; {})",
+             end {}, available end {}, last trade's exchange time {}, first held trade {}, close \
+             {}; {})",
             self.instrument_id,
             nanos(real_end),
+            nanos(available_end),
             nanos(last_trade),
             nanos(first_trade),
             nanos(self.close),
