@@ -5132,3 +5132,104 @@ mod quotes_sessions {
         assert_eq!(fixture.counts.dropped(), 2);
     }
 }
+
+/// A trades answer whose source had data only up to its available end `E` (it carries
+/// `available_end` and ends the instant before it) is written back as covering its request's
+/// window only through that end, so the rest stays missing. An answer that was not clamped
+/// covers the whole window.
+#[cfg(feature = "streaming")]
+#[rstest]
+#[case::clamped(true)]
+#[case::not_clamped(false)]
+fn test_trades_writeback_covers_only_through_the_answers_real_end(
+    #[case] clamped: bool,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    cache: Rc<RefCell<Cache>>,
+    client_id: ClientId,
+) {
+    use indexmap::IndexMap;
+    use nautilus_common::messages::data::PARAMS_AVAILABLE_END;
+    use nautilus_model::data::NautilusDataType;
+    use nautilus_persistence::catalog::traits::CatalogReader;
+
+    let _ = stub_msgbus;
+    let id = InstrumentId::from("AUD/USD.SIM");
+    let mut engine = DataEngine::new(data_engine_clock_at(3_000), Rc::clone(&cache), None);
+    let recorder = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        Rc::new(RefCell::new(VirtualClock::new())),
+        cache,
+        client_id,
+        id.venue,
+        None,
+        &recorder,
+        &mut engine,
+    );
+    let directory = CatalogTempDir::new("trades-real-end-writeback");
+    let catalog = ParquetDataCatalog::new(directory.path(), None, None, None, None);
+    catalog
+        .write_to_parquet(
+            &[trade_tick(id, "1.00000", "seed", 500)],
+            Some(UnixNanos::from(500)),
+            Some(UnixNanos::from(999)),
+            None,
+        )
+        .unwrap();
+    engine.register_catalog(Box::new(catalog), Some("history"));
+    let params = params_from_json(json!({"update_catalog": true, "catalog_name": "history"}));
+    engine
+        .execute_request(RequestCommand::Trades(RequestTrades::new(
+            id,
+            Some(UnixNanos::from(1_000).to_datetime_utc()),
+            Some(UnixNanos::from(2_000).to_datetime_utc()),
+            None,
+            Some(client_id),
+            UUID4::new(),
+            UnixNanos::from(3_000),
+            Some(params),
+        )))
+        .unwrap();
+    let recorded = recorded_request_trades(&recorder);
+    let [child] = recorded.as_slice() else {
+        panic!("expected one client leg, got {}", recorded.len());
+    };
+
+    let mut answer_params: IndexMap<String, Value> =
+        child.params.as_deref().cloned().unwrap_or_default();
+    if clamped {
+        answer_params.insert(PARAMS_AVAILABLE_END.to_owned(), json!(1_500));
+    }
+    engine.response_envelope(DataResponseEnvelope::new(
+        DataResponse::Trades(TradesResponse::new(
+            child.request_id,
+            client_id,
+            id,
+            vec![trade_tick(id, "1.00000", "t-1", 1_200)],
+            Some(UnixNanos::from(1_000)),
+            Some(UnixNanos::from(if clamped { 1_499 } else { 2_000 })),
+            UnixNanos::from(3_100),
+            Some(Params::new(answer_params)),
+        )),
+        true,
+        None,
+    ));
+
+    let mut catalog = ParquetDataCatalog::new(directory.path(), None, None, None, None);
+    let missing = CatalogReader::get_missing_intervals_for_request(
+        &mut catalog,
+        UnixNanos::from(1_000),
+        UnixNanos::from(2_000),
+        NautilusDataType::TradeTick,
+        Some(&id.to_string()),
+    )
+    .unwrap();
+
+    assert_eq!(
+        missing,
+        if clamped {
+            vec![(1_500, 2_000)]
+        } else {
+            Vec::new()
+        }
+    );
+}

@@ -22,10 +22,10 @@ use jiff::Timestamp;
 use nautilus_common::messages::data::{
     BarsResponse, BookDeltasResponse, BookDepthResponse, CustomDataResponse, DataRequestFailed,
     DataResponse, DataResponseEnvelope, FundingRatesResponse, InstrumentResponse,
-    InstrumentsResponse, QuotesResponse, RequestBars, RequestBookDeltas, RequestBookDepth,
-    RequestCommand, RequestCustomData, RequestFundingRates, RequestInstrument, RequestInstruments,
-    RequestQuotes, RequestTrades, SubscribeBars, SubscribeCommand, SubscribeCustomData,
-    SubscribeQuotes, SubscribeTrades, TradesResponse,
+    InstrumentsResponse, PARAMS_AVAILABLE_END, QuotesResponse, RequestBars, RequestBookDeltas,
+    RequestBookDepth, RequestCommand, RequestCustomData, RequestFundingRates, RequestInstrument,
+    RequestInstruments, RequestQuotes, RequestTrades, SubscribeBars, SubscribeCommand,
+    SubscribeCustomData, SubscribeQuotes, SubscribeTrades, TradesResponse,
 };
 use nautilus_core::{
     Params, UUID4, UnixNanos,
@@ -52,8 +52,8 @@ use ustr::Ustr;
 use super::{
     DataEngine,
     requests::{
-        FILTER_EXPR, QUOTES_REFUSED, has_continuous_future_params, request_params, sets_quotes,
-        uncovered_window_reason,
+        FILTER_EXPR, QUOTES_REFUSED, has_continuous_future_params, request_params, response_params,
+        sets_quotes, uncovered_window_reason,
     },
     responses::{PlacedSource, WindowSource, append_failure, parent_request_window},
     time_range::has_time_range_pipeline_params,
@@ -1473,16 +1473,23 @@ struct RequestCatalogKey {
     identifier: Option<String>,
 }
 
+// The stretch a response covers: its request's, ending at the response's own end when its
+// source's data ended before the request's (it carries `PARAMS_AVAILABLE_END`)
 fn response_write_bounds(
     request: &RequestCommand,
     response: &DataResponse,
 ) -> (Option<UnixNanos>, Option<UnixNanos>) {
+    let real_end = response_params(response)
+        .is_some_and(|params| params.contains_key(PARAMS_AVAILABLE_END))
+        .then(|| response.end())
+        .flatten();
+
     (
         request_start(request)
             .map(datetime_to_unix_nanos_or_zero)
             .or(response.start()),
-        request_end(request)
-            .map(datetime_to_unix_nanos_or_zero)
+        real_end
+            .or_else(|| request_end(request).map(datetime_to_unix_nanos_or_zero))
             .or(response.end()),
     )
 }
