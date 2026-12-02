@@ -43,6 +43,18 @@ mod identifiers;
 /// [`InstrumentId::parse_parent_components`]: nautilus_model::identifiers::InstrumentId::parse_parent_components
 pub const PARAMS_IS_PARENT: &str = "is_parent";
 
+/// Params key of a response whose source had data only up to an earlier end than the request's.
+///
+/// Its value is the source's available end in UNIX nanoseconds, which the source excludes; the
+/// response's `end` is then the instant before it, the last its records can cover. A response
+/// without it ends where its request did.
+pub const PARAMS_AVAILABLE_END: &str = "available_end";
+
+/// Params key of a trades response carrying the exchange time, in UNIX nanoseconds, of the last
+/// trade its source decoded: the time the venue stamped, where the trades' own `ts_event` can be
+/// another (a Databento trade's is the capture server's receive time).
+pub const PARAMS_LAST_TRADE_EXCHANGE_TS: &str = "last_trade_exchange_ts";
+
 // Re-exports
 pub use identifiers::{
     IdentifierCountError, IntoBarTypes, IntoInstrumentIds, QuoteRouting, ensure_routable_bar_types,

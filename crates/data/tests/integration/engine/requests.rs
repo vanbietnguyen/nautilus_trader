@@ -1148,6 +1148,137 @@ fn test_kept_five_minute_bars_after_unsubscribe_build_from_trades(
     );
 }
 
+/// A kept request's trades answer whose source had data only up to `E` (it carries
+/// `available_end` and ends the instant before it) drains the kept builder through `E`, not
+/// through the request's end: no bar that would close between them is built. The requester gets
+/// that end and the last trade's exchange time. An answer without `available_end` drains
+/// through the request's end, as before.
+#[rstest]
+#[case::clamped(true)]
+#[case::not_clamped(false)]
+fn test_kept_builders_drain_through_a_trades_answers_real_end(
+    #[case] clamped: bool,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+) {
+    use nautilus_common::messages::data::{PARAMS_AVAILABLE_END, PARAMS_LAST_TRADE_EXCHANGE_TS};
+
+    const SECOND: u64 = 1_000_000_000;
+
+    let _ = stub_msgbus;
+    let open_ns = 1_700_000_100 * SECOND;
+    let end_ns = open_ns + 300 * SECOND;
+    let available_end = open_ns + 150 * SECOND;
+    let last_trade_exchange_ts = open_ns + 90 * SECOND - 5_000_000;
+    let clock = data_engine_clock_at(end_ns);
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let instrument = equity_aapl();
+    let instrument_id = instrument.id();
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::Equity(instrument))
+        .unwrap();
+    let mut data_engine = DataEngine::new(clock, Rc::clone(&cache), None);
+    let recorder = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        Rc::new(RefCell::new(VirtualClock::new())),
+        Rc::clone(&cache),
+        client_id,
+        instrument_id.venue,
+        None,
+        &recorder,
+        &mut data_engine,
+    );
+
+    let one_minute = BarType::from("AAPL.XNAS-1-MINUTE-LAST-INTERNAL");
+    let request_id = UUID4::new();
+    let request_params = json!({
+        "bar_types": [one_minute.to_string()],
+        "update_subscriptions": true,
+    });
+    let (response_handler, response_saver) =
+        get_typed_message_saving_handler::<DataResponseEnvelope>(None);
+    msgbus::register_response_handler(&request_id, response_handler);
+    data_engine
+        .execute_request(RequestCommand::Trades(RequestTrades::new(
+            instrument_id,
+            Some(UnixNanos::from(open_ns).to_datetime_utc()),
+            Some(UnixNanos::from(end_ns).to_datetime_utc()),
+            None,
+            Some(client_id),
+            request_id,
+            UnixNanos::default(),
+            Some(serde_json::from_value(request_params.clone()).unwrap()),
+        )))
+        .unwrap();
+
+    let trades = vec![
+        make_trade(
+            instrument_id,
+            "100.00",
+            10,
+            "history-0",
+            open_ns + 30 * SECOND,
+        ),
+        make_trade(
+            instrument_id,
+            "101.00",
+            10,
+            "history-1",
+            open_ns + 90 * SECOND,
+        ),
+    ];
+    let mut answer_params = request_params;
+    answer_params[PARAMS_LAST_TRADE_EXCHANGE_TS] = json!(last_trade_exchange_ts);
+    let answer_end = if clamped {
+        answer_params[PARAMS_AVAILABLE_END] = json!(available_end);
+        available_end - 1
+    } else {
+        end_ns
+    };
+    let answer_params: Params = serde_json::from_value(answer_params).unwrap();
+    data_engine.response_envelope(DataResponseEnvelope::new(
+        DataResponse::Trades(TradesResponse::new(
+            request_id,
+            client_id,
+            instrument_id,
+            trades.clone(),
+            Some(UnixNanos::from(open_ns)),
+            Some(UnixNanos::from(answer_end)),
+            UnixNanos::from(end_ns),
+            Some(answer_params.clone()),
+        )),
+        true,
+        None,
+    ));
+
+    let closes: Vec<u64> = cache
+        .borrow()
+        .bars(&one_minute)
+        .unwrap_or_default()
+        .iter()
+        .rev()
+        .map(|bar| (bar.ts_init.as_u64() - open_ns) / SECOND)
+        .collect();
+    let responses = response_saver.get_messages();
+    data_engine.stop();
+    data_engine.dispose();
+
+    if clamped {
+        assert_eq!(closes, [60, 120]);
+    } else {
+        assert_eq!(closes, [60, 120, 180, 240, 300]);
+    }
+    assert_eq!(responses.len(), 1);
+    assert!(responses[0].completed());
+    let Some(DataResponse::Trades(response)) = responses[0].response() else {
+        panic!("Expected the historical trades response");
+    };
+    assert_eq!(response.data.as_ref(), trades.as_slice());
+    assert_eq!(response.end, Some(UnixNanos::from(answer_end)));
+    assert_eq!(response.params.as_ref(), Some(&answer_params));
+}
+
 #[rstest]
 fn test_request_bar_aggregation_after_resubscribe(
     audusd_sim: CurrencyPair,

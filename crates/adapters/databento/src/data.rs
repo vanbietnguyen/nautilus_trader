@@ -39,13 +39,13 @@ use nautilus_common::{
         data::{
             BarsResponse, BookDeltasResponse, BookDepthResponse, DataRequestFailed,
             DataResponseEnvelope, InstrumentResponse, InstrumentsResponse, IntoInstrumentIds,
-            QuotesResponse, RequestBars, RequestBookDeltas, RequestBookDepth, RequestInstrument,
-            RequestInstruments, RequestQuotes, RequestTrades, SubscribeBars, SubscribeBookDeltas,
-            SubscribeBookDepth, SubscribeCustomData, SubscribeInstrument,
-            SubscribeInstrumentStatus, SubscribeQuotes, SubscribeTrades, SubscriptionError,
-            TradesResponse, UnsubscribeBars, UnsubscribeBookDeltas, UnsubscribeBookDepth,
-            UnsubscribeCustomData, UnsubscribeInstrumentStatus, UnsubscribeQuotes,
-            UnsubscribeTrades,
+            PARAMS_AVAILABLE_END, PARAMS_LAST_TRADE_EXCHANGE_TS, QuotesResponse, RequestBars,
+            RequestBookDeltas, RequestBookDepth, RequestInstrument, RequestInstruments,
+            RequestQuotes, RequestTrades, SubscribeBars, SubscribeBookDeltas, SubscribeBookDepth,
+            SubscribeCustomData, SubscribeInstrument, SubscribeInstrumentStatus, SubscribeQuotes,
+            SubscribeTrades, SubscriptionError, TradesResponse, UnsubscribeBars,
+            UnsubscribeBookDeltas, UnsubscribeBookDepth, UnsubscribeCustomData,
+            UnsubscribeInstrumentStatus, UnsubscribeQuotes, UnsubscribeTrades,
         },
     },
 };
@@ -1098,6 +1098,8 @@ impl DataClient for DatabentoDataClient {
         self.spawn_task(async move {
             let mut data = Vec::new();
             let mut failures = Vec::new();
+            let mut available_end: Option<UnixNanos> = None;
+            let mut last_trade_exchange_ts: Option<UnixNanos> = None;
 
             for (dataset, ids) in groups {
                 for &id in &ids {
@@ -1123,16 +1125,27 @@ impl DataClient for DatabentoDataClient {
                         limit,
                         price_precision: precision,
                     };
-                    historical_client.get_range_trades(params, Some(schema.clone()))
+                    historical_client.get_range_trades_range(params, Some(schema.clone()))
                 };
 
                 match fetch_range_with_retry(&label, fetch).await {
-                    Ok(rows) => data.extend(rows),
+                    Ok(range) => {
+                        data.extend(range.trades);
+                        // The answer ends with the dataset whose data ends first
+                        if let Some(group_end) = range.available_end {
+                            available_end =
+                                Some(available_end.map_or(group_end, |e| e.min(group_end)));
+                        }
+                        last_trade_exchange_ts =
+                            last_trade_exchange_ts.max(range.last_trade_exchange_ts);
+                    }
                     Err(e) => failures.push(format!("Dataset {dataset}: {e}")),
                 }
             }
 
             data.sort_by_key(|row| (row.ts_init, row.instrument_id));
+            let (end, params) =
+                real_end(end, request.params, available_end, last_trade_exchange_ts);
             let response = DataResponse::Trades(TradesResponse::new(
                 request.request_id,
                 client_id,
@@ -1141,7 +1154,7 @@ impl DataClient for DatabentoDataClient {
                 start,
                 end,
                 get_atomic_clock_realtime().get_time_ns(),
-                request.params,
+                params,
             ));
             send_request_result(&data_sender, request.request_id, Some(response), &failures);
         });
@@ -1684,6 +1697,39 @@ fn requested_instrument(
         .rev()
         .find(|instrument| instrument.id() == instrument_id)
         .cloned()
+}
+
+/// Returns the `end` and params of a trades answer: its request's `end`, or, when a dataset's
+/// data ended first (`available_end`, which Databento excludes), the instant before it, with
+/// [`PARAMS_AVAILABLE_END`] added to the request's params; and [`PARAMS_LAST_TRADE_EXCHANGE_TS`]
+/// added when a trade was decoded.
+fn real_end(
+    end: Option<UnixNanos>,
+    params: Option<Params>,
+    available_end: Option<UnixNanos>,
+    last_trade_exchange_ts: Option<UnixNanos>,
+) -> (Option<UnixNanos>, Option<Params>) {
+    let added: Vec<_> = [
+        (PARAMS_AVAILABLE_END, available_end),
+        (PARAMS_LAST_TRADE_EXCHANGE_TS, last_trade_exchange_ts),
+    ]
+    .into_iter()
+    .filter_map(|(key, value)| {
+        value.map(|value| (key.to_owned(), serde_json::Value::from(value.as_u64())))
+    })
+    .collect();
+
+    let end = available_end.map_or(end, |available_end| {
+        Some(available_end.saturating_sub(DurationNanos::new(1)))
+    });
+
+    if added.is_empty() {
+        return (end, params);
+    }
+
+    let mut map = params.map_or_default(|params| IndexMap::clone(&params));
+    map.extend(added);
+    (end, Some(Params::new(map)))
 }
 
 fn price_precision_from_params(params: Option<&Params>) -> anyhow::Result<Option<u8>> {
@@ -2875,6 +2921,40 @@ mod tests {
         let instrument = requested_instrument(&instruments, InstrumentId::from("BTCUSDT.BINANCE"));
 
         assert!(instrument.is_none());
+    }
+
+    /// A trades answer whose dataset's data ended at 300 (excluded) ends at 299 and says so in
+    /// its params, beside its last trade's exchange time; one not clamped keeps its request's end,
+    /// and its params are the request's plus that time, or the request's alone with no trade.
+    #[rstest]
+    #[case::clamped(Some(300), Some(245), Some(299))]
+    #[case::not_clamped(None, Some(245), Some(400))]
+    #[case::not_clamped_no_trade(None, None, Some(400))]
+    fn test_real_end_reports_where_a_trades_answer_ended(
+        #[case] available_end: Option<u64>,
+        #[case] last_trade_exchange_ts: Option<u64>,
+        #[case] expected_end: Option<u64>,
+    ) {
+        let request_params = Params::new([(PRICE_PRECISION_PARAM.to_owned(), json!(2))].into());
+
+        let (end, params) = real_end(
+            Some(UnixNanos::from(400)),
+            Some(request_params.clone()),
+            available_end.map(UnixNanos::from),
+            last_trade_exchange_ts.map(UnixNanos::from),
+        );
+        let params = params.unwrap();
+
+        assert_eq!(end, expected_end.map(UnixNanos::from));
+        assert_eq!(params.get_u64(PRICE_PRECISION_PARAM), Some(2));
+        assert_eq!(params.get_u64(PARAMS_AVAILABLE_END), available_end);
+        assert_eq!(
+            params.get_u64(PARAMS_LAST_TRADE_EXCHANGE_TS),
+            last_trade_exchange_ts,
+        );
+        if available_end.is_none() && last_trade_exchange_ts.is_none() {
+            assert_eq!(params, request_params);
+        }
     }
 
     #[rstest]

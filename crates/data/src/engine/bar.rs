@@ -21,8 +21,8 @@ use nautilus_common::{
     cache::Cache,
     clock::{Clock, VirtualClock},
     messages::data::{
-        BarsResponse, DataResponseEnvelope, QuotesResponse, SubscribeBars, SubscribeCommand,
-        TradesResponse,
+        BarsResponse, DataResponseEnvelope, PARAMS_AVAILABLE_END, QuotesResponse, SubscribeBars,
+        SubscribeCommand, TradesResponse,
     },
     msgbus::{self, MStr, Topic, TypedHandler},
 };
@@ -767,6 +767,23 @@ impl DataEngine {
             }
 
             self.release_request_bar_aggregators(&correlation_id, failure.is_none());
+        }
+    }
+
+    /// Lowers the `end` of the bar aggregation of `resp`'s request, through which the builders
+    /// it keeps are drained (see [`Self::release_request_bar_aggregators`]), to the answer's real
+    /// end: its `end`, when its source's data ended before the request's (it carries
+    /// [`PARAMS_AVAILABLE_END`]). An answer without it leaves the request's `end`.
+    pub(super) fn end_request_bar_aggregation_at_real_end(&mut self, resp: &TradesResponse) {
+        let ended_early = resp
+            .params
+            .as_ref()
+            .is_some_and(|params| params.contains_key(PARAMS_AVAILABLE_END));
+
+        if let (true, Some(real_end)) = (ended_early, resp.end)
+            && let Some(state) = self.request_bar_aggregations.get_mut(&resp.correlation_id)
+        {
+            state.end = Some(state.end.map_or(real_end, |end| end.min(real_end)));
         }
     }
 

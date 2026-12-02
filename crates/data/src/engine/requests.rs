@@ -61,7 +61,9 @@ pub(super) struct RequestBarAggregation {
     pub(super) interleave: bool,
     /// The request's `end`, set when its aggregators are prepared: when it succeeds, its builders
     /// kept by request (`update_subscriptions`) fire the closes due through it, or through the
-    /// engine clock's time when that is earlier.
+    /// engine clock's time when that is earlier. A trades answer whose source's data ended
+    /// before it lowers it to that real end (see
+    /// `DataEngine::end_request_bar_aggregation_at_real_end`).
     pub(super) end: Option<UnixNanos>,
 }
 

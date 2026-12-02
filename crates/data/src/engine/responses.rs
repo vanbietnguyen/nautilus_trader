@@ -15,7 +15,12 @@
 
 use std::{iter::Fuse, ops::Range, sync::Arc};
 
-use nautilus_common::messages::data::{InstrumentsResponse, QuotesResponse, TradesResponse};
+use indexmap::IndexMap;
+use nautilus_common::messages::data::{
+    InstrumentsResponse, PARAMS_AVAILABLE_END, PARAMS_LAST_TRADE_EXCHANGE_TS, QuotesResponse,
+    TradesResponse,
+};
+use nautilus_core::Params;
 use nautilus_model::{
     data::{BatchView, DataBatch, QuoteTick, TradeTick},
     enums::AggressorSide,
@@ -138,6 +143,7 @@ pub(super) fn rebuild_pipeline_response(
     legs: Vec<DataResponse>,
 ) -> Option<DataResponse> {
     let (start, end) = parent_request_window(parent);
+    let trades_end = TradesRealEnd::of(&legs);
     let mut iter = legs.into_iter();
     let first = iter.next()?;
 
@@ -213,7 +219,8 @@ pub(super) fn rebuild_pipeline_response(
             )?;
 
             acc.start = start.or(acc.start);
-            acc.end = end.or(acc.end);
+            acc.end = trades_end.end.or(end).or(acc.end);
+            acc.params = trades_end.with_params(acc.params);
             if let Some(RequestCommand::Trades(parent)) = parent {
                 acc.instrument_ids.clone_from(&parent.instrument_ids);
             }
@@ -293,6 +300,53 @@ pub(super) fn rebuild_pipeline_response(
     };
 
     Some(rebind_response_correlation(response, parent_id))
+}
+
+/// Where the trades of a pipeline's answer really end, from the trades leg that ends latest:
+/// its `end` when its source's data ended before its request's (it carries
+/// [`PARAMS_AVAILABLE_END`]), and the params that say so and give its last trade's exchange time
+/// ([`PARAMS_LAST_TRADE_EXCHANGE_TS`]). Without them the answer ends at the request's `end`.
+#[derive(Default)]
+struct TradesRealEnd {
+    end: Option<UnixNanos>,
+    params: Vec<(String, serde_json::Value)>,
+}
+
+impl TradesRealEnd {
+    fn of(legs: &[DataResponse]) -> Self {
+        let last = legs
+            .iter()
+            .filter_map(|leg| match leg {
+                DataResponse::Trades(r) => Some(r),
+                _ => None,
+            })
+            .max_by_key(|r| r.end);
+        let Some((last, Some(leg_params))) = last.map(|r| (r, r.params.as_ref())) else {
+            return Self::default();
+        };
+
+        let params: Vec<_> = [PARAMS_AVAILABLE_END, PARAMS_LAST_TRADE_EXCHANGE_TS]
+            .into_iter()
+            .filter_map(|key| Some((key.to_owned(), leg_params.get(key)?.clone())))
+            .collect();
+        let end = leg_params
+            .contains_key(PARAMS_AVAILABLE_END)
+            .then_some(last.end)
+            .flatten();
+
+        Self { end, params }
+    }
+
+    // The answer's params with the latest leg's real-end params added
+    fn with_params(self, params: Option<Params>) -> Option<Params> {
+        if self.params.is_empty() {
+            return params;
+        }
+
+        let mut map = params.map_or_default(|params| IndexMap::clone(&params));
+        map.extend(self.params);
+        Some(Params::new(map))
+    }
 }
 
 /// The rows one part of a merged answer carries (the catalog's chunk size): a run that holds them
@@ -1322,5 +1376,92 @@ mod tests {
         let merged = merge_series(data, [Some(empty), None].into_iter(), |row| *row);
 
         assert!(merged.is_none());
+    }
+
+    // A trades leg answering [start, end] with `rows`, its params `params`
+    fn trades_leg(
+        rows: Vec<TradeTick>,
+        start: u64,
+        end: u64,
+        params: serde_json::Value,
+    ) -> DataResponse {
+        DataResponse::Trades(TradesResponse::new(
+            UUID4::new(),
+            ClientId::new("SIM"),
+            InstrumentId::from("AUD/USD.SIM"),
+            rows,
+            Some(UnixNanos::from(start)),
+            Some(UnixNanos::from(end)),
+            UnixNanos::default(),
+            Some(serde_json::from_value(params).unwrap()),
+        ))
+    }
+
+    /// A catalog leg answers [100, 200] and a client leg the rest of [100, 400]; when the client
+    /// leg's source had data only up to 300 its answer ends at 299 and says so, and the rebuilt
+    /// answer ends there too, carrying its last trade's exchange time. Otherwise it ends at the
+    /// request's end, its rows the same.
+    #[rstest]
+    #[case::clamped(true, 299)]
+    #[case::not_clamped(false, 400)]
+    fn test_rebuilt_trades_answer_ends_where_its_latest_leg_really_ended(
+        #[case] clamped: bool,
+        #[case] expected_end: u64,
+    ) {
+        use nautilus_common::messages::data::RequestTrades;
+        use serde_json::json;
+
+        let parent_id = UUID4::new();
+        let parent = RequestCommand::Trades(RequestTrades::new(
+            InstrumentId::from("AUD/USD.SIM"),
+            Some(UnixNanos::from(100).to_datetime_utc()),
+            Some(UnixNanos::from(400).to_datetime_utc()),
+            None,
+            None,
+            parent_id,
+            UnixNanos::default(),
+            None,
+        ));
+        let client_params = if clamped {
+            json!({ "available_end": 300, "last_trade_exchange_ts": 245 })
+        } else {
+            json!({ "last_trade_exchange_ts": 245 })
+        };
+        let legs = vec![
+            trades_leg(
+                vec![trade(150, 0)],
+                100,
+                200,
+                json!({ "update_catalog": false }),
+            ),
+            trades_leg(
+                vec![trade(250, 1)],
+                201,
+                if clamped { 299 } else { 400 },
+                client_params,
+            ),
+        ];
+
+        let Some(DataResponse::Trades(rebuilt)) =
+            rebuild_pipeline_response(parent_id, Some(&parent), legs)
+        else {
+            panic!("expected a rebuilt trades answer");
+        };
+        let params = rebuilt.params.unwrap();
+
+        assert_eq!(rebuilt.correlation_id, parent_id);
+        assert_eq!(rebuilt.start, Some(UnixNanos::from(100)));
+        assert_eq!(rebuilt.end, Some(UnixNanos::from(expected_end)));
+        assert_eq!(
+            rebuilt
+                .data
+                .iter()
+                .map(|row| row.ts_init.as_u64())
+                .collect::<Vec<_>>(),
+            [150, 250],
+        );
+        assert_eq!(params.get_bool("update_catalog"), Some(false));
+        assert_eq!(params.get_u64(PARAMS_LAST_TRADE_EXCHANGE_TS), Some(245));
+        assert_eq!(params.get_u64(PARAMS_AVAILABLE_END), clamped.then_some(300),);
     }
 }

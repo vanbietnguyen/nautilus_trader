@@ -2160,6 +2160,10 @@ impl DataEngine {
             return;
         }
 
+        if let DataResponse::Trades(trades) = &resp {
+            self.end_request_bar_aggregation_at_real_end(trades);
+        }
+
         if let DataResponse::Trades(trades) = &resp
             && let Some(state) = self
                 .request_bar_aggregations
