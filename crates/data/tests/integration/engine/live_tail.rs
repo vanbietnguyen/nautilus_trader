@@ -1,0 +1,657 @@
+// -------------------------------------------------------------------------------------------------
+//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  https://nautechsystems.io
+//
+//  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
+//  You may not use this file except in compliance with the License.
+//  You may obtain a copy of the License at https://www.gnu.org/licenses/lgpl-3.0.en.html
+//
+//  Unless required by applicable law or agreed to in writing, software
+//  distributed under the License is distributed on an "AS IS" BASIS,
+//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//  See the License for the specific language governing permissions and
+//  limitations under the License.
+// -------------------------------------------------------------------------------------------------
+
+//! A kept, interleaved trades request that sets `hold_live`: the live data held while it runs,
+//! the admission of its answer and the live tail its answer delivers.
+
+use std::sync::Arc;
+
+use nautilus_common::{
+    messages::data::{PARAMS_AVAILABLE_END, PARAMS_LAST_TRADE_EXCHANGE_TS, PARAMS_LIVE_TAIL},
+    timer::{TimeEventCallback, TimerSchedule},
+};
+use nautilus_model::instruments::stubs::equity_aapl;
+
+use super::*;
+
+const SECOND: u64 = 1_000_000_000;
+// A minute boundary
+const OPEN: u64 = 1_700_000_100 * SECOND;
+// The request's end: the engine clock's time when it is sent
+const SENT: u64 = OPEN + 300 * SECOND;
+const REFUSED: &str = "Cannot hold the live data of a `hold_live` request";
+
+/// A virtual clock behind a type of its own: the engine holds live data only on a clock that is
+/// not a `VirtualClock`, the clock of a backtest.
+#[derive(Debug)]
+struct LiveStandIn(VirtualClock);
+
+impl Clock for LiveStandIn {
+    fn timestamp_ns(&self) -> UnixNanos {
+        self.0.timestamp_ns()
+    }
+
+    fn timestamp_us(&self) -> u64 {
+        self.0.timestamp_us()
+    }
+
+    fn timestamp_ms(&self) -> u64 {
+        self.0.timestamp_ms()
+    }
+
+    fn timestamp(&self) -> f64 {
+        self.0.timestamp()
+    }
+
+    fn timer_names(&self) -> Vec<&str> {
+        self.0.timer_names()
+    }
+
+    fn timer_count(&self) -> usize {
+        self.0.timer_count()
+    }
+
+    fn timer_exists(&self, name: &Ustr) -> bool {
+        self.0.timer_exists(name)
+    }
+
+    fn register_default_handler(&mut self, callback: TimeEventCallback) {
+        self.0.register_default_handler(callback);
+    }
+
+    fn cancel_default_handler(&mut self) {
+        self.0.cancel_default_handler();
+    }
+
+    fn cancel_callbacks(&mut self) {
+        self.0.cancel_callbacks();
+    }
+
+    fn set_time_alert_ns(
+        &mut self,
+        name: &str,
+        alert_time_ns: UnixNanos,
+        callback: Option<TimeEventCallback>,
+        allow_past: Option<bool>,
+    ) -> anyhow::Result<()> {
+        self.0
+            .set_time_alert_ns(name, alert_time_ns, callback, allow_past)
+    }
+
+    fn set_timer_ns(
+        &mut self,
+        name: &str,
+        interval_ns: DurationNanos,
+        start_time_ns: Option<UnixNanos>,
+        stop_time_ns: Option<UnixNanos>,
+        callback: Option<TimeEventCallback>,
+        allow_past: Option<bool>,
+        fire_immediately: Option<bool>,
+    ) -> anyhow::Result<()> {
+        self.0.set_timer_ns(
+            name,
+            interval_ns,
+            start_time_ns,
+            stop_time_ns,
+            callback,
+            allow_past,
+            fire_immediately,
+        )
+    }
+
+    fn set_timer_schedule(
+        &mut self,
+        name: &str,
+        schedule: Arc<dyn TimerSchedule>,
+        stop_time_ns: Option<UnixNanos>,
+        callback: Option<TimeEventCallback>,
+        allow_past: Option<bool>,
+        fire_immediately: Option<bool>,
+    ) -> anyhow::Result<()> {
+        self.0.set_timer_schedule(
+            name,
+            schedule,
+            stop_time_ns,
+            callback,
+            allow_past,
+            fire_immediately,
+        )
+    }
+
+    fn next_time_ns(&self, name: &str) -> Option<UnixNanos> {
+        self.0.next_time_ns(name)
+    }
+
+    fn cancel_timer(&mut self, name: &str) {
+        self.0.cancel_timer(name);
+    }
+
+    fn cancel_timers(&mut self) {
+        self.0.cancel_timers();
+    }
+
+    fn reset(&mut self) {
+        self.0.reset();
+    }
+}
+
+/// An engine on a live stand-in clock at [`SENT`] (or on a virtual clock), with one client and
+/// one instrument, and savers on that instrument's trades and quotes topics and on the bars
+/// topic of [`Rig::minute`].
+struct Rig {
+    engine: DataEngine,
+    clock: Rc<RefCell<LiveStandIn>>,
+    cache: Rc<RefCell<Cache>>,
+    instrument_id: InstrumentId,
+    client_id: ClientId,
+    minute: BarType,
+    trades: TypedMessageSavingHandler<TradeTick>,
+    quotes: TypedMessageSavingHandler<QuoteTick>,
+    bars: TypedMessageSavingHandler<Bar>,
+}
+
+impl Rig {
+    fn new(live: bool, client_id: ClientId) -> Self {
+        let clock = Rc::new(RefCell::new(LiveStandIn(VirtualClock::new())));
+        clock
+            .borrow_mut()
+            .0
+            .advance_time(UnixNanos::from(SENT), true);
+        let engine_clock: Rc<RefCell<dyn Clock>> = if live {
+            Rc::clone(&clock) as Rc<RefCell<dyn Clock>>
+        } else {
+            data_engine_clock_at(SENT)
+        };
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let instrument = equity_aapl();
+        let instrument_id = instrument.id();
+        cache
+            .borrow_mut()
+            .add_instrument(InstrumentAny::Equity(instrument))
+            .unwrap();
+        let mut engine = DataEngine::new(engine_clock, Rc::clone(&cache), None);
+        register_mock_client(
+            Rc::new(RefCell::new(VirtualClock::new())),
+            Rc::clone(&cache),
+            client_id,
+            instrument_id.venue,
+            None,
+            &Rc::new(RefCell::new(Vec::new())),
+            &mut engine,
+        );
+
+        let minute = BarType::from("AAPL.XNAS-1-MINUTE-LAST-INTERNAL");
+        let (handler, trades) = get_typed_message_saving_handler::<TradeTick>(None);
+        msgbus::subscribe_trades(
+            switchboard::get_trades_topic(instrument_id).into(),
+            handler,
+            None,
+        );
+        let (handler, quotes) = get_typed_message_saving_handler::<QuoteTick>(None);
+        msgbus::subscribe_quotes(
+            switchboard::get_quotes_topic(instrument_id).into(),
+            handler,
+            None,
+        );
+        let (handler, bars) = get_typed_message_saving_handler::<Bar>(None);
+        msgbus::subscribe_bars(switchboard::get_bars_topic(minute).into(), handler, None);
+
+        Self {
+            engine,
+            clock,
+            cache,
+            instrument_id,
+            client_id,
+            minute,
+            trades,
+            quotes,
+            bars,
+        }
+    }
+
+    /// Sends a kept, interleaved trades request over `[OPEN + 240 s, SENT]` with `extra` params,
+    /// and returns its ID and the saver of the envelopes it is answered with.
+    fn request(
+        &mut self,
+        extra: &Value,
+    ) -> (UUID4, TypedMessageSavingHandler<DataResponseEnvelope>) {
+        let mut params = json!({
+            "bar_types": [self.minute.to_string()],
+            "interleave": true,
+            "update_subscriptions": true,
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            params[key] = value.clone();
+        }
+
+        let request_id = UUID4::new();
+        let (handler, saver) = get_typed_message_saving_handler::<DataResponseEnvelope>(None);
+        msgbus::register_response_handler(&request_id, handler);
+        let _ = self
+            .engine
+            .execute_request(RequestCommand::Trades(RequestTrades::new(
+                self.instrument_id,
+                Some(UnixNanos::from(OPEN + 240 * SECOND).to_datetime_utc()),
+                Some(UnixNanos::from(SENT).to_datetime_utc()),
+                None,
+                Some(self.client_id),
+                request_id,
+                UnixNanos::default(),
+                Some(params_from_json(params)),
+            )));
+        (request_id, saver)
+    }
+
+    /// Subscribes the request's minute bars, as a member does after its last request.
+    fn subscribe_minute_bars(&mut self) {
+        self.engine
+            .execute(DataCommand::Subscribe(SubscribeCommand::Bars(
+                SubscribeBars::new(
+                    self.minute,
+                    Some(self.client_id),
+                    Some(self.instrument_id.venue),
+                    UUID4::new(),
+                    UnixNanos::default(),
+                    None,
+                    None,
+                ),
+            )));
+    }
+
+    fn live_trade(&mut self, trade_id: &str, second: u64) {
+        let trade = make_trade(self.instrument_id, "100.00", 10, trade_id, at(second));
+        self.engine.process_data(Data::Trade(trade));
+    }
+
+    fn live_quote(&mut self, second: u64) {
+        let quote = make_quote(self.instrument_id, "99.99", "100.01", at(second));
+        self.engine.process_data(Data::Quote(quote));
+    }
+
+    /// Answers `request_id` with `history`'s trades (named by their seconds after `OPEN`), its
+    /// last trade's exchange time and, when clamped, the available end `E` (its `end` then
+    /// `E` minus 1 ns), at `now` seconds after `OPEN`.
+    fn answer(
+        &mut self,
+        request_id: UUID4,
+        history: &[(&str, u64)],
+        last_trade_second: Option<u64>,
+        available_end_second: Option<u64>,
+        now: u64,
+    ) {
+        self.clock
+            .borrow_mut()
+            .0
+            .advance_time(UnixNanos::from(at(now)), true);
+        let mut params = json!({});
+        if let Some(second) = last_trade_second {
+            params[PARAMS_LAST_TRADE_EXCHANGE_TS] = json!(at(second));
+        }
+        let end = match available_end_second {
+            Some(second) => {
+                params[PARAMS_AVAILABLE_END] = json!(at(second));
+                at(second) - 1
+            }
+            None => SENT,
+        };
+        let trades: Vec<TradeTick> = history
+            .iter()
+            .map(|(id, second)| make_trade(self.instrument_id, "100.00", 10, id, at(*second)))
+            .collect();
+        self.engine.response_envelope(DataResponseEnvelope::new(
+            DataResponse::Trades(TradesResponse::new(
+                request_id,
+                self.client_id,
+                self.instrument_id,
+                trades,
+                Some(UnixNanos::from(OPEN + 240 * SECOND)),
+                Some(UnixNanos::from(end)),
+                UnixNanos::from(at(now)),
+                Some(params_from_json(params)),
+            )),
+            true,
+            None,
+        ));
+    }
+
+    /// Moves the engine clock to `second` after `OPEN`, firing its timers.
+    fn advance_to(&self, second: u64) {
+        let events = self
+            .clock
+            .borrow_mut()
+            .0
+            .advance_time(UnixNanos::from(at(second)), true);
+        let handlers = self.clock.borrow().0.match_handlers(events);
+        for handler in handlers {
+            handler.callback.call(handler.event);
+        }
+    }
+
+    // Nothing live (a trade named `t…`, any quote) reached the cache, a topic or a builder
+    fn assert_nothing_live_seen(&self) {
+        let trades = self.cache.borrow().trades(&self.instrument_id);
+        assert!(
+            trades
+                .unwrap_or_default()
+                .iter()
+                .all(|trade| !trade.trade_id.as_str().starts_with('t'))
+        );
+        assert!(self.cache.borrow().quote(&self.instrument_id).is_none());
+        assert!(self.trades.get_messages().is_empty());
+        assert!(self.quotes.get_messages().is_empty());
+        assert!(self.bars.get_messages().is_empty());
+    }
+}
+
+const fn at(second: u64) -> u64 {
+    OPEN + second * SECOND
+}
+
+/// Each envelope as `T[ids]` (trades), `Q[seconds]` (quotes) or `B<close second>` (a bar), then
+/// `*` when it carries the live tail's mark and `!` when it completes the request.
+fn parts(saver: &TypedMessageSavingHandler<DataResponseEnvelope>) -> Vec<String> {
+    let second = |ts: UnixNanos| (ts.as_u64() - OPEN) / SECOND;
+    saver
+        .get_messages()
+        .iter()
+        .map(|envelope| {
+            let (body, params) = match envelope.response() {
+                Some(DataResponse::Trades(r)) => {
+                    let ids: Vec<String> = r.data.iter().map(|t| t.trade_id.to_string()).collect();
+                    (format!("T[{}]", ids.join(",")), r.params.as_ref())
+                }
+                Some(DataResponse::Quotes(r)) => {
+                    let ts: Vec<String> = r
+                        .data
+                        .iter()
+                        .map(|q| second(q.ts_init).to_string())
+                        .collect();
+                    (format!("Q[{}]", ts.join(",")), r.params.as_ref())
+                }
+                Some(DataResponse::Bars(r)) => {
+                    (format!("B{}", second(r.data[0].ts_init)), r.params.as_ref())
+                }
+                Some(other) => (other.kind().to_owned(), None),
+                None => ("-".to_owned(), None),
+            };
+            let marked =
+                params.is_some_and(|params| params.get_bool(PARAMS_LIVE_TAIL) == Some(true));
+            format!(
+                "{body}{}{}",
+                if marked { "*" } else { "" },
+                if envelope.completed() { "!" } else { "" },
+            )
+        })
+        .collect()
+}
+
+fn failure(saver: &TypedMessageSavingHandler<DataResponseEnvelope>) -> Option<String> {
+    saver
+        .get_messages()
+        .last()
+        .and_then(|envelope| envelope.failure_reason().map(str::to_owned))
+}
+
+/// The engine holds the instrument's live trades and quotes from the request on: no cache,
+/// topic or builder sees them. The answer's last trade (exchange time 290 s) overlaps the first
+/// held trade (289 s), so it is admitted: the held trade at or before 290 s is cut, no quote is,
+/// and after one part with no records that carries the mark and does not complete the request,
+/// the rest follows in arrival order, each part marked, its bars built in historical mode (none
+/// published). The kept builder closes the minute due at 360 s, after the last held record and
+/// before the engine clock's 400 s, before it is taken over; its first live bar closes at 420 s
+/// on the engine clock with only the live trade after the answer.
+#[rstest]
+fn test_overlapping_answer_delivers_the_cut_live_tail_then_goes_live(
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+) {
+    let _ = stub_msgbus;
+    let mut rig = Rig::new(true, client_id);
+    let (request_id, saver) = rig.request(&json!({ "hold_live": true }));
+    rig.subscribe_minute_bars();
+
+    rig.live_quote(285);
+    rig.live_trade("t0", 289);
+    rig.live_quote(291);
+    rig.live_trade("t1", 295);
+    rig.live_trade("t2", 350);
+    rig.live_quote(352);
+    rig.assert_nothing_live_seen();
+
+    rig.answer(
+        request_id,
+        &[("h0", 250), ("h1", 290)],
+        Some(290),
+        None,
+        400,
+    );
+
+    assert_eq!(
+        parts(&saver),
+        [
+            "T[h0,h1]",
+            "T[]*",
+            "Q[285,291]*",
+            "T[t1]*",
+            "B300*",
+            "T[t2]*",
+            "Q[352]*",
+            "B360*",
+            "T[]*!",
+        ],
+    );
+    assert!(failure(&saver).is_none());
+    assert!(rig.bars.get_messages().is_empty());
+    let cached: Vec<String> = rig
+        .cache
+        .borrow()
+        .trades(&rig.instrument_id)
+        .unwrap_or_default()
+        .iter()
+        .map(|trade| trade.trade_id.to_string())
+        .collect();
+    assert!(!cached.contains(&"t0".to_owned()));
+    assert!(cached.contains(&"t2".to_owned()));
+
+    rig.live_trade("t3", 405);
+    rig.advance_to(420);
+
+    assert_eq!(rig.trades.get_messages().len(), 1);
+    let live_bars = rig.bars.get_messages();
+    assert_eq!(live_bars.len(), 1);
+    assert_eq!(live_bars[0].ts_event, UnixNanos::from(at(420)));
+    assert_eq!(live_bars[0].volume, Quantity::from(10));
+}
+
+/// An answer whose last trade (exchange time 290 s) ends before the first held trade (295 s)
+/// is refused: the request fails with one terminal naming why, the real end, the first held
+/// trade and the held counts; nothing held is delivered or published, and live data flows again
+/// at once.
+#[rstest]
+fn test_answer_short_of_the_first_held_trade_is_refused_and_drops_the_hold(
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+) {
+    let _ = stub_msgbus;
+    let mut rig = Rig::new(true, client_id);
+    let (request_id, saver) = rig.request(&json!({ "hold_live": true }));
+
+    rig.live_quote(294);
+    rig.live_trade("t0", 295);
+    rig.answer(request_id, &[("h1", 290)], Some(290), None, 400);
+
+    assert_eq!(parts(&saver), ["T[h1]!"]);
+    assert_eq!(
+        failure(&saver).unwrap(),
+        format!(
+            "{REFUSED}: its answer does not reach the live data of AAPL.XNAS: its last trade is \
+             before the first held trade (real end {SENT}, last trade's exchange time {}, first \
+             held trade {}, close none; held 1 trades and 1 quotes)",
+            at(290),
+            at(295),
+        ),
+    );
+    rig.assert_nothing_live_seen();
+
+    rig.live_trade("t1", 401);
+    assert_eq!(rig.trades.get_messages().len(), 1);
+}
+
+/// With no trade held (a closed session: the venue closed at 280 s, before the request), an
+/// answer is admitted when the request gave the venue's close and the answer's real end reaches
+/// it or the answer was not clamped; the held quote follows the mark, after the bar due before it.
+/// A clamped answer short of the close is refused, and so is any answer of an open session (no
+/// close given).
+#[rstest]
+#[case::clamped_past_the_close(Some(280), Some(290), None)]
+#[case::not_clamped(Some(280), None, None)]
+#[case::clamped_short_of_the_close(
+    Some(280),
+    Some(275),
+    Some("no trade is held and its real end is before the venue's close")
+)]
+#[case::open_session(None, None, Some("no trade is held and no venue close was given"))]
+fn test_answer_with_no_trade_held_is_admitted_only_through_the_venues_close(
+    #[case] close_second: Option<u64>,
+    #[case] available_end_second: Option<u64>,
+    #[case] refusal: Option<&str>,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+) {
+    let _ = stub_msgbus;
+    let mut rig = Rig::new(true, client_id);
+    let mut extra = json!({ "hold_live": true });
+    if let Some(second) = close_second {
+        extra["hold_live_close"] = json!(at(second));
+    }
+    let (request_id, saver) = rig.request(&extra);
+
+    rig.live_quote(340);
+    rig.answer(
+        request_id,
+        &[("h1", 270)],
+        Some(270),
+        available_end_second,
+        345,
+    );
+
+    match refusal {
+        None => {
+            assert_eq!(
+                parts(&saver),
+                ["T[h1]", "T[]*", "B300*", "Q[340]*", "T[]*!"]
+            );
+            assert!(failure(&saver).is_none());
+        }
+        Some(why) => {
+            assert_eq!(parts(&saver), ["T[h1]!"]);
+            let reason = failure(&saver).unwrap();
+            assert!(reason.starts_with(&format!("{REFUSED}: ")), "{reason}");
+            assert!(reason.contains(why), "{reason}");
+            assert!(reason.contains("held 0 trades and 1 quotes"), "{reason}");
+            rig.assert_nothing_live_seen();
+        }
+    }
+}
+
+/// A request that fails drops what it held: its one terminal carries its own reason, and live
+/// data flows again.
+#[rstest]
+fn test_failed_request_drops_its_hold(stub_msgbus: Rc<RefCell<MessageBus>>, client_id: ClientId) {
+    let _ = stub_msgbus;
+    let mut rig = Rig::new(true, client_id);
+    let (request_id, saver) = rig.request(&json!({ "hold_live": true }));
+
+    rig.live_trade("t0", 301);
+    rig.engine.request_failed(DataRequestFailed {
+        request_id,
+        reason: "source interrupted".to_owned(),
+        response: None,
+    });
+
+    assert_eq!(parts(&saver), ["-!"]);
+    assert_eq!(failure(&saver).as_deref(), Some("source interrupted"));
+    rig.assert_nothing_live_seen();
+
+    rig.live_trade("t1", 302);
+    assert_eq!(rig.trades.get_messages().len(), 1);
+}
+
+/// The engine refuses a `hold_live` request before dispatching anything, with one terminal
+/// naming the reason: a second hold of an instrument, an instrument the engine already
+/// subscribes live, a virtual clock, a request that is not kept and interleaved, and malformed
+/// values. The first hold is untouched by a refused second.
+#[rstest]
+#[case::second_hold("second")]
+#[case::live_subscription("subscribed")]
+#[case::virtual_clock("virtual")]
+#[case::not_interleaved("not_interleaved")]
+#[case::not_a_boolean("not_a_boolean")]
+#[case::malformed_close("malformed_close")]
+fn test_hold_live_request_refused_before_dispatch(
+    #[case] shape: &str,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+) {
+    let _ = stub_msgbus;
+    let mut rig = Rig::new(shape != "virtual", client_id);
+    let mut extra = json!({ "hold_live": true });
+    match shape {
+        "second" => {
+            let _ = rig.request(&json!({ "hold_live": true }));
+        }
+        "subscribed" => rig
+            .engine
+            .execute(DataCommand::Subscribe(SubscribeCommand::Trades(
+                SubscribeTrades::new(
+                    rig.instrument_id,
+                    Some(client_id),
+                    Some(rig.instrument_id.venue),
+                    UUID4::new(),
+                    UnixNanos::default(),
+                    None,
+                    None,
+                ),
+            ))),
+        "not_interleaved" => extra["interleave"] = json!(false),
+        "not_a_boolean" => extra["hold_live"] = json!("yes"),
+        "malformed_close" => extra["hold_live_close"] = json!("17:00"),
+        _ => {}
+    }
+
+    let (_, saver) = rig.request(&extra);
+
+    assert_eq!(parts(&saver), ["-!"]);
+    let reason = failure(&saver).unwrap();
+    let expected = match shape {
+        "second" => "the live data of AAPL.XNAS is held already, for the request",
+        "subscribed" => "the engine already has a live trades or quotes subscription of AAPL.XNAS",
+        "virtual" => "the engine runs on a virtual clock",
+        "not_interleaved" => "only a trades request that sets `interleave`, `bar_types` and",
+        "not_a_boolean" => "`hold_live` must be a boolean",
+        _ => "`hold_live_close` must be UNIX nanoseconds",
+    };
+    assert!(
+        reason.starts_with(&format!("{REFUSED}: {expected}")),
+        "{reason}"
+    );
+
+    // A second hold leaves the first holding; any other refusal holds nothing
+    rig.live_trade("t0", 301);
+    assert_eq!(
+        rig.trades.get_messages().len(),
+        usize::from(shape != "second")
+    );
+}

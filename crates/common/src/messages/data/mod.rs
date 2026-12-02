@@ -55,6 +55,11 @@ pub const PARAMS_AVAILABLE_END: &str = "available_end";
 /// another (a Databento trade's is the capture server's receive time).
 pub const PARAMS_LAST_TRADE_EXCHANGE_TS: &str = "last_trade_exchange_ts";
 
+/// Params key, `true`, of the parts of a `hold_live` trades request's answer that carry its live
+/// tail: the first such part holds no records and does not complete the request, and every part
+/// after it carries the key too (see `DataActor::request_trades`).
+pub const PARAMS_LIVE_TAIL: &str = "live_tail";
+
 // Re-exports
 pub use identifiers::{
     IdentifierCountError, IntoBarTypes, IntoInstrumentIds, QuoteRouting, ensure_routable_bar_types,

@@ -8970,3 +8970,65 @@ fn test_option_chain_zero_interval_has_no_side_effects(
         assert_eq!(get_message_bus().borrow().option_chain_owners.len(), 0);
     }
 }
+
+/// The first part of a `hold_live` answer's live tail holds no records and is not terminal: it
+/// reaches `on_data_response` with the request still pending, and only the terminal part
+/// completes the request.
+#[rstest]
+fn test_live_tail_mark_reaches_on_data_response_without_completing_the_request(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    trader_id: TraderId,
+) {
+    use crate::messages::data::{
+        DataResponse, DataResponseEnvelope, PARAMS_LIVE_TAIL, TradesResponse,
+    };
+
+    let actor_id = register_data_actor(clock, cache, trader_id);
+    let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+    let instrument_id = InstrumentId::from("AUD/USD.SIM");
+    let request_id = actor
+        .request_trades(instrument_id, None, None, None, None, None)
+        .unwrap();
+    drop(actor);
+
+    let mark = Params::new(IndexMap::from([(
+        PARAMS_LIVE_TAIL.to_owned(),
+        serde_json::Value::Bool(true),
+    )]));
+    let tail = |data: Vec<TradeTick>| {
+        TradesResponse::new(
+            request_id,
+            ClientId::new("SOURCE"),
+            instrument_id,
+            data,
+            None,
+            None,
+            UnixNanos::from(47),
+            Some(mark.clone()),
+        )
+    };
+    msgbus::send_response_part(&request_id, &DataResponse::Trades(tail(Vec::new())));
+
+    let actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+    assert_eq!(actor.responses, vec![(request_id, false, None, 0, true)]);
+    assert!(actor.received_trades.is_empty());
+    drop(actor);
+
+    let trade = TradeTick::default();
+    msgbus::send_response_envelope(&DataResponseEnvelope::new(
+        DataResponse::Trades(tail(vec![trade])),
+        true,
+        None,
+    ));
+
+    let actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+    assert_eq!(
+        actor.responses,
+        vec![
+            (request_id, false, None, 0, true),
+            (request_id, true, None, 0, false)
+        ]
+    );
+    assert_eq!(actor.received_trades, vec![trade]);
+}

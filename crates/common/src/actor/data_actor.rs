@@ -3305,6 +3305,31 @@ pub trait DataActor {
     /// catalog's answer with any client gaps are served; with `quotes`, the quotes parts go out in
     /// the merged order between the trades and bars parts.
     ///
+    /// With `params["hold_live"] = true` on such a request (`interleave`, `bar_types` and
+    /// `update_subscriptions`) on a live clock, the engine holds every live trade and quote of
+    /// its instrument from the moment it receives the request, in arrival order, before its
+    /// cache and any topic: no handler, indicator or bar builder sees them (instrument status is
+    /// not held). When the answer completes with no failure reason it is admitted when, with a
+    /// trade held, its last trade's exchange time (`PARAMS_LAST_TRADE_EXCHANGE_TS`) is at or
+    /// after the first held trade's `ts_event`; or, with none held, when the request gave the
+    /// venue's close (`params["hold_live_close"]`, UNIX nanoseconds, for a closed session) and
+    /// the answer's `end` is at or after it or the answer was not clamped
+    /// (`PARAMS_AVAILABLE_END`). Otherwise it is refused: the request fails with a reason
+    /// naming the answer's real end, the first held trade and the held counts. An admitted
+    /// answer's trades go out as without the parameter; then one trades part with no records
+    /// and `PARAMS_LIVE_TAIL`, which does not complete the request (`on_data_response` sees it
+    /// with `completed() == false`); then the held trades whose `ts_event` is after that exchange
+    /// time and every held quote, in arrival order, as further trades, quotes and bars parts
+    /// built as the answer's are (the kept builders still in historical mode); then the closes
+    /// due through the engine clock's time; then the terminal part. Each part after the first
+    /// marked one carries `PARAMS_LIVE_TAIL` too. Live data then flows as always. A request
+    /// that fails, or whose answer is refused, drops what was held. The engine refuses such a
+    /// request before dispatching anything, with one terminal envelope naming the reason, when:
+    /// `hold_live` is not a boolean; the engine's clock is virtual; the request does not set
+    /// `interleave`, `bar_types` and `update_subscriptions`; `hold_live_close` is not an
+    /// integer; or its instrument is held for another request, or has a live trades or quotes
+    /// subscription in the engine.
+    ///
     /// Limits: live, the order of a timer and a trade at the same instant is not defined. Bars
     /// never delivered do not reach the cache. A failure with no answer delivers no bar: its
     /// clean-up completes none. With `quotes` and `update_subscriptions` the same split of a run

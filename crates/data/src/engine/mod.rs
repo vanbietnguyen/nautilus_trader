@@ -36,6 +36,7 @@ mod commands;
 mod dispatch;
 mod futures;
 mod handlers;
+mod live_tail;
 mod option_chain;
 mod registry;
 mod requests;
@@ -235,6 +236,8 @@ pub struct DataEngine {
     /// The replay of each request (for a pipeline, its parent) whose aggregators are its own,
     /// until they are cleaned up.
     request_replays: AHashMap<UUID4, RequestReplay>,
+    /// The live data held for each `hold_live` request, by its instrument, until its answer ends.
+    live_holds: AHashMap<InstrumentId, live_tail::LiveHold>,
     option_chain_bootstrapper: Option<Rc<OptionChainBootstrapper>>,
     pending_option_chain_requests: IndexMap<UUID4, PendingOptionChainRequest>,
     option_chain_greeks_bootstraps: AHashMap<(OptionSeriesId, UUID4), OptionChainGreeksBootstrap>,
@@ -328,6 +331,7 @@ impl DataEngine {
             deferred_cmd_queue: Rc::new(RefCell::new(VecDeque::new())),
             deferred_bars: Rc::new(RefCell::new(VecDeque::new())),
             interleaved_requests: AHashMap::new(),
+            live_holds: AHashMap::new(),
             request_replays: AHashMap::new(),
             option_chain_bootstrapper: None,
             pending_option_chain_requests: IndexMap::new(),
@@ -621,6 +625,7 @@ impl DataEngine {
     fn clear_request_state(&mut self) {
         self.request_bar_aggregations.clear();
         self.interleaved_requests.clear();
+        self.live_holds.clear();
         self.request_replays.clear();
         self.bar_aggregators_pending_stop.clear();
         self.request_book_events.clear();
@@ -1655,6 +1660,8 @@ impl DataEngine {
         self.admit_interleave(&req)?;
         // So is a request that sets `quotes_at`
         admit_quotes_at(&req)?;
+        // A `hold_live` request is admitted last, as it starts holding its live data
+        self.admit_live_hold(&req)?;
 
         // A `quotes` request is admitted on its whole route and plan before any of it runs
         if carries_quotes(&req) {
@@ -1866,6 +1873,10 @@ impl DataEngine {
         };
 
         self.data_count += 1;
+
+        if self.hold_live_data(&data) {
+            return;
+        }
 
         match data {
             DataRef::Instrument(instrument) => self.handle_instrument(instrument),

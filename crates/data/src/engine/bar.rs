@@ -100,10 +100,10 @@ pub(super) struct RequestReplay {
 /// [`DataEngine::finish_interleaved`] after the bars its clean-up completes.
 pub(super) struct ClosingPart<'a> {
     /// The completed response, whose identity and window the last parts carry.
-    resp: &'a TradesResponse,
+    pub(super) resp: &'a TradesResponse,
     /// Its trades after its last delivered bar.
-    pending: Vec<TradeTick>,
-    sub_correlation_id: Option<UUID4>,
+    pub(super) pending: Vec<TradeTick>,
+    pub(super) sub_correlation_id: Option<UUID4>,
 }
 
 impl DataEngine {
@@ -691,6 +691,7 @@ impl DataEngine {
     /// subscription's (see [`Self::setup_bar_aggregator`]); any other stays idle in historical
     /// mode, until a later request of its bar type reuses it or a subscription takes it.
     pub(super) fn release_request_bar_aggregators(&mut self, request_id: &UUID4, succeeded: bool) {
+        self.drop_live_hold(*request_id);
         self.interleaved_requests.remove(request_id);
         self.request_replays.remove(request_id);
 
@@ -976,8 +977,19 @@ impl DataEngine {
         &mut self,
         request_id: UUID4,
         failure: Option<String>,
-        closing: Option<ClosingPart<'_>>,
+        mut closing: Option<ClosingPart<'_>>,
     ) {
+        // A `hold_live` request's answer delivers its live tail first (see `live_tail`)
+        let (failure, tail) = self.deliver_live_tail(request_id, failure, closing.as_mut());
+        let closing = match &tail {
+            Some(resp) => Some(ClosingPart {
+                resp,
+                pending: Vec::new(),
+                sub_correlation_id: closing.and_then(|closing| closing.sub_correlation_id),
+            }),
+            None => closing,
+        };
+
         let succeeded = failure.is_none();
         if succeeded {
             self.end_replay_coverage(request_id);
