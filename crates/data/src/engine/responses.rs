@@ -219,8 +219,8 @@ pub(super) fn rebuild_pipeline_response(
             )?;
 
             acc.start = start.or(acc.start);
-            acc.end = trades_end.end.or(end).or(acc.end);
-            acc.params = trades_end.with_params(acc.params);
+            acc.end = trades_end.end(end).or(acc.end);
+            acc.params = trades_end.with_params(acc.params, acc.data.last());
             if let Some(RequestCommand::Trades(parent)) = parent {
                 acc.instrument_ids.clone_from(&parent.instrument_ids);
             }
@@ -302,49 +302,93 @@ pub(super) fn rebuild_pipeline_response(
     Some(rebind_response_correlation(response, parent_id))
 }
 
-/// Where the trades of a pipeline's answer really end, from the trades leg that ends latest:
-/// its `end` when its source's data ended before its request's (it carries
-/// [`PARAMS_AVAILABLE_END`]), and the params that say so and give its last trade's exchange time
-/// ([`PARAMS_LAST_TRADE_EXCHANGE_TS`]). Without them the answer ends at the request's `end`.
+/// Where the trades of a pipeline's answer really end, from its trades legs. A leg whose source's
+/// data ended before its request's carries [`PARAMS_AVAILABLE_END`] (a clamped leg): the answer
+/// ends at the earliest `end` of its clamped legs and carries the earliest of their available
+/// ends; with none it ends at the request's `end`. It carries the exchange time of its last trade
+/// ([`PARAMS_LAST_TRADE_EXCHANGE_TS`]): a leg's own param when that trade is the last of a leg
+/// carrying it, otherwise the trade's `ts_event` (a catalog stamps it with the exchange time).
+/// An answer none of whose trades legs carries either key (a catalog's alone) keeps its params.
 #[derive(Default)]
-struct TradesRealEnd {
+pub(super) struct TradesRealEnd {
     end: Option<UnixNanos>,
-    params: Vec<(String, serde_json::Value)>,
+    available_end: Option<u64>,
+    // Whether a leg says where its source ended
+    reported: bool,
+    // Each leg's last trade with the exchange time its param gives
+    leg_lasts: Vec<(TradeTick, u64)>,
 }
 
 impl TradesRealEnd {
-    fn of(legs: &[DataResponse]) -> Self {
-        let last = legs
-            .iter()
-            .filter_map(|leg| match leg {
-                DataResponse::Trades(r) => Some(r),
-                _ => None,
-            })
-            .max_by_key(|r| r.end);
-        let Some((last, Some(leg_params))) = last.map(|r| (r, r.params.as_ref())) else {
-            return Self::default();
-        };
+    /// Reads the trades legs among `legs`, before their rows are taken out.
+    pub(super) fn of(legs: &[DataResponse]) -> Self {
+        let mut real = Self::default();
 
-        let params: Vec<_> = [PARAMS_AVAILABLE_END, PARAMS_LAST_TRADE_EXCHANGE_TS]
-            .into_iter()
-            .filter_map(|key| Some((key.to_owned(), leg_params.get(key)?.clone())))
-            .collect();
-        let end = leg_params
-            .contains_key(PARAMS_AVAILABLE_END)
-            .then_some(last.end)
-            .flatten();
+        for leg in legs {
+            let DataResponse::Trades(leg) = leg else {
+                continue;
+            };
+            let Some(params) = leg.params.as_ref() else {
+                continue;
+            };
+            real.reported |= params.contains_key(PARAMS_AVAILABLE_END)
+                || params.contains_key(PARAMS_LAST_TRADE_EXCHANGE_TS);
 
-        Self { end, params }
+            if let Some(available_end) = params.get_u64(PARAMS_AVAILABLE_END) {
+                real.available_end = Some(
+                    real.available_end
+                        .map_or(available_end, |earliest| earliest.min(available_end)),
+                );
+                real.end = match (real.end, leg.end) {
+                    (Some(earliest), Some(end)) => Some(earliest.min(end)),
+                    (earliest, end) => earliest.or(end),
+                };
+            }
+
+            if let (Some(exchange_ts), Some(last)) = (
+                params.get_u64(PARAMS_LAST_TRADE_EXCHANGE_TS),
+                leg.data.last(),
+            ) {
+                real.leg_lasts.push((*last, exchange_ts));
+            }
+        }
+
+        real
     }
 
-    // The answer's params with the latest leg's real-end params added
-    fn with_params(self, params: Option<Params>) -> Option<Params> {
-        if self.params.is_empty() {
+    /// The answer's `end`: the earliest `end` of its clamped legs, else `request_end`.
+    pub(super) fn end(&self, request_end: Option<UnixNanos>) -> Option<UnixNanos> {
+        self.end.or(request_end)
+    }
+
+    /// The answer's params, `params` with the legs' real-end keys replaced by the answer's: its
+    /// available end, and the exchange time of `last_trade`, the answer's last trade (none
+    /// without one).
+    pub(super) fn with_params(
+        &self,
+        params: Option<Params>,
+        last_trade: Option<&TradeTick>,
+    ) -> Option<Params> {
+        if !self.reported {
             return params;
         }
 
+        let last_trade_exchange_ts = last_trade.map(|last| {
+            self.leg_lasts
+                .iter()
+                .find(|(leg_last, _)| leg_last == last)
+                .map_or(last.ts_event.as_u64(), |&(_, exchange_ts)| exchange_ts)
+        });
+
         let mut map = params.map_or_default(|params| IndexMap::clone(&params));
-        map.extend(self.params);
+        map.shift_remove(PARAMS_AVAILABLE_END);
+        map.shift_remove(PARAMS_LAST_TRADE_EXCHANGE_TS);
+        if let Some(available_end) = self.available_end {
+            map.insert(PARAMS_AVAILABLE_END.to_owned(), available_end.into());
+        }
+        if let Some(exchange_ts) = last_trade_exchange_ts {
+            map.insert(PARAMS_LAST_TRADE_EXCHANGE_TS.to_owned(), exchange_ts.into());
+        }
         Some(Params::new(map))
     }
 }

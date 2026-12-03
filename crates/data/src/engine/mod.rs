@@ -147,9 +147,9 @@ use requests::{
     response_params, sets_quotes,
 };
 use responses::{
-    PlacedSource, append_failure, leg_sources, log_if_empty_response, parent_request_window,
-    quote_and_trade_runs, rebind_response_correlation, rebuild_pipeline_response, same_instrument,
-    take_merge_rows,
+    PlacedSource, TradesRealEnd, append_failure, leg_sources, log_if_empty_response,
+    parent_request_window, quote_and_trade_runs, rebind_response_correlation,
+    rebuild_pipeline_response, same_instrument, take_merge_rows,
 };
 use serde_json::Value;
 use spread_quote::SpreadQuoteState;
@@ -2399,7 +2399,9 @@ impl DataEngine {
         } else {
             (Vec::new(), legs)
         };
-        // With quotes, each trades leg's rows go to the merge, and the rebuild makes the identity
+        // With quotes, each trades leg's rows go to the merge, and the rebuild makes the identity;
+        // where the answer really ends is read from the legs before their rows are taken
+        let real_end = TradesRealEnd::of(&legs);
         let trade_rows = if quotes.is_empty() {
             Vec::new()
         } else {
@@ -2444,7 +2446,8 @@ impl DataEngine {
         if !quotes.is_empty()
             && let DataResponse::Trades(trades) = &rebuilt
         {
-            match self.send_quote_parts(parent, trades, trade_rows, quotes, catalog_leg, trim) {
+            let parts = (trade_rows, quotes, catalog_leg);
+            match self.send_quote_parts(parent, trades, parts, trim, &real_end) {
                 Ok(last) => rebuilt = DataResponse::Trades(last),
                 Err(e) => {
                     let mut reasons =
@@ -2465,7 +2468,8 @@ impl DataEngine {
 
     /// Sends a `quotes` request's answer as typed parts in one time order, each run of quotes or
     /// trades one part under the request (the correlation of `trades`) sent as it is cut, and
-    /// returns its last part: trades, possibly empty, which completes the request.
+    /// returns its last part: trades, possibly empty, which completes the request, carrying the
+    /// exchange time of the answer's last trade as `real_end` reads it from the legs.
     ///
     /// `trades` is the answer's identity, rebuilt from its trades legs with their rows taken out
     /// into `trade_rows`; the quotes legs' rows are taken out the same way before their identity
@@ -2512,10 +2516,13 @@ impl DataEngine {
         &mut self,
         parent: Option<&RequestCommand>,
         trades: &TradesResponse,
-        trade_rows: Vec<DataBatch>,
-        mut quotes: Vec<DataResponse>,
-        catalog_leg: Option<(PlacedSource, PlacedSource)>,
+        (trade_rows, mut quotes, catalog_leg): (
+            Vec<DataBatch>,
+            Vec<DataResponse>,
+            Option<(PlacedSource, PlacedSource)>,
+        ),
         trim: bool,
+        real_end: &TradesRealEnd,
     ) -> anyhow::Result<TradesResponse> {
         let quote_rows = take_merge_rows(&mut quotes);
 
@@ -2540,7 +2547,8 @@ impl DataEngine {
             trade_sources.insert(trades_at, catalog_trades);
         }
 
-        quote_and_trade_runs(
+        let mut last_sent = None;
+        let mut last = quote_and_trade_runs(
             &quotes,
             trades,
             quote_sources,
@@ -2549,10 +2557,18 @@ impl DataEngine {
             |part| match part {
                 DataResponse::Quotes(run) => self.send_interleaved_quotes(trades, run),
                 part => {
+                    if let DataResponse::Trades(run) = &part {
+                        last_sent = run.data.last().copied().or(last_sent);
+                    }
                     self.process_response_envelope(DataResponseEnvelope::new(part, false, None));
                 }
             },
-        )
+        )?;
+
+        // The last part carries the exchange time of the answer's last trade
+        let last_trade = last.data.last().copied().or(last_sent);
+        last.params = real_end.with_params(last.params.take(), last_trade.as_ref());
+        Ok(last)
     }
 
     // Returns the snapshot replay failures of the legs it withheld, or `None` when the legs

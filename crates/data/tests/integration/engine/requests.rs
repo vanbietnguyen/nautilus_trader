@@ -8463,3 +8463,221 @@ fn test_schema_params_refused_before_dispatch(
     assert_eq!(error.to_string(), reason);
     assert!(fixture.recorder.borrow().is_empty());
 }
+
+/// How a client trades leg of [`test_planned_answer_carries_where_its_client_legs_really_ended`]
+/// answers: its rows (stamp, trade ID), the exchange time of its last trade, and the available
+/// end `E` its source clamped it to (its `end` then `E` minus 1 ns).
+#[cfg(feature = "streaming")]
+#[derive(Clone, Copy)]
+struct ClientTradesLeg {
+    trades: &'static [(&'static str, &'static str)],
+    last_trade_exchange: Option<&'static str>,
+    available_end: Option<&'static str>,
+}
+
+/// A `hold_live` request planned on a catalog (trades and quotes through 09:59:59.999999999, its
+/// trade t1 at 09:59:30) and a client asked the rest of the window, its trades leg answered as
+/// `leg`. The answer the admission sees (its terminal part carries it) ends at the client leg's
+/// real end and carries its available end when it was clamped, and the exchange time of the
+/// answer's last trade: the client leg's when that trade is its last, the catalog trade's
+/// `ts_event` when the client leg came back empty. With no trade held and the venue's close
+/// given, a clamped answer is refused when `E` is before the close and admitted from it on, or
+/// unclamped; with trades held, an answer whose last trade's exchange time reaches the first is
+/// admitted and the held trades at or before it are cut.
+#[cfg(feature = "streaming")]
+#[rstest]
+#[case::clamped_before_the_close(
+    Some("10:00:50"),
+    &[],
+    ClientTradesLeg { trades: &[("10:00:06", "t2")], last_trade_exchange: Some("10:00:05.900"), available_end: Some("10:00:30") },
+    Some("no trade is held and its available end is before the venue's close"),
+)]
+#[case::clamped_at_the_close(
+    Some("10:00:30"),
+    &[],
+    ClientTradesLeg { trades: &[("10:00:06", "t2")], last_trade_exchange: Some("10:00:05.900"), available_end: Some("10:00:30") },
+    None,
+)]
+#[case::unclamped(
+    Some("10:00:50"),
+    &[],
+    ClientTradesLeg { trades: &[("10:00:06", "t2")], last_trade_exchange: Some("10:00:05.900"), available_end: None },
+    None,
+)]
+#[case::overlapping_held_trades(
+    None,
+    &[("10:00:05.800", "live-a"), ("10:00:20", "live-b")],
+    ClientTradesLeg { trades: &[("10:00:06", "t2")], last_trade_exchange: Some("10:00:05.900"), available_end: Some("10:00:30") },
+    None,
+)]
+#[case::empty_client_leg(
+    Some("10:00:00"),
+    &[],
+    ClientTradesLeg { trades: &[], last_trade_exchange: None, available_end: Some("10:00:10") },
+    None,
+)]
+fn test_planned_answer_carries_where_its_client_legs_really_ended(
+    #[case] close: Option<&str>,
+    #[case] held: &[(&str, &str)],
+    #[case] leg: ClientTradesLeg,
+    #[case] refusal: Option<&str>,
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+) {
+    use nautilus_common::messages::data::{
+        PARAMS_AVAILABLE_END, PARAMS_LAST_TRADE_EXCHANGE_TS, PARAMS_LIVE_TAIL,
+    };
+
+    let _ = stub_msgbus;
+    let t = edge_ns;
+    let mut clock = super::live_tail::LiveStandIn(VirtualClock::new());
+    let _ = clock
+        .0
+        .advance_time(UnixNanos::from(NY_2026_11_12_2000), true);
+    let fixture = join_fixture_on(
+        audusd_sim,
+        client_id,
+        Venue::test_default(),
+        Rc::new(RefCell::new(clock)),
+        None,
+    );
+    let instrument_id = fixture.instrument_id;
+    let minute = bar_type_of(instrument_id, "1-MINUTE");
+    let _catalog_dir = register_quoted_catalog(
+        &fixture,
+        "planned-real-end",
+        &[merged_run(
+            (t("09:59:00"), t("10:00:00") - 1),
+            &[quote_at(t("09:59:00.010"))],
+            &[(t("09:59:30"), "t1")],
+        )],
+    );
+    let mut params = json!({
+        "bar_types": [minute.to_string()],
+        "update_subscriptions": true,
+        "interleave": true,
+        "quotes": true,
+        "quotes_at": "unsided_trades",
+        "client_schema": "tbbo",
+        "hold_live": true,
+    });
+    if let Some(close) = close {
+        params["hold_live_close"] = json!(t(close));
+    }
+    let request = windowed_trades_request(&fixture, edge_window(), params);
+    let request_id = *request.request_id();
+    let (handler, saver) = get_typed_message_saving_handler::<DataResponseEnvelope>(None);
+    msgbus::register_response_handler(&request_id, handler);
+    fixture
+        .engine
+        .borrow_mut()
+        .execute_request(request)
+        .unwrap();
+
+    for &(ts, id) in held {
+        let trade = unsided_trade(instrument_id, t(ts), "1.0002", id);
+        fixture.engine.borrow_mut().process_data(Data::Trade(trade));
+    }
+
+    let ts_init = UnixNanos::from(NY_2026_11_12_2000);
+    for (kind, start, end, leg_id) in client_legs(&fixture) {
+        let response = if kind == "quotes" {
+            let (ts, bid, ask) = quote_at(t("10:00:01"));
+            DataResponse::Quotes(QuotesResponse::new(
+                leg_id,
+                client_id,
+                instrument_id,
+                vec![make_quote(instrument_id, bid, ask, ts)],
+                Some(UnixNanos::from(start)),
+                Some(UnixNanos::from(end)),
+                ts_init,
+                None,
+            ))
+        } else {
+            let mut leg_params = json!({});
+            if let Some(exchange) = leg.last_trade_exchange {
+                leg_params[PARAMS_LAST_TRADE_EXCHANGE_TS] = json!(t(exchange));
+            }
+            let leg_end = match leg.available_end {
+                Some(available_end) => {
+                    leg_params[PARAMS_AVAILABLE_END] = json!(t(available_end));
+                    t(available_end) - 1
+                }
+                None => end,
+            };
+            let trades: Vec<_> = leg
+                .trades
+                .iter()
+                .map(|&(ts, id)| unsided_trade(instrument_id, t(ts), "1.0002", id))
+                .collect();
+            DataResponse::Trades(TradesResponse::new(
+                leg_id,
+                client_id,
+                instrument_id,
+                trades,
+                Some(UnixNanos::from(start)),
+                Some(UnixNanos::from(leg_end)),
+                ts_init,
+                Some(params_from_json(leg_params)),
+            ))
+        };
+        fixture
+            .engine
+            .borrow_mut()
+            .response_envelope(DataResponseEnvelope::new(response, true, None));
+    }
+
+    let envelopes = saver.get_messages();
+    let terminal = envelopes.last().unwrap();
+    let Some(DataResponse::Trades(answer)) = terminal.response() else {
+        panic!("expected a trades terminal: {terminal:?}");
+    };
+    let answer_params = answer.params.as_ref().unwrap();
+    let expected_exchange = leg.last_trade_exchange.unwrap_or("09:59:30");
+
+    assert!(terminal.completed());
+    assert_eq!(
+        answer.end,
+        Some(UnixNanos::from(
+            leg.available_end.map_or(edge_window().1, |end| t(end) - 1)
+        )),
+    );
+    assert_eq!(
+        answer_params.get_u64(PARAMS_AVAILABLE_END),
+        leg.available_end.map(t),
+    );
+    assert_eq!(
+        answer_params.get_u64(PARAMS_LAST_TRADE_EXCHANGE_TS),
+        Some(t(expected_exchange)),
+    );
+    match refusal {
+        Some(why) => {
+            let reason = terminal.failure_reason().unwrap();
+            assert!(reason.contains(why), "{reason}");
+        }
+        None => assert_eq!(terminal.failure_reason(), None),
+    }
+
+    // The held trades delivered as the live tail: those after the last trade's exchange time
+    let tail: Vec<String> = envelopes
+        .iter()
+        .filter_map(|envelope| match envelope.response() {
+            Some(DataResponse::Trades(r))
+                if r.params
+                    .as_ref()
+                    .is_some_and(|params| params.get_bool(PARAMS_LIVE_TAIL) == Some(true)) =>
+            {
+                Some(r.data.iter().map(|trade| trade.trade_id.to_string()))
+            }
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let expected_tail: Vec<String> = held
+        .iter()
+        .filter(|&&(ts, _)| t(ts) > t(expected_exchange))
+        .map(|&(_, id)| id.to_owned())
+        .collect();
+    assert_eq!(tail, expected_tail);
+}
