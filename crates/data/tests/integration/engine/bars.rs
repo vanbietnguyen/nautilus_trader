@@ -2011,9 +2011,13 @@ fn test_range_forming_bar_publication(
     let expected = if enabled {
         vec![
             (forming_topic, snapshot(price, price, price, price, 1000, 0)),
+            // A forming bar's `ts_event` is its first update's time, its `ts_init` its latest's
             (
                 forming_topic,
-                snapshot(price, high, price, close, 4000, 160),
+                Bar {
+                    ts_event: UnixNanos::from(ns(0)),
+                    ..snapshot(price, high, price, close, 4000, 160)
+                },
             ),
             (closed_topic, completed),
             (
