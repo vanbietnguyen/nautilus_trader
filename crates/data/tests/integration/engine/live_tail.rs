@@ -36,7 +36,7 @@ const REFUSED: &str = "Cannot hold the live data of a `hold_live` request";
 /// A virtual clock behind a type of its own: the engine holds live data only on a clock that is
 /// not a `VirtualClock`, the clock of a backtest.
 #[derive(Debug)]
-struct LiveStandIn(VirtualClock);
+pub(super) struct LiveStandIn(pub(super) VirtualClock);
 
 impl Clock for LiveStandIn {
     fn timestamp_ns(&self) -> UnixNanos {

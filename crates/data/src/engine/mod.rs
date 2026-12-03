@@ -1656,6 +1656,8 @@ impl DataEngine {
         Self::validate_request(&req)?;
         #[cfg(feature = "streaming")]
         self.validate_catalog_update(&req)?;
+        #[cfg(feature = "streaming")]
+        Self::admit_client_schema(&req)?;
         // An `interleave` request is admitted on its whole route before any of it runs
         self.admit_interleave(&req)?;
         // So is a request that sets `quotes_at`

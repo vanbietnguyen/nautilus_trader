@@ -64,6 +64,9 @@ const PARAM_SKIP_CATALOG_DATA: &str = "skip_catalog_data";
 pub(super) const PARAM_UPDATE_CATALOG: &str = "update_catalog";
 const PARAM_FORCE_INSTRUMENT_UPDATE: &str = "force_instrument_update";
 const PARAM_SUBSCRIPTION_NAME: &str = "subscription_name";
+/// Params key of a quotes or trades request: the `schema` each of its client legs carries, so its
+/// plan keeps its catalog leg (a `schema` sends the whole request to its client).
+const PARAM_CLIENT_SCHEMA: &str = "client_schema";
 pub(super) const PARAM_FROM_DAY_START: &str = "from_day_start";
 const CATALOG_CLIENT_ID: &str = "CATALOG";
 /// Why a part of the window of a request that builds bars has no source.
@@ -243,6 +246,18 @@ impl DataEngine {
             "Catalog write-back is unsupported for requests with a record limit"
         );
         Ok(())
+    }
+
+    /// Admits a request that sets `client_schema`, or refuses it when the value is not a string.
+    pub(super) fn admit_client_schema(request: &RequestCommand) -> anyhow::Result<()> {
+        match request_params(request).and_then(|params| params.get(PARAM_CLIENT_SCHEMA)) {
+            Some(value) if !value.is_string() => {
+                anyhow::bail!(
+                    "Cannot plan the client legs of a request: `client_schema` must be a string"
+                )
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Writes `response` back to a catalog when `request` asks for it (`update_catalog`).
@@ -641,7 +656,7 @@ impl DataEngine {
         let leg_request = |(start, end): (u64, u64)| {
             let start = UnixNanos::from(start).to_datetime_utc();
             let end = UnixNanos::from(end).to_datetime_utc();
-            with_dates_for_pipeline(req, Some(start), Some(end), now_ns)
+            with_client_schema(with_dates_for_pipeline(req, Some(start), Some(end), now_ns))
         };
         for part in missing_intervals {
             let Some(quotes_missing) = &quotes_missing else {
@@ -746,7 +761,7 @@ impl DataEngine {
             let start = UnixNanos::from(start).to_datetime_utc();
             let end = UnixNanos::from(end).to_datetime_utc();
             let request = with_dates_for_pipeline(&member, Some(start), Some(end), now_ns);
-            plan.push(RequestLeg::Client(request));
+            plan.push(RequestLeg::Client(with_client_schema(request)));
         }
 
         plan.extend(uncovered.map(|(start, end)| RequestLeg::Terminal {
@@ -1912,6 +1927,34 @@ fn request_limit(request: &RequestCommand) -> Option<std::num::NonZeroUsize> {
         RequestCommand::BookDepth(r) => r.limit,
         RequestCommand::Data(r) => r.limit,
         _ => None,
+    }
+}
+
+/// Returns `request`, a client leg, carrying `schema` = its `client_schema` when it is a quotes or
+/// trades request that sets it (its quotes leg copies its params: see [`client_quotes_leg`]).
+fn with_client_schema(request: RequestCommand) -> RequestCommand {
+    let Some(schema) = request_params(&request)
+        .and_then(|params| params.get(PARAM_CLIENT_SCHEMA))
+        .cloned()
+    else {
+        return request;
+    };
+    let with_schema = |params: Option<&Params>| {
+        let mut map = params.map_or_default(|params| IndexMap::clone(params));
+        map.insert("schema".to_owned(), schema);
+        Some(Params::new(map))
+    };
+
+    match request {
+        RequestCommand::Trades(mut cmd) => {
+            cmd.params = with_schema(cmd.params.as_ref());
+            RequestCommand::Trades(cmd)
+        }
+        RequestCommand::Quotes(mut cmd) => {
+            cmd.params = with_schema(cmd.params.as_ref());
+            RequestCommand::Quotes(cmd)
+        }
+        request => request,
     }
 }
 

@@ -3961,6 +3961,17 @@ fn join_fixture_with_config(
     let mut virtual_clock = VirtualClock::new();
     let _ = virtual_clock.advance_time(UnixNanos::from(now_ns), true);
     let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(virtual_clock));
+    join_fixture_on(audusd_sim, client_id, venue, clock, config)
+}
+
+/// An engine with `config` on `clock`, with a recording mock client.
+fn join_fixture_on(
+    audusd_sim: CurrencyPair,
+    client_id: ClientId,
+    venue: Venue,
+    clock: Rc<RefCell<dyn Clock>>,
+    config: Option<DataEngineConfig>,
+) -> JoinFixture {
     let cache: Rc<RefCell<Cache>> = Rc::new(RefCell::new(Cache::default()));
 
     let instrument_id = audusd_sim.id;
@@ -8296,4 +8307,159 @@ fn test_kept_builders_handed_over_before_their_pending_closes_publish_each_once_
             published(range, monday("18:00:00"), 3, &[1, 1]),
         ]
     );
+}
+
+/// A merged, interleaved `quotes` trades request that sets `client_schema` is planned as one
+/// without it: the catalog (trades and quotes through 09:59:59.999999999) serves what it holds,
+/// and the client is asked a trades leg and a quotes leg over the rest of the window, each
+/// carrying `schema` = the value, where without it they carry none. The same with `hold_live`
+/// (on a live clock, the session's close given). The requester's answer is the same either way.
+#[cfg(feature = "streaming")]
+#[rstest]
+#[case::kept(false)]
+#[case::held_live(true)]
+fn test_client_schema_reaches_each_client_leg_of_a_planned_request(
+    #[case] hold_live: bool,
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let t = edge_ns;
+    let run = |client_schema: Option<&str>| {
+        let clock: Rc<RefCell<dyn Clock>> = if hold_live {
+            let mut clock = super::live_tail::LiveStandIn(VirtualClock::new());
+            let _ = clock
+                .0
+                .advance_time(UnixNanos::from(NY_2026_11_12_2000), true);
+            Rc::new(RefCell::new(clock))
+        } else {
+            data_engine_clock_at(NY_2026_11_12_2000)
+        };
+        let fixture = join_fixture_on(audusd_sim.clone(), client_id, venue, clock, None);
+        let minute = bar_type_of(fixture.instrument_id, "1-MINUTE");
+        let held = (t("09:59:00"), t("10:00:00") - 1);
+        let _catalog_dir = register_quoted_catalog(
+            &fixture,
+            &format!("client-schema-{hold_live}-{client_schema:?}"),
+            &[merged_run(
+                held,
+                &[quote_at(t("09:59:00.010"))],
+                &[(t("09:59:30"), "t1")],
+            )],
+        );
+        let mut params = json!({
+            "bar_types": [minute.to_string()],
+            "update_subscriptions": true,
+            "interleave": true,
+            "quotes": true,
+            "quotes_at": "unsided_trades",
+        });
+        if let Some(schema) = client_schema {
+            params["client_schema"] = json!(schema);
+        }
+        if hold_live {
+            params["hold_live"] = json!(true);
+            params["hold_live_close"] = json!(t("10:01:00"));
+        }
+        let request = windowed_trades_request(&fixture, edge_window(), params);
+        let delivered = tap_merged(&fixture, *request.request_id(), &[minute]);
+        fixture
+            .engine
+            .borrow_mut()
+            .execute_request(request)
+            .unwrap();
+
+        let legs = client_legs(&fixture);
+        let schemas: Vec<Option<String>> = fixture
+            .recorder
+            .borrow()
+            .iter()
+            .map(|command| {
+                let params = match command {
+                    DataCommand::Request(RequestCommand::Trades(cmd)) => cmd.params.as_ref(),
+                    DataCommand::Request(RequestCommand::Quotes(cmd)) => cmd.params.as_ref(),
+                    _ => None,
+                };
+                params
+                    .and_then(|params| params.get_str("schema"))
+                    .map(str::to_owned)
+            })
+            .collect();
+        for &leg in &legs {
+            answer_leg(&fixture, leg, &[t("10:00:01")], &[(t("10:00:06"), "t2")]);
+        }
+        (leg_windows(&legs), schemas, delivered.take())
+    };
+
+    let (windows, schemas, delivered) = run(Some("tbbo"));
+    let (plain_windows, plain_schemas, plain_delivered) = run(None);
+    let rest = (t("10:00:00"), t("10:01:00"));
+
+    assert_eq!(
+        windows,
+        vec![("trades", rest.0, rest.1), ("quotes", rest.0, rest.1)]
+    );
+    assert_eq!(schemas, vec![Some("tbbo".to_owned()); 2]);
+    assert_eq!(plain_windows, windows);
+    assert_eq!(plain_schemas, vec![None, None]);
+    assert_eq!(delivered, plain_delivered);
+    assert!(
+        delivered.iter().any(|merged| matches!(
+            merged,
+            Merged::Trades(ids, _) if ids.contains(&TradeId::new("t1"))
+        )),
+        "{delivered:?}"
+    );
+    assert_eq!(delivered.last(), Some(&Merged::End(None)));
+}
+
+/// `schema` on a `quotes` request keeps its refusal, `client_schema` beside it or not; a
+/// `client_schema` that is not a string is refused before dispatch.
+#[cfg(feature = "streaming")]
+#[rstest]
+#[case::schema(json!({"schema": "tbbo"}), "Cannot answer the quotes of a `quotes` request: its `schema` sends it to its client, so its plan has no catalog leg")]
+#[case::both(json!({"schema": "tbbo", "client_schema": "tbbo"}), "Cannot answer the quotes of a `quotes` request: its `schema` sends it to its client, so its plan has no catalog leg")]
+#[case::not_a_string(json!({"client_schema": 1}), "Cannot plan the client legs of a request: `client_schema` must be a string")]
+fn test_schema_params_refused_before_dispatch(
+    #[case] extra: Value,
+    #[case] reason: &str,
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let fixture = join_fixture(audusd_sim, client_id, venue, NY_2026_11_12_2000);
+    let minute = bar_type_of(fixture.instrument_id, "1-MINUTE");
+    let t = edge_ns;
+    let _catalog_dir = register_quoted_catalog(
+        &fixture,
+        "schema-refused",
+        &[merged_run(
+            edge_window(),
+            &[quote_at(t("09:59:00.010"))],
+            &[],
+        )],
+    );
+    let mut params = json!({
+        "bar_types": [minute.to_string()],
+        "update_subscriptions": false,
+        "interleave": true,
+        "quotes": true,
+    });
+    for (key, value) in extra.as_object().unwrap() {
+        params[key] = value.clone();
+    }
+    let request = windowed_trades_request(&fixture, edge_window(), params);
+
+    let error = fixture
+        .engine
+        .borrow_mut()
+        .execute_request(request)
+        .unwrap_err();
+
+    assert_eq!(error.to_string(), reason);
+    assert!(fixture.recorder.borrow().is_empty());
 }
