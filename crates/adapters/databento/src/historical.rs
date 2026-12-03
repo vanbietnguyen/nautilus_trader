@@ -40,8 +40,9 @@ use tokio::io::AsyncReadExt;
 use crate::{
     common::{Credential, get_date_time_range, ohlcv_schema_from_aggregation},
     decode::{
-        MboDeltaBuffer, decode_imbalance_msg, decode_instrument_def_msg, decode_mbo_msg,
-        decode_mbp10_msg, decode_record, decode_statistics_msg, decode_status_msg,
+        DatabentoDecodeConfig, MboDeltaBuffer, TsEventSource, decode_imbalance_msg,
+        decode_instrument_def_msg, decode_mbo_msg, decode_mbp10_msg, decode_record,
+        decode_record_with_config, decode_statistics_msg, decode_status_msg,
         is_supported_stat_type,
     },
     symbology::{
@@ -50,6 +51,15 @@ use crate::{
     },
     types::{DatabentoImbalance, DatabentoPublisher, DatabentoStatistics, PublisherId},
 };
+
+/// The decode config of a range stamped from `ts_event_source`: none for the receive time, so
+/// such a range decodes as [`decode_record`] does.
+fn ts_event_decode_config(ts_event_source: TsEventSource) -> Option<DatabentoDecodeConfig> {
+    (ts_event_source == TsEventSource::Exchange).then(|| DatabentoDecodeConfig {
+        ts_event_source,
+        ..DatabentoDecodeConfig::default()
+    })
+}
 
 /// Databento API error case for a range whose `start` is after the dataset's available end.
 const DATA_START_AFTER_AVAILABLE_END: &str = "data_start_after_available_end";
@@ -513,6 +523,25 @@ impl DatabentoHistoricalClient {
         params: RangeQueryParams,
         schema: Option<String>,
     ) -> anyhow::Result<Vec<QuoteTick>> {
+        self.get_range_quotes_stamped(params, schema, TsEventSource::Receive)
+            .await
+    }
+
+    /// Fetches quote ticks for the given parameters as [`Self::get_range_quotes`] does, each
+    /// stamped as `ts_event_source` says: with [`TsEventSource::Exchange`] a quote's `ts_event` is
+    /// its record header's `ts_event` (the exchange's time) instead of `ts_recv`. Only `ts_event`
+    /// changes: `ts_init` stays the record's `ts_recv`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the API request or data processing fails.
+    pub async fn get_range_quotes_stamped(
+        &self,
+        params: RangeQueryParams,
+        schema: Option<String>,
+        ts_event_source: TsEventSource,
+    ) -> anyhow::Result<Vec<QuoteTick>> {
+        let decode_config = ts_event_decode_config(ts_event_source);
         let (raw_symbols, requested_symbols) = self.prepare_symbols(&params);
         let symbols: Vec<&str> = raw_symbols.iter().map(String::as_str).collect();
         check_consistent_symbology(&symbols)?;
@@ -570,13 +599,14 @@ impl DatabentoHistoricalClient {
                 &mut precision_cache,
             )?;
 
-            let (data, _) = decode_record(
+            let (data, _) = decode_record_with_config(
                 &record,
                 instrument_id,
                 price_precision,
                 None,
                 false, // Don't include trades
                 true,
+                decode_config.as_ref(),
             )?;
 
             match data {
@@ -801,6 +831,25 @@ impl DatabentoHistoricalClient {
         params: RangeQueryParams,
         schema: Option<String>,
     ) -> anyhow::Result<TradesRange> {
+        self.get_range_trades_range_stamped(params, schema, TsEventSource::Receive)
+            .await
+    }
+
+    /// Fetches trade ticks for the given parameters as [`Self::get_range_trades_range`] does,
+    /// each stamped as `ts_event_source` says: with [`TsEventSource::Exchange`] a trade's
+    /// `ts_event` is its record header's `ts_event` (the exchange's time) instead of `ts_recv`.
+    /// Only `ts_event` changes: `ts_init` stays the record's `ts_recv`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the API request or data processing fails.
+    pub async fn get_range_trades_range_stamped(
+        &self,
+        params: RangeQueryParams,
+        schema: Option<String>,
+        ts_event_source: TsEventSource,
+    ) -> anyhow::Result<TradesRange> {
+        let decode_config = ts_event_decode_config(ts_event_source);
         let (raw_symbols, requested_symbols) = self.prepare_symbols(&params);
         let symbols: Vec<&str> = raw_symbols.iter().map(String::as_str).collect();
         check_consistent_symbology(&symbols)?;
@@ -856,8 +905,15 @@ impl DatabentoHistoricalClient {
                 &mut precision_cache,
             )?;
 
-            let (data, data2) =
-                decode_record(&record, instrument_id, price_precision, None, true, true)?;
+            let (data, data2) = decode_record_with_config(
+                &record,
+                instrument_id,
+                price_precision,
+                None,
+                true,
+                true,
+                decode_config.as_ref(),
+            )?;
 
             match (data, data2) {
                 (Some(Data::Trade(trade)), _) | (_, Some(Data::Trade(trade))) => {
@@ -1346,6 +1402,36 @@ mod tests {
             ts_recv,
             ts_in_delta: 0,
             sequence,
+        }
+    }
+
+    // A trade-sampled top of book: a trade and the quote before it, its header's `ts_event` (the
+    // exchange's time) 3 ms before its `ts_recv`
+    fn tbbo_record(ts_recv: u64, sequence: u32) -> dbn::TbboMsg {
+        dbn::TbboMsg {
+            hd: dbn::RecordHeader::new::<dbn::TbboMsg>(
+                dbn::rtype::MBP_1,
+                1,
+                1,
+                ts_recv - 3_000_000,
+            ),
+            price: 4_800_250_000_000,
+            size: 2,
+            action: 'T' as c_char,
+            side: 'A' as c_char,
+            flags: dbn::FlagSet::empty(),
+            depth: 0,
+            ts_recv,
+            ts_in_delta: 0,
+            sequence,
+            levels: [dbn::BidAskPair {
+                bid_px: 4_800_000_000_000,
+                ask_px: 4_800_250_000_000,
+                bid_sz: 3,
+                ask_sz: 4,
+                bid_ct: 1,
+                ask_ct: 1,
+            }],
         }
     }
 
@@ -2196,6 +2282,66 @@ mod tests {
             .map(|trade| (trade.ts_event.as_u64(), trade.ts_init.as_u64()))
             .collect();
         assert_eq!(stamps, [(first_recv, first_recv), (last_recv, last_recv)]);
+    }
+
+    /// The trades and the quotes of a `tbbo` range are stamped with each record's `ts_recv` as
+    /// their `ts_event` by default, and with its header's `ts_event` (the exchange's time) when
+    /// asked for the exchange's time; their `ts_init` is the record's `ts_recv` either way, and
+    /// the last trade's exchange time is reported either way.
+    #[rstest]
+    #[case::receive(TsEventSource::Receive)]
+    #[case::exchange(TsEventSource::Exchange)]
+    #[tokio::test]
+    async fn test_get_range_stamped_sets_ts_event_from_the_source_asked(
+        #[case] ts_event_source: TsEventSource,
+    ) {
+        let ts_recv = 1_609_160_400_000_000_000;
+        let exchange_ts = ts_recv - 3_000_000;
+        let body = || encode_response(dbn::Schema::Tbbo, &[tbbo_record(ts_recv, 1)]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = mock_client(&listener);
+        let server = tokio::spawn(serve_responses(
+            listener,
+            vec![MockResponse::dbn(body()), MockResponse::dbn(body())],
+        ));
+
+        let trades = client
+            .get_range_trades_range_stamped(
+                intraday_deltas_params(),
+                Some("tbbo".to_string()),
+                ts_event_source,
+            )
+            .await
+            .unwrap();
+        let quotes = client
+            .get_range_quotes_stamped(
+                intraday_deltas_params(),
+                Some("tbbo".to_string()),
+                ts_event_source,
+            )
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        let ts_event = match ts_event_source {
+            TsEventSource::Receive => ts_recv,
+            TsEventSource::Exchange => exchange_ts,
+        };
+        let trade_stamps: Vec<_> = trades
+            .trades
+            .iter()
+            .map(|trade| (trade.ts_event.as_u64(), trade.ts_init.as_u64()))
+            .collect();
+        let quote_stamps: Vec<_> = quotes
+            .iter()
+            .map(|quote| (quote.ts_event.as_u64(), quote.ts_init.as_u64()))
+            .collect();
+        assert_eq!(trade_stamps, [(ts_event, ts_recv)]);
+        assert_eq!(quote_stamps, [(ts_event, ts_recv)]);
+        assert_eq!(
+            trades.last_trade_exchange_ts,
+            Some(UnixNanos::from(exchange_ts))
+        );
     }
 
     #[rstest]

@@ -68,6 +68,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     common::{Credential, DATABENTO_VENUE, ohlcv_schema_from_aggregation},
+    decode::TsEventSource,
     historical::{DatabentoHistoricalClient, RangeQueryParams},
     live::{DatabentoFeedHandler, DatabentoMessage, HandlerCommand},
     loader::DatabentoDataLoader,
@@ -80,6 +81,10 @@ use crate::{
 
 const PRICE_PRECISION_PARAM: &str = "price_precision";
 const SCHEMA_PARAM: &str = "schema";
+/// Params key of a quotes or trades request: `"exchange"` stamps each tick's `ts_event` with its
+/// record header's `ts_event` (the exchange's time) instead of `ts_recv`; `"receive"`, or no key,
+/// keeps `ts_recv`. Only `ts_event` changes: `ts_init` stays `ts_recv`.
+const TS_EVENT_SOURCE_PARAM: &str = "ts_event_source";
 const MBP10_DEPTH: usize = 10;
 const QUOTE_SCHEMAS: &[dbn::Schema] = &[
     dbn::Schema::Mbp1,
@@ -1023,6 +1028,7 @@ impl DataClient for DatabentoDataClient {
         let precision = price_precision_from_params(request.params.as_ref())?;
         let schema = schema_from_params(request.params.as_ref(), dbn::Schema::Mbp1, QUOTE_SCHEMAS)?
             .to_string();
+        let ts_event_source = ts_event_source_from_params(request.params.as_ref())?;
         let (query_start, query_end) = resolve_request_time_range(start, end);
         self.spawn_task(async move {
             let mut data = Vec::new();
@@ -1052,7 +1058,11 @@ impl DataClient for DatabentoDataClient {
                         limit,
                         price_precision: precision,
                     };
-                    historical_client.get_range_quotes(params, Some(schema.clone()))
+                    historical_client.get_range_quotes_stamped(
+                        params,
+                        Some(schema.clone()),
+                        ts_event_source,
+                    )
                 };
 
                 match fetch_range_with_retry(&label, fetch).await {
@@ -1094,6 +1104,7 @@ impl DataClient for DatabentoDataClient {
         let schema =
             schema_from_params(request.params.as_ref(), dbn::Schema::Trades, TRADE_SCHEMAS)?
                 .to_string();
+        let ts_event_source = ts_event_source_from_params(request.params.as_ref())?;
         let (query_start, query_end) = resolve_request_time_range(start, end);
         self.spawn_task(async move {
             let mut data = Vec::new();
@@ -1125,7 +1136,11 @@ impl DataClient for DatabentoDataClient {
                         limit,
                         price_precision: precision,
                     };
-                    historical_client.get_range_trades_range(params, Some(schema.clone()))
+                    historical_client.get_range_trades_range_stamped(
+                        params,
+                        Some(schema.clone()),
+                        ts_event_source,
+                    )
                 };
 
                 match fetch_range_with_retry(&label, fetch).await {
@@ -1800,6 +1815,19 @@ fn ohlcv_schema(bar_type: BarType) -> anyhow::Result<dbn::Schema> {
     );
 
     ohlcv_schema_from_aggregation(spec.aggregation)
+}
+
+fn ts_event_source_from_params(params: Option<&Params>) -> anyhow::Result<TsEventSource> {
+    match params.and_then(|params| params.get(TS_EVENT_SOURCE_PARAM)) {
+        None => Ok(TsEventSource::Receive),
+        Some(value) => match value.as_str() {
+            Some("exchange") => Ok(TsEventSource::Exchange),
+            Some("receive") => Ok(TsEventSource::Receive),
+            _ => anyhow::bail!(
+                "Invalid `{TS_EVENT_SOURCE_PARAM}` {value}. Must be one of: exchange, receive"
+            ),
+        },
+    }
 }
 
 fn schema_from_params(
@@ -3117,6 +3145,24 @@ mod tests {
         let schema = schema_from_params(Some(&params), dbn::Schema::Mbp1, QUOTE_SCHEMAS).unwrap();
 
         assert_eq!(schema, dbn::Schema::Tbbo);
+    }
+
+    #[rstest]
+    #[case::absent(None, Some(TsEventSource::Receive))]
+    #[case::receive(Some(json!("receive")), Some(TsEventSource::Receive))]
+    #[case::exchange(Some(json!("exchange")), Some(TsEventSource::Exchange))]
+    #[case::unknown(Some(json!("venue")), None)]
+    #[case::not_a_string(Some(json!(1)), None)]
+    fn test_ts_event_source_from_params(
+        #[case] value: Option<serde_json::Value>,
+        #[case] expected: Option<TsEventSource>,
+    ) {
+        let params =
+            value.map(|value| Params::new([(TS_EVENT_SOURCE_PARAM.to_string(), value)].into()));
+
+        let source = ts_event_source_from_params(params.as_ref());
+
+        assert_eq!(source.ok(), expected);
     }
 
     #[rstest]

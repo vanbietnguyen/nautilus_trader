@@ -8309,10 +8309,11 @@ fn test_kept_builders_handed_over_before_their_pending_closes_publish_each_once_
     );
 }
 
-/// A merged, interleaved `quotes` trades request that sets `client_schema` is planned as one
-/// without it: the catalog (trades and quotes through 09:59:59.999999999) serves what it holds,
-/// and the client is asked a trades leg and a quotes leg over the rest of the window, each
-/// carrying `schema` = the value, where without it they carry none. The same with `hold_live`
+/// A merged, interleaved `quotes` trades request that sets `client_schema` and
+/// `client_ts_event_source` is planned as one without them: the catalog (trades and quotes
+/// through 09:59:59.999999999) serves what it holds, and the client is asked a trades leg and a
+/// quotes leg over the rest of the window, each carrying `schema` and `ts_event_source` = the
+/// values, where without them they carry neither. The same with `hold_live`
 /// (on a live clock, the session's close given). The requester's answer is the same either way.
 #[cfg(feature = "streaming")]
 #[rstest]
@@ -8358,6 +8359,7 @@ fn test_client_schema_reaches_each_client_leg_of_a_planned_request(
         });
         if let Some(schema) = client_schema {
             params["client_schema"] = json!(schema);
+            params["client_ts_event_source"] = json!("exchange");
         }
         if hold_live {
             params["hold_live"] = json!(true);
@@ -8372,7 +8374,7 @@ fn test_client_schema_reaches_each_client_leg_of_a_planned_request(
             .unwrap();
 
         let legs = client_legs(&fixture);
-        let schemas: Vec<Option<String>> = fixture
+        let schemas: Vec<(Option<String>, Option<String>)> = fixture
             .recorder
             .borrow()
             .iter()
@@ -8382,9 +8384,12 @@ fn test_client_schema_reaches_each_client_leg_of_a_planned_request(
                     DataCommand::Request(RequestCommand::Quotes(cmd)) => cmd.params.as_ref(),
                     _ => None,
                 };
-                params
-                    .and_then(|params| params.get_str("schema"))
-                    .map(str::to_owned)
+                let leg_param = |key| {
+                    params
+                        .and_then(|params| params.get_str(key))
+                        .map(str::to_owned)
+                };
+                (leg_param("schema"), leg_param("ts_event_source"))
             })
             .collect();
         for &leg in &legs {
@@ -8401,9 +8406,12 @@ fn test_client_schema_reaches_each_client_leg_of_a_planned_request(
         windows,
         vec![("trades", rest.0, rest.1), ("quotes", rest.0, rest.1)]
     );
-    assert_eq!(schemas, vec![Some("tbbo".to_owned()); 2]);
+    assert_eq!(
+        schemas,
+        vec![(Some("tbbo".to_owned()), Some("exchange".to_owned())); 2]
+    );
     assert_eq!(plain_windows, windows);
-    assert_eq!(plain_schemas, vec![None, None]);
+    assert_eq!(plain_schemas, vec![(None, None); 2]);
     assert_eq!(delivered, plain_delivered);
     assert!(
         delivered.iter().any(|merged| matches!(
@@ -8416,12 +8424,15 @@ fn test_client_schema_reaches_each_client_leg_of_a_planned_request(
 }
 
 /// `schema` on a `quotes` request keeps its refusal, `client_schema` beside it or not; a
-/// `client_schema` that is not a string is refused before dispatch.
+/// `client_schema` that is not a string, and a `client_ts_event_source` other than `"exchange"`,
+/// are refused before dispatch.
 #[cfg(feature = "streaming")]
 #[rstest]
 #[case::schema(json!({"schema": "tbbo"}), "Cannot answer the quotes of a `quotes` request: its `schema` sends it to its client, so its plan has no catalog leg")]
 #[case::both(json!({"schema": "tbbo", "client_schema": "tbbo"}), "Cannot answer the quotes of a `quotes` request: its `schema` sends it to its client, so its plan has no catalog leg")]
 #[case::not_a_string(json!({"client_schema": 1}), "Cannot plan the client legs of a request: `client_schema` must be a string")]
+#[case::ts_event_receive(json!({"client_ts_event_source": "receive"}), "Cannot plan the client legs of a request: `client_ts_event_source` must be \"exchange\"")]
+#[case::ts_event_not_a_string(json!({"client_ts_event_source": true}), "Cannot plan the client legs of a request: `client_ts_event_source` must be \"exchange\"")]
 fn test_schema_params_refused_before_dispatch(
     #[case] extra: Value,
     #[case] reason: &str,

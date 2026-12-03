@@ -67,6 +67,16 @@ const PARAM_SUBSCRIPTION_NAME: &str = "subscription_name";
 /// Params key of a quotes or trades request: the `schema` each of its client legs carries, so its
 /// plan keeps its catalog leg (a `schema` sends the whole request to its client).
 const PARAM_CLIENT_SCHEMA: &str = "client_schema";
+/// Params key of a quotes or trades request, `"exchange"`: each of its client legs carries
+/// `ts_event_source` = `"exchange"`, a client's own param (Databento's history client then stamps
+/// each tick's `ts_event` with the exchange's time, as a catalog converted with that option does;
+/// only `ts_event` is aligned, `ts_init` stays the client's). Its catalog leg ignores it.
+const PARAM_CLIENT_TS_EVENT_SOURCE: &str = "client_ts_event_source";
+// The client legs' params a request's client-leg params set: (the request's key, the leg's key)
+const CLIENT_LEG_PARAMS: [(&str, &str); 2] = [
+    (PARAM_CLIENT_SCHEMA, "schema"),
+    (PARAM_CLIENT_TS_EVENT_SOURCE, "ts_event_source"),
+];
 pub(super) const PARAM_FROM_DAY_START: &str = "from_day_start";
 const CATALOG_CLIENT_ID: &str = "CATALOG";
 /// Why a part of the window of a request that builds bars has no source.
@@ -248,16 +258,28 @@ impl DataEngine {
         Ok(())
     }
 
-    /// Admits a request that sets `client_schema`, or refuses it when the value is not a string.
-    pub(super) fn admit_client_schema(request: &RequestCommand) -> anyhow::Result<()> {
-        match request_params(request).and_then(|params| params.get(PARAM_CLIENT_SCHEMA)) {
-            Some(value) if !value.is_string() => {
-                anyhow::bail!(
-                    "Cannot plan the client legs of a request: `client_schema` must be a string"
-                )
-            }
-            _ => Ok(()),
+    /// Admits a request that sets `client_schema` or `client_ts_event_source`, or refuses it when
+    /// `client_schema` is not a string or `client_ts_event_source` is not `"exchange"`.
+    pub(super) fn admit_client_leg_params(request: &RequestCommand) -> anyhow::Result<()> {
+        let params = request_params(request);
+        if let Some(value) = params.and_then(|params| params.get(PARAM_CLIENT_SCHEMA))
+            && !value.is_string()
+        {
+            anyhow::bail!(
+                "Cannot plan the client legs of a request: `client_schema` must be a string"
+            );
         }
+
+        if let Some(value) = params.and_then(|params| params.get(PARAM_CLIENT_TS_EVENT_SOURCE))
+            && value.as_str() != Some("exchange")
+        {
+            anyhow::bail!(
+                "Cannot plan the client legs of a request: `client_ts_event_source` must be \
+                 \"exchange\""
+            );
+        }
+
+        Ok(())
     }
 
     /// Writes `response` back to a catalog when `request` asks for it (`update_catalog`).
@@ -656,7 +678,7 @@ impl DataEngine {
         let leg_request = |(start, end): (u64, u64)| {
             let start = UnixNanos::from(start).to_datetime_utc();
             let end = UnixNanos::from(end).to_datetime_utc();
-            with_client_schema(with_dates_for_pipeline(req, Some(start), Some(end), now_ns))
+            with_client_leg_params(with_dates_for_pipeline(req, Some(start), Some(end), now_ns))
         };
         for part in missing_intervals {
             let Some(quotes_missing) = &quotes_missing else {
@@ -761,7 +783,7 @@ impl DataEngine {
             let start = UnixNanos::from(start).to_datetime_utc();
             let end = UnixNanos::from(end).to_datetime_utc();
             let request = with_dates_for_pipeline(&member, Some(start), Some(end), now_ns);
-            plan.push(RequestLeg::Client(with_client_schema(request)));
+            plan.push(RequestLeg::Client(with_client_leg_params(request)));
         }
 
         plan.extend(uncovered.map(|(start, end)| RequestLeg::Terminal {
@@ -1930,28 +1952,33 @@ fn request_limit(request: &RequestCommand) -> Option<std::num::NonZeroUsize> {
     }
 }
 
-/// Returns `request`, a client leg, carrying `schema` = its `client_schema` when it is a quotes or
-/// trades request that sets it (its quotes leg copies its params: see [`client_quotes_leg`]).
-fn with_client_schema(request: RequestCommand) -> RequestCommand {
-    let Some(schema) = request_params(&request)
-        .and_then(|params| params.get(PARAM_CLIENT_SCHEMA))
-        .cloned()
-    else {
+/// Returns `request`, a client leg, carrying `schema` = its `client_schema` and
+/// `ts_event_source` = its `client_ts_event_source` when it is a quotes or trades request that
+/// sets them (its quotes leg copies its params: see [`client_quotes_leg`]).
+fn with_client_leg_params(request: RequestCommand) -> RequestCommand {
+    let Some(params) = request_params(&request) else {
         return request;
     };
-    let with_schema = |params: Option<&Params>| {
-        let mut map = params.map_or_default(|params| IndexMap::clone(params));
-        map.insert("schema".to_owned(), schema);
-        Some(Params::new(map))
+    let mut leg_params: Option<IndexMap<String, Value>> = None;
+    for &(key, leg_key) in &CLIENT_LEG_PARAMS {
+        if let Some(value) = params.get(key) {
+            leg_params
+                .get_or_insert_with(|| IndexMap::clone(params))
+                .insert(leg_key.to_owned(), value.clone());
+        }
+    }
+    let Some(leg_params) = leg_params else {
+        return request;
     };
+    let leg_params = Some(Params::new(leg_params));
 
     match request {
         RequestCommand::Trades(mut cmd) => {
-            cmd.params = with_schema(cmd.params.as_ref());
+            cmd.params = leg_params;
             RequestCommand::Trades(cmd)
         }
         RequestCommand::Quotes(mut cmd) => {
-            cmd.params = with_schema(cmd.params.as_ref());
+            cmd.params = leg_params;
             RequestCommand::Quotes(cmd)
         }
         request => request,

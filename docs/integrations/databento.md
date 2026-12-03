@@ -574,7 +574,9 @@ Nautilus data requires at least two timestamps (per the `Data` contract):
 - `ts_init`: UNIX timestamp (nanoseconds) when the data instance was created.
 
 Quote and trade-like schemas map Databento `ts_recv` to Nautilus `ts_event` because it is more reliable and
-monotonically increases per Databento symbol. Bars use the DBN bar interval timestamp.
+monotonically increases per Databento symbol. A historical quotes or trades request with
+`params["ts_event_source"] = "exchange"` stamps `ts_event` with the record header's `ts_event` (the
+matching-engine time) instead; `ts_init` keeps `ts_recv`. Bars use the DBN bar interval timestamp.
 `bars_timestamp_on_close` controls whether Nautilus bars use the interval open or close timestamp.
 `InstrumentStatus` uses the DBN record header `ts_event`. `DatabentoImbalance` and `DatabentoStatistics`
 preserve Databento timestamp fields because they are adapter-specific types.
