@@ -23,6 +23,9 @@ use super::*;
 
 thread_local! {
     static CONNECTION_LOGS: RefCell<Vec<(Level, String)>> = const { RefCell::new(Vec::new()) };
+    /// The engine's log lines on this thread while a test captures them (see
+    /// [`capture_engine_logs`]).
+    static ENGINE_LOGS: RefCell<Option<Vec<(Level, String)>>> = const { RefCell::new(None) };
 }
 
 #[rstest]
@@ -846,14 +849,28 @@ fn test_external_client_book_batch_logs_each_failed_member(
     assert!(engine.has_book_subscription(&fresh));
 }
 
-fn capture_connection_logs() {
+fn install_test_logger() {
     static INIT: Once = Once::new();
     INIT.call_once(|| {
         log::set_logger(&ConnectionLogCapture).expect("test logger already installed");
         log::set_max_level(LevelFilter::Trace);
     });
+}
 
+fn capture_connection_logs() {
+    install_test_logger();
     CONNECTION_LOGS.with_borrow_mut(Vec::clear);
+}
+
+/// Captures the log lines of the data engine and its modules on this thread from now on.
+pub(super) fn capture_engine_logs() {
+    install_test_logger();
+    ENGINE_LOGS.with_borrow_mut(|logs| *logs = Some(Vec::new()));
+}
+
+/// The engine's log lines captured on this thread since [`capture_engine_logs`].
+pub(super) fn take_engine_logs() -> Vec<(Level, String)> {
+    ENGINE_LOGS.with_borrow_mut(|logs| logs.as_mut().map_or_default(std::mem::take))
 }
 
 fn take_connection_logs() -> Vec<(Level, String)> {
@@ -874,6 +891,14 @@ impl Log for ConnectionLogCapture {
         if self.enabled(record.metadata()) {
             CONNECTION_LOGS.with_borrow_mut(|messages| {
                 messages.push((record.level(), record.args().to_string()));
+            });
+        }
+
+        if record.target().starts_with("nautilus_data::engine") {
+            ENGINE_LOGS.with_borrow_mut(|logs| {
+                if let Some(logs) = logs {
+                    logs.push((record.level(), record.args().to_string()));
+                }
             });
         }
     }

@@ -41,6 +41,7 @@ use nautilus_core::{
 use nautilus_model::{
     data::{DataRef, QuoteTick, TradeTick},
     identifiers::{ClientId, InstrumentId},
+    types::Quantity,
 };
 use serde_json::Value;
 
@@ -84,6 +85,9 @@ pub(super) struct LiveHold {
     /// Whether the alert that plans the waiting request is set (at its first held trade).
     resume_set: bool,
     held: Vec<Held>,
+    /// The `ts_event` and size of each trade of the answer at or after the first held trade's
+    /// `ts_event`, as the answer passes (see [`DataEngine::note_answer_trades`]).
+    answer_trades: Vec<(UnixNanos, Quantity)>,
 }
 
 /// Routes the clock alerts of a waiting `hold_live` request back to the engine, through a weak
@@ -244,6 +248,7 @@ impl DataEngine {
                 parked: None,
                 resume_set: false,
                 held: Vec::new(),
+                answer_trades: Vec::new(),
             },
         );
         Ok(())
@@ -542,6 +547,11 @@ impl DataEngine {
             hold.instrument_id,
             hold.counts(),
         );
+        log::info!(
+            "Live tail seam of {} for the request {request_id}: {}",
+            hold.instrument_id,
+            hold.seam(last_trade),
+        );
 
         if let Some(closing) = closing
             && !closing.pending.is_empty()
@@ -604,6 +614,33 @@ impl DataEngine {
                 self.send_interleaved_quotes(tail, quotes);
             }
         }
+    }
+
+    /// Keeps, for the seam's report (see [`LiveHold::seam`]), the `ts_event` and size of each of
+    /// `trades`, a part of the answer of `request_id`, at or after the first held trade's
+    /// `ts_event`, once a trade is held: a request that waited for a live trade has one before
+    /// its answer starts; one that did not keeps those that pass after it.
+    pub(super) fn note_answer_trades(&mut self, request_id: UUID4, trades: &[TradeTick]) {
+        if self.live_holds.is_empty() {
+            return;
+        }
+
+        let Some(hold) = self
+            .live_holds
+            .values_mut()
+            .find(|hold| hold.request_id == request_id)
+        else {
+            return;
+        };
+        let Some(first) = hold.first_trade() else {
+            return;
+        };
+        hold.answer_trades.extend(
+            trades
+                .iter()
+                .filter(|trade| trade.ts_event >= first)
+                .map(|trade| (trade.ts_event, trade.size)),
+        );
     }
 
     fn take_live_hold(&mut self, request_id: UUID4) -> Option<LiveHold> {
@@ -710,6 +747,65 @@ impl LiveHold {
         )
     }
 
+    fn first_trade(&self) -> Option<UnixNanos> {
+        self.held
+            .iter()
+            .find_map(Held::trade)
+            .map(|trade| trade.ts_event)
+    }
+
+    // The seam of an admitted answer whose last trade's exchange time is `last_trade`: where the
+    // answer ends and the held trades begin, what the cut dropped and kept, and the overlap
+    // check over the first held trade's exchange time through `last_trade`, both inclusive: the
+    // answer's trades in it against the dropped held trades in it, each a count and a summed
+    // size. A venue groups fills apart from Databento, so the counts can differ; the sizes agree
+    // when no trade is missing or doubled at the seam. A report only: nothing is refused on it
+    fn seam(&self, last_trade: Option<UnixNanos>) -> String {
+        let first = self.first_trade();
+        let trades = || self.held.iter().filter_map(Held::trade);
+        let dropped = |trade: &TradeTick| last_trade.is_some_and(|last| trade.ts_event <= last);
+        let dropped_count = trades().filter(|trade| dropped(trade)).count();
+        let kept_count = trades().count() - dropped_count;
+        let first_kept = trades().find(|trade| !dropped(trade)).map(|t| t.ts_event);
+        let quotes = self.held.len() - trades().count();
+
+        let overlap = match (first, last_trade) {
+            (Some(first), Some(last)) => {
+                let within = |ts: UnixNanos| first <= ts && ts <= last;
+                let answer = if exchange_times_stamped(self.params.as_ref()) {
+                    sized(
+                        self.answer_trades
+                            .iter()
+                            .filter(|(ts, _)| within(*ts))
+                            .map(|(_, size)| *size),
+                    )
+                } else {
+                    "exchange times not available".to_owned()
+                };
+                let held = sized(
+                    trades()
+                        .filter(|trade| dropped(trade) && within(trade.ts_event))
+                        .map(|trade| trade.size),
+                );
+                format!(
+                    "overlap {} through {}: answer {answer}, dropped {held}",
+                    first.as_u64(),
+                    last.as_u64(),
+                )
+            }
+            _ => "no overlap to check".to_owned(),
+        };
+
+        format!(
+            "answer's last trade (exchange time) {}, first held trade {}; the cut dropped \
+             {dropped_count} held trades and kept {kept_count}, the first kept {}; {quotes} held \
+             quotes delivered; {overlap}",
+            nanos(last_trade),
+            nanos(first),
+            nanos(first_kept),
+        )
+    }
+
     fn counts(&self) -> String {
         let trades = self.held.iter().filter(|held| held.is_trade()).count();
         let quotes = self.held.len() - trades;
@@ -743,6 +839,28 @@ fn last_trade_exchange_ts(answer: &TradesResponse) -> Option<UnixNanos> {
         .as_ref()?
         .get_u64(PARAMS_LAST_TRADE_EXCHANGE_TS)
         .map(UnixNanos::from)
+}
+
+// Whether the answer's trades carry the exchange's time in `ts_event`: the request asked it of
+// its client legs (`client_ts_event_source`) or of its client (`ts_event_source`)
+fn exchange_times_stamped(params: Option<&Params>) -> bool {
+    params.is_some_and(|params| {
+        ["client_ts_event_source", "ts_event_source"]
+            .iter()
+            .any(|key| params.get_str(key) == Some("exchange"))
+    })
+}
+
+// `sizes` as "N trades of size S"
+fn sized(sizes: impl Iterator<Item = Quantity>) -> String {
+    let (count, total) = sizes.fold((0_usize, None), |(count, total), size| {
+        (
+            count + 1,
+            Some(total.map_or(size, |total: Quantity| total + size)),
+        )
+    });
+    let total = total.map_or_else(|| "0".to_owned(), |total| total.to_string());
+    format!("{count} trades of size {total}")
 }
 
 fn resume_alert(request_id: UUID4) -> String {

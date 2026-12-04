@@ -18,6 +18,7 @@
 
 use std::sync::Arc;
 
+use log::Level;
 use nautilus_common::{
     messages::data::{
         PARAMS_AVAILABLE_END, PARAMS_LAST_TRADE_EXCHANGE_TS, PARAMS_LIVE_TAIL, PARAMS_PLANNED_END,
@@ -26,7 +27,10 @@ use nautilus_common::{
 };
 use nautilus_model::instruments::stubs::equity_aapl;
 
-use super::*;
+use super::{
+    clients::{capture_engine_logs, take_engine_logs},
+    *,
+};
 
 const SECOND: u64 = 1_000_000_000;
 // A minute boundary
@@ -770,7 +774,11 @@ impl WaitingRig {
     }
 
     fn live_trade(&self, trade_id: &str, second: u64) {
-        let trade = make_trade(self.instrument_id, "100.00", 10, trade_id, at(second));
+        self.live_trade_of(trade_id, second, 10);
+    }
+
+    fn live_trade_of(&self, trade_id: &str, second: u64, size: u64) {
+        let trade = make_trade(self.instrument_id, "100.00", size, trade_id, at(second));
         self.engine.borrow_mut().process_data(Data::Trade(trade));
     }
 
@@ -818,10 +826,28 @@ impl WaitingRig {
         end: u64,
         now: u64,
     ) {
+        let history: Vec<(&str, u64, u64)> = history
+            .iter()
+            .map(|&(id, second)| (id, second, 10))
+            .collect();
+        self.answer_sized(request_id, &history, last_trade_second, end, now);
+    }
+
+    /// As [`Self::answer`], each trade of `history` with its size.
+    fn answer_sized(
+        &self,
+        request_id: UUID4,
+        history: &[(&str, u64, u64)],
+        last_trade_second: u64,
+        end: u64,
+        now: u64,
+    ) {
         self.advance_to(now);
         let trades: Vec<TradeTick> = history
             .iter()
-            .map(|(id, second)| make_trade(self.instrument_id, "100.00", 10, id, at(*second)))
+            .map(|&(id, second, size)| {
+                make_trade(self.instrument_id, "100.00", size, id, at(second))
+            })
             .collect();
         self.engine
             .borrow_mut()
@@ -1063,5 +1089,135 @@ fn test_waiting_request_refused_before_dispatch(
     assert!(
         reason.starts_with(&format!("{REFUSED}: {expected}")),
         "{reason}"
+    );
+}
+
+/// A waiting request's seam, logged as one line when its tail is delivered: the answer's last
+/// trade (exchange time 310 s) and the first held trade (309 s); the cut drops the two held
+/// trades at or before 310 s (a venue's grouped fills, 30 at 309 s and 20 at 310 s) and keeps
+/// the one after (311 s); the held quote is delivered; over 309 s through 310 s the answer's
+/// three trades (10 and 20 at 309 s, 20 at 310 s) against the two dropped: the counts differ,
+/// the summed sizes agree. Without the exchange's time on the answer's trades (no
+/// `ts_event_source`) its side reads so. Neither the planned-end part nor the tail's mark warns
+/// of an empty response.
+#[rstest]
+#[case::exchange_times(true)]
+#[case::receive_times(false)]
+fn test_waiting_request_logs_its_seam(
+    #[case] exchange_times: bool,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+) {
+    let _ = stub_msgbus;
+    capture_engine_logs();
+    let rig = WaitingRig::new(client_id);
+    let mut extra = json!({ "hold_live_deadline_ms": 60_000 });
+    if exchange_times {
+        extra["ts_event_source"] = json!("exchange");
+    }
+    let (request_id, saver) = rig.request(&extra);
+
+    rig.advance_to(305);
+    rig.live_quote(305);
+    rig.advance_to(309);
+    rig.live_trade_of("g0", 309, 30);
+    rig.live_trade_of("g1", 310, 20);
+    rig.advance_to(310);
+    rig.advance_to(311);
+    rig.live_trade_of("t2", 311, 10);
+    rig.answer_sized(
+        request_id,
+        &[
+            ("h0", 250, 10),
+            ("a1", 309, 10),
+            ("a2", 309, 20),
+            ("a3", 310, 20),
+        ],
+        310,
+        310,
+        315,
+    );
+
+    assert_eq!(planned_end(&saver), Some(at(310)));
+    assert!(failure(&saver).is_none());
+    let logs = take_engine_logs();
+    let seam: Vec<&str> = logs
+        .iter()
+        .filter(|(_, line)| line.starts_with("Live tail seam"))
+        .map(|(_, line)| line.as_str())
+        .collect();
+    let answer = if exchange_times {
+        "3 trades of size 50"
+    } else {
+        "exchange times not available"
+    };
+    assert_eq!(
+        seam,
+        [format!(
+            "Live tail seam of AAPL.XNAS for the request {request_id}: answer's last trade \
+             (exchange time) {}, first held trade {}; the cut dropped 2 held trades and kept 1, \
+             the first kept {}; 1 held quotes delivered; overlap {} through {}: answer {answer}, \
+             dropped 2 trades of size 50",
+            at(310),
+            at(309),
+            at(311),
+            at(309),
+            at(310),
+        )],
+    );
+    assert!(
+        !logs
+            .iter()
+            .any(|(level, line)| *level == Level::Warn && line.starts_with("Received empty")),
+        "{logs:?}",
+    );
+}
+
+/// An empty answer to an ordinary trades request still warns.
+#[rstest]
+fn test_ordinary_empty_trades_answer_warns(
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+) {
+    let _ = stub_msgbus;
+    capture_engine_logs();
+    let rig = WaitingRig::new(client_id);
+    let request_id = UUID4::new();
+    rig.engine
+        .borrow_mut()
+        .execute_request(RequestCommand::Trades(RequestTrades::new(
+            rig.instrument_id,
+            None,
+            None,
+            None,
+            Some(rig.client_id),
+            request_id,
+            UnixNanos::default(),
+            None,
+        )))
+        .unwrap();
+    rig.engine
+        .borrow_mut()
+        .response_envelope(DataResponseEnvelope::new(
+            DataResponse::Trades(TradesResponse::new(
+                request_id,
+                rig.client_id,
+                rig.instrument_id,
+                Vec::new(),
+                None,
+                None,
+                UnixNanos::default(),
+                None,
+            )),
+            true,
+            None,
+        ));
+
+    let logs = take_engine_logs();
+    assert!(
+        logs.iter().any(|(level, line)| *level == Level::Warn
+            && line.starts_with("Received empty TradeTick response for")
+            && line.ends_with(&request_id.to_string())),
+        "{logs:?}",
     );
 }

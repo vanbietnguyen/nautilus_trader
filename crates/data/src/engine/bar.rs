@@ -850,6 +850,8 @@ impl DataEngine {
             .get(&request_id)
             .map_or_default(|interleaved| Rc::clone(&interleaved.bars));
         let mut pending = Vec::new();
+        // A `hold_live` request's report of its seam (see `live_tail`)
+        self.note_answer_trades(request_id, &resp.data);
 
         for trade in resp.data.iter() {
             // The closes due before the trade, each bar before it
