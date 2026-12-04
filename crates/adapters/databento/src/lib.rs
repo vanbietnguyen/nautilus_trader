@@ -79,5 +79,8 @@ pub mod factories;
 #[cfg(feature = "live")]
 pub mod live;
 
+#[cfg(feature = "live")]
+mod replay;
+
 #[cfg(feature = "python")]
 pub mod python;
