@@ -8692,3 +8692,174 @@ fn test_planned_answer_carries_where_its_client_legs_really_ended(
         .collect();
     assert_eq!(tail, expected_tail);
 }
+
+/// A `hold_live` request that names `hold_live_deadline_ms`, planned on a catalog (trades and
+/// quotes through 09:59:59.999999999), waits: no leg goes out and its requester gets nothing
+/// until one second after its first held trade (10:00:40); then its requester first gets the
+/// payload-free part carrying its new end, 10:00:41 (the engine clock's time), and its client
+/// legs ask the rest of the window through that end. Its trades leg answered through that end,
+/// as the Databento adapter completes a leg from a live replay, holds the first held trade
+/// (exchange time 10:00:40), so the answer is admitted and the cut keeps only the trade held
+/// after it.
+#[cfg(feature = "streaming")]
+#[rstest]
+fn test_waiting_request_plans_its_client_legs_through_its_new_end(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+) {
+    use nautilus_common::messages::data::{
+        PARAMS_LAST_TRADE_EXCHANGE_TS, PARAMS_LIVE_TAIL, PARAMS_PLANNED_END,
+    };
+
+    let _ = stub_msgbus;
+    let t = edge_ns;
+    let clock = Rc::new(RefCell::new(super::live_tail::LiveStandIn(
+        VirtualClock::new(),
+    )));
+    let _ = clock
+        .borrow_mut()
+        .0
+        .advance_time(UnixNanos::from(t("10:00:30")), true);
+    let fixture = join_fixture_on(
+        audusd_sim,
+        client_id,
+        Venue::test_default(),
+        Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
+        None,
+    );
+    let instrument_id = fixture.instrument_id;
+    let minute = bar_type_of(instrument_id, "1-MINUTE");
+    let _catalog_dir = register_quoted_catalog(
+        &fixture,
+        "waiting-planned-end",
+        &[merged_run(
+            (t("09:59:00"), t("10:00:00") - 1),
+            &[quote_at(t("09:59:00.010"))],
+            &[(t("09:59:30"), "t1")],
+        )],
+    );
+    let params = json!({
+        "bar_types": [minute.to_string()],
+        "update_subscriptions": true,
+        "interleave": true,
+        "quotes": true,
+        "quotes_at": "unsided_trades",
+        "client_schema": "tbbo",
+        "hold_live": true,
+        "hold_live_deadline_ms": 60_000,
+    });
+    let request = windowed_trades_request(&fixture, (t("09:59:00"), t("10:00:20")), params);
+    let request_id = *request.request_id();
+    let (handler, saver) = get_typed_message_saving_handler::<DataResponseEnvelope>(None);
+    msgbus::register_response_handler(&request_id, handler);
+    fixture
+        .engine
+        .borrow_mut()
+        .execute_request(request)
+        .unwrap();
+
+    let advance = |time: &str| {
+        let events = clock
+            .borrow_mut()
+            .0
+            .advance_time(UnixNanos::from(t(time)), true);
+        let handlers = clock.borrow().0.match_handlers(events);
+        for handler in handlers {
+            handler.callback.call(handler.event);
+        }
+    };
+    let hold = |time: &str, id: &str| {
+        let trade = unsided_trade(instrument_id, t(time), "1.0002", id);
+        fixture.engine.borrow_mut().process_data(Data::Trade(trade));
+    };
+
+    advance("10:00:40");
+    hold("10:00:40", "live-a");
+    assert!(fixture.recorder.borrow().is_empty());
+    assert!(saver.get_messages().is_empty());
+
+    advance("10:00:41");
+    hold("10:00:41.500", "live-b");
+
+    let legs = client_legs(&fixture);
+    assert_eq!(
+        legs.iter()
+            .map(|&(kind, start, end, _)| (kind, start, end))
+            .collect::<Vec<_>>(),
+        [
+            ("trades", t("10:00:00"), t("10:00:41")),
+            ("quotes", t("10:00:00"), t("10:00:41")),
+        ],
+    );
+    let envelopes = saver.get_messages();
+    let [first] = envelopes.as_slice() else {
+        panic!("one part before the legs answer: {envelopes:?}");
+    };
+    let Some(DataResponse::Trades(planned)) = first.response() else {
+        panic!("a trades part: {first:?}");
+    };
+    assert!(planned.data.is_empty());
+    assert!(!first.completed());
+    assert_eq!(
+        planned.params.as_ref().unwrap().get_u64(PARAMS_PLANNED_END),
+        Some(t("10:00:41")),
+    );
+
+    let ts_init = UnixNanos::from(t("10:00:45"));
+    for (kind, start, end, leg_id) in legs {
+        let response = if kind == "quotes" {
+            let (ts, bid, ask) = quote_at(t("10:00:01"));
+            DataResponse::Quotes(QuotesResponse::new(
+                leg_id,
+                client_id,
+                instrument_id,
+                vec![make_quote(instrument_id, bid, ask, ts)],
+                Some(UnixNanos::from(start)),
+                Some(UnixNanos::from(end)),
+                ts_init,
+                None,
+            ))
+        } else {
+            DataResponse::Trades(TradesResponse::new(
+                leg_id,
+                client_id,
+                instrument_id,
+                vec![
+                    unsided_trade(instrument_id, t("10:00:06"), "1.0002", "t2"),
+                    unsided_trade(instrument_id, t("10:00:40"), "1.0002", "replayed-a"),
+                ],
+                Some(UnixNanos::from(start)),
+                Some(UnixNanos::from(end)),
+                ts_init,
+                Some(params_from_json(
+                    json!({ PARAMS_LAST_TRADE_EXCHANGE_TS: t("10:00:40") }),
+                )),
+            ))
+        };
+        fixture
+            .engine
+            .borrow_mut()
+            .response_envelope(DataResponseEnvelope::new(response, true, None));
+    }
+
+    let envelopes = saver.get_messages();
+    let terminal = envelopes.last().unwrap();
+    assert!(terminal.completed());
+    assert_eq!(terminal.failure_reason(), None);
+    let tail: Vec<String> = envelopes
+        .iter()
+        .filter_map(|envelope| match envelope.response() {
+            Some(DataResponse::Trades(r))
+                if r.params
+                    .as_ref()
+                    .is_some_and(|params| params.get_bool(PARAMS_LIVE_TAIL) == Some(true)) =>
+            {
+                Some(r.data.iter().map(|trade| trade.trade_id.to_string()))
+            }
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(tail, ["live-b"]);
+}

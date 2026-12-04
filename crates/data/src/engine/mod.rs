@@ -238,6 +238,8 @@ pub struct DataEngine {
     request_replays: AHashMap<UUID4, RequestReplay>,
     /// The live data held for each `hold_live` request, by its instrument, until its answer ends.
     live_holds: AHashMap<InstrumentId, live_tail::LiveHold>,
+    /// Routes the clock alerts of a parked `hold_live` request back to the engine.
+    live_hold_alarm: Option<Rc<live_tail::LiveHoldAlarm>>,
     option_chain_bootstrapper: Option<Rc<OptionChainBootstrapper>>,
     pending_option_chain_requests: IndexMap<UUID4, PendingOptionChainRequest>,
     option_chain_greeks_bootstraps: AHashMap<(OptionSeriesId, UUID4), OptionChainGreeksBootstrap>,
@@ -332,6 +334,7 @@ impl DataEngine {
             deferred_bars: Rc::new(RefCell::new(VecDeque::new())),
             interleaved_requests: AHashMap::new(),
             live_holds: AHashMap::new(),
+            live_hold_alarm: None,
             request_replays: AHashMap::new(),
             option_chain_bootstrapper: None,
             pending_option_chain_requests: IndexMap::new(),
@@ -392,6 +395,7 @@ impl DataEngine {
         let weak = WeakCell::from(Rc::downgrade(engine));
         engine.borrow_mut().continuous_future_roller =
             Some(Rc::new(ContinuousFutureRoller::new(engine)));
+        engine.borrow_mut().live_hold_alarm = Some(Rc::new(live_tail::LiveHoldAlarm::new(engine)));
         engine.borrow_mut().option_chain_bootstrapper =
             Some(Rc::new(OptionChainBootstrapper::new(engine)));
 
@@ -1664,7 +1668,16 @@ impl DataEngine {
         admit_quotes_at(&req)?;
         // A `hold_live` request is admitted last, as it starts holding its live data
         self.admit_live_hold(&req)?;
+        // One that names a deadline waits there for its first held live trade (see `live_tail`)
+        let Some(req) = self.park_live_hold(req)? else {
+            return Ok(());
+        };
 
+        self.execute_admitted_request(req)
+    }
+
+    /// Executes `req` once it is admitted: a parked `hold_live` request resumes here.
+    pub(super) fn execute_admitted_request(&mut self, req: RequestCommand) -> anyhow::Result<()> {
         // A `quotes` request is admitted on its whole route and plan before any of it runs
         if carries_quotes(&req) {
             #[cfg(feature = "streaming")]

@@ -17,17 +17,27 @@
 //! and quotes of its instrument are held from the request on, and its answer, when it reaches
 //! them, delivers them as its last parts (what callers get is documented on
 //! `DataActor::request_trades`, `nautilus_common::actor`).
+//!
+//! A `hold_live` request that names `hold_live_deadline_ms` (an open session) is not planned at
+//! once: it waits in its hold for the first held live trade, then is planned with its `end` moved
+//! to one second after it, an end in the past that the answer can reach.
+
+use std::{cell::RefCell, rc::Rc};
 
 use indexmap::IndexMap;
 use nautilus_common::{
-    clock::VirtualClock,
+    clock::{Clock, VirtualClock},
     messages::data::{
         DataResponseEnvelope, PARAMS_AVAILABLE_END, PARAMS_LAST_TRADE_EXCHANGE_TS,
-        PARAMS_LIVE_TAIL, QuotesResponse, TradesResponse,
+        PARAMS_LIVE_TAIL, PARAMS_PLANNED_END, QuotesResponse, TradesResponse,
     },
     msgbus,
+    timer::{TimeEvent, TimeEventCallback},
 };
-use nautilus_core::{Params, UUID4, UnixNanos};
+use nautilus_core::{
+    Params, UUID4, UnixNanos, WeakCell,
+    datetime::{NANOSECONDS_IN_MILLISECOND, NANOSECONDS_IN_SECOND},
+};
 use nautilus_model::{
     data::{DataRef, QuoteTick, TradeTick},
     identifiers::{ClientId, InstrumentId},
@@ -37,7 +47,7 @@ use serde_json::Value;
 use super::{
     DataEngine, DataResponse, RequestCommand,
     bar::{ClosingPart, trades_part},
-    request_bar_aggregation_from_params, request_params,
+    bar_aggregator_key, request_bar_aggregation_from_params, request_params,
     responses::parent_request_window,
 };
 
@@ -46,7 +56,16 @@ pub(super) const HOLD_LIVE: &str = "hold_live";
 /// Params key of a `hold_live` request: the venue's close, in UNIX nanoseconds, when its
 /// session is closed (absent while it is open).
 pub(super) const HOLD_LIVE_CLOSE: &str = "hold_live_close";
+/// Params key of a `hold_live` request in an open session: how long, in milliseconds, it waits
+/// for a live trade before it is planned (absent: it is planned at once).
+pub(super) const HOLD_LIVE_DEADLINE_MS: &str = "hold_live_deadline_ms";
 pub(super) const HOLD_LIVE_REFUSED: &str = "Cannot hold the live data of a `hold_live` request";
+
+/// How long after its first held live trade a waiting `hold_live` request is planned, its `end`
+/// the engine clock's time then. The pad is unmeasured: it is meant to let the history source
+/// record that trade before the end it is asked for; the admission of the answer (its last trade
+/// at or after the first held one) remains the safeguard.
+const RESUME_PAD_NS: u64 = NANOSECONDS_IN_SECOND;
 
 /// The live trades and quotes of one instrument held for a `hold_live` request, in arrival
 /// order, with what its tail's parts carry when its answer has no payload.
@@ -58,7 +77,51 @@ pub(super) struct LiveHold {
     window: (Option<UnixNanos>, Option<UnixNanos>),
     params: Option<Params>,
     close: Option<UnixNanos>,
+    /// `hold_live_deadline_ms`: the request waits for a live trade before it is planned.
+    deadline_ms: Option<u64>,
+    /// The request while it waits (see [`DataEngine::park_live_hold`]).
+    parked: Option<RequestCommand>,
+    /// Whether the alert that plans the waiting request is set (at its first held trade).
+    resume_set: bool,
     held: Vec<Held>,
+}
+
+/// Routes the clock alerts of a waiting `hold_live` request back to the engine, through a weak
+/// reference (the clock owns the alert's callback), as `ContinuousFutureRoller` does.
+#[derive(Debug)]
+pub(super) struct LiveHoldAlarm {
+    engine: WeakCell<DataEngine>,
+}
+
+impl LiveHoldAlarm {
+    pub(super) fn new(engine: &Rc<RefCell<DataEngine>>) -> Self {
+        Self {
+            engine: WeakCell::from(Rc::downgrade(engine)),
+        }
+    }
+
+    // Sets the alert `name` at `at` on `clock`, which calls `fire` on the engine for `request_id`
+    fn set(
+        self: &Rc<Self>,
+        clock: &Rc<RefCell<dyn Clock>>,
+        name: &str,
+        at: UnixNanos,
+        request_id: UUID4,
+        fire: fn(&mut DataEngine, UUID4),
+    ) -> anyhow::Result<()> {
+        let alarm = Rc::clone(self);
+        let callback_fn: Rc<dyn Fn(TimeEvent)> = Rc::new(move |_event| {
+            if let Some(engine) = alarm.engine.upgrade() {
+                fire(&mut engine.borrow_mut(), request_id);
+            }
+        });
+        clock.borrow_mut().set_time_alert_ns(
+            name,
+            at,
+            Some(TimeEventCallback::from(callback_fn)),
+            Some(true),
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -76,7 +139,8 @@ impl DataEngine {
     ///
     /// Returns an error if the value is not a boolean; the engine's clock is virtual (a
     /// backtest); the request is not a trades request setting `interleave`, `bar_types` and
-    /// `update_subscriptions`; `hold_live_close` is not an integer; or its instrument is held
+    /// `update_subscriptions`; `hold_live_close` is not an integer; `hold_live_deadline_ms` is
+    /// not a positive integer, or is named with `hold_live_close`; or its instrument is held
     /// already, or has a live trades or quotes subscription in this engine.
     pub(super) fn admit_live_hold(&mut self, req: &RequestCommand) -> anyhow::Result<()> {
         let params = request_params(req);
@@ -120,6 +184,23 @@ impl DataEngine {
             })?),
         };
 
+        let deadline_ms = match params.and_then(|params| params.get(HOLD_LIVE_DEADLINE_MS)) {
+            None => None,
+            Some(value) => Some(value.as_u64().filter(|ms| *ms > 0).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "{HOLD_LIVE_REFUSED}: `hold_live_deadline_ms` must be a positive integer of \
+                     milliseconds"
+                )
+            })?),
+        };
+
+        if deadline_ms.is_some() && close.is_some() {
+            anyhow::bail!(
+                "{HOLD_LIVE_REFUSED}: `hold_live_deadline_ms` waits for a live trade of an open \
+                 session, so it cannot be named with `hold_live_close`"
+            );
+        }
+
         if let Some(hold) = self.live_holds.get(instrument_id) {
             anyhow::bail!(
                 "{HOLD_LIVE_REFUSED}: the live data of {instrument_id} is held already, for the \
@@ -159,10 +240,225 @@ impl DataEngine {
                 window: parent_request_window(Some(req)),
                 params: params.cloned(),
                 close,
+                deadline_ms,
+                parked: None,
+                resume_set: false,
                 held: Vec::new(),
             },
         );
         Ok(())
+    }
+
+    /// Parks `req`, a request admitted with `hold_live_deadline_ms`, in its hold, plans nothing
+    /// and returns `None`; any other request is returned, to be planned at once.
+    ///
+    /// The request's builders of `bar_types` are reserved: made or reused, and set running, as
+    /// the request's own entry, as while a kept request runs. So a live bar subscription made
+    /// while it is parked is deferred behind the request exactly as then: the builder keeps its
+    /// handlers, buffering, and is set up live once the request's terminal part is out (see
+    /// `DataEngine::release_request_bar_aggregators`). The reservation is lifted just before the
+    /// request is planned, whose preparation then reuses the builders. Nothing else of the
+    /// request exists while it waits: no catalog session, no leg, nothing sent to its client.
+    /// An alert is set at the deadline (see [`Self::expire_live_hold`]); the first held trade
+    /// sets one to plan it (see [`Self::resume_live_hold`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the engine cannot set alerts (its message bus handlers are not
+    /// registered), a builder in `bar_types` is running already, or the deadline's alert cannot
+    /// be set. The request's terminal failure then drops its hold and releases its builders.
+    pub(super) fn park_live_hold(
+        &mut self,
+        req: RequestCommand,
+    ) -> anyhow::Result<Option<RequestCommand>> {
+        let request_id = *req.request_id();
+        let Some((instrument_id, deadline_ms)) = self
+            .live_holds
+            .values()
+            .find(|hold| hold.request_id == request_id)
+            .and_then(|hold| Some((hold.instrument_id, hold.deadline_ms?)))
+        else {
+            return Ok(Some(req));
+        };
+
+        let Some(alarm) = self.live_hold_alarm.clone() else {
+            anyhow::bail!(
+                "{HOLD_LIVE_REFUSED}: the engine cannot set the alerts a request with \
+                 `hold_live_deadline_ms` waits with (its message bus handlers are not registered)"
+            );
+        };
+
+        self.reserve_kept_builders(&req)?;
+
+        let now = self.clock.borrow().timestamp_ns().as_u64();
+        let deadline = now.saturating_add(deadline_ms.saturating_mul(NANOSECONDS_IN_MILLISECOND));
+        alarm.set(
+            &self.clock,
+            &deadline_alert(request_id),
+            UnixNanos::from(deadline),
+            request_id,
+            Self::expire_live_hold,
+        )?;
+
+        log::info!(
+            "Waiting up to {deadline_ms} ms for a live trade of {instrument_id} before planning \
+             the request {request_id}"
+        );
+        if let Some(hold) = self.live_holds.get_mut(&instrument_id) {
+            hold.parked = Some(req);
+        }
+        Ok(None)
+    }
+
+    /// Plans the parked request `request_id`, when it is still parked: its `end` becomes the
+    /// engine clock's time, in place (its ID unchanged), and its hold's window with it; its
+    /// deadline is cancelled and its builders' reservation lifted. One trades part with no
+    /// records, carrying that end as [`PARAMS_PLANNED_END`], goes to the requester first, not
+    /// completing the request; then the request runs from where it parked, not admitted again.
+    pub(super) fn resume_live_hold(&mut self, request_id: UUID4) {
+        let now = self.clock.borrow().timestamp_ns();
+        let Some(hold) = self
+            .live_holds
+            .values_mut()
+            .find(|hold| hold.request_id == request_id)
+        else {
+            return;
+        };
+        let Some(mut req) = hold.parked.take() else {
+            return;
+        };
+
+        if let RequestCommand::Trades(cmd) = &mut req {
+            cmd.end = Some(now.to_datetime_utc());
+        }
+        hold.window = parent_request_window(Some(&req));
+        let part = hold.planned_end_part(now);
+        log::info!(
+            "Planning the request {request_id} through {now} after its first held live trade of \
+             {}: {}",
+            hold.instrument_id,
+            hold.counts(),
+        );
+
+        self.clock
+            .borrow_mut()
+            .cancel_timer(&deadline_alert(request_id));
+        self.lift_kept_builders(request_id);
+        msgbus::send_response_part(&request_id, &DataResponse::Trades(part));
+
+        if let Err(e) = self.execute_admitted_request(req) {
+            self.process_response_envelope(DataResponseEnvelope::terminal(
+                request_id,
+                Some(e.to_string()),
+            ));
+        }
+    }
+
+    /// Ends the parked request `request_id` at its deadline when no live trade is held yet,
+    /// through the engine's terminal failure path, which drops its hold and releases its
+    /// reserved builders as for any failed kept request. With a trade held, the alert that plans
+    /// it is set and the deadline does nothing.
+    pub(super) fn expire_live_hold(&mut self, request_id: UUID4) {
+        let Some(hold) = self
+            .live_holds
+            .values()
+            .find(|hold| hold.request_id == request_id)
+            .filter(|hold| hold.parked.is_some() && !hold.resume_set)
+        else {
+            return;
+        };
+
+        let reason = format!(
+            "{HOLD_LIVE_REFUSED}: no live trade of {} was held within {} ms ({})",
+            hold.instrument_id,
+            hold.deadline_ms.unwrap_or_default(),
+            hold.counts(),
+        );
+        log::warn!("{reason}");
+        self.process_response_envelope(DataResponseEnvelope::terminal(request_id, Some(reason)));
+    }
+
+    // Sets the alert that plans the parked request `request_id`, one pad after now; a request
+    // whose alert cannot be set fails
+    fn set_resume_alert(&mut self, request_id: UUID4) {
+        let now = self.clock.borrow().timestamp_ns().as_u64();
+        let at = UnixNanos::from(now.saturating_add(RESUME_PAD_NS));
+        let result = match &self.live_hold_alarm {
+            Some(alarm) => alarm.set(
+                &self.clock,
+                &resume_alert(request_id),
+                at,
+                request_id,
+                Self::resume_live_hold,
+            ),
+            None => Err(anyhow::anyhow!("the engine cannot set alerts")),
+        };
+
+        if let Err(e) = result {
+            let reason = format!(
+                "{HOLD_LIVE_REFUSED}: the alert that plans it after its first held live trade \
+                 cannot be set: {e}"
+            );
+            log::error!("{reason}");
+            self.clock
+                .borrow_mut()
+                .cancel_timer(&deadline_alert(request_id));
+            self.process_response_envelope(DataResponseEnvelope::terminal(
+                request_id,
+                Some(reason),
+            ));
+        }
+    }
+
+    // Reserves the builders of `req`'s `bar_types` for it (see `park_live_hold`): its entry first,
+    // so its terminal failure releases what was made
+    fn reserve_kept_builders(&mut self, req: &RequestCommand) -> anyhow::Result<()> {
+        let request_id = *req.request_id();
+        let Some(state) = request_bar_aggregation_from_params(request_params(req))? else {
+            return Ok(());
+        };
+
+        if !self.can_start_request_bar_aggregators(request_id, &state) {
+            anyhow::bail!(
+                "{HOLD_LIVE_REFUSED}: one of the builders in `bar_types` is already running, so \
+                 it cannot be reserved"
+            );
+        }
+
+        self.request_bar_aggregations
+            .insert(request_id, state.clone());
+        for bar_type in &state.bar_types {
+            self.create_bar_aggregator_for_key(
+                *bar_type,
+                None,
+                state.skip_first_non_full_bar,
+                state.time_zone.clone(),
+            )?;
+            if let Some(aggregator) = self
+                .bar_aggregators
+                .get(&bar_aggregator_key(*bar_type, None))
+            {
+                aggregator.borrow_mut().set_is_running(true);
+            }
+        }
+        Ok(())
+    }
+
+    // Lifts the reservation of `request_id`'s builders, which stay with any deferred
+    // subscription's handlers, so its preparation reuses them
+    fn lift_kept_builders(&mut self, request_id: UUID4) {
+        let Some(state) = self.request_bar_aggregations.remove(&request_id) else {
+            return;
+        };
+
+        for bar_type in &state.bar_types {
+            if let Some(aggregator) = self
+                .bar_aggregators
+                .get(&bar_aggregator_key(*bar_type, None))
+            {
+                aggregator.borrow_mut().set_is_running(false);
+            }
+        }
     }
 
     /// Holds `data` when it is a live trade or quote of an instrument held by a `hold_live`
@@ -182,6 +478,13 @@ impl DataEngine {
             return false;
         };
         hold.held.push(held);
+
+        // The first held trade of a parked request sets the alert that plans it, once
+        if held.is_trade() && hold.parked.is_some() && !hold.resume_set {
+            hold.resume_set = true;
+            let request_id = hold.request_id;
+            self.set_resume_alert(request_id);
+        }
         true
     }
 
@@ -386,6 +689,27 @@ impl LiveHold {
         )
     }
 
+    // The first part of a parked request's answer: no records, the request's identity and window,
+    // and `end`, the end it is planned with
+    fn planned_end_part(&self, end: UnixNanos) -> TradesResponse {
+        let mut params = self
+            .params
+            .as_ref()
+            .map_or_default(|params| IndexMap::clone(params));
+        params.insert(PARAMS_PLANNED_END.to_owned(), Value::from(end.as_u64()));
+
+        TradesResponse::new(
+            self.request_id,
+            self.client_id,
+            self.instrument_id,
+            Vec::new(),
+            self.window.0,
+            self.window.1,
+            end,
+            Some(Params::new(params)),
+        )
+    }
+
     fn counts(&self) -> String {
         let trades = self.held.iter().filter(|held| held.is_trade()).count();
         let quotes = self.held.len() - trades;
@@ -419,6 +743,14 @@ fn last_trade_exchange_ts(answer: &TradesResponse) -> Option<UnixNanos> {
         .as_ref()?
         .get_u64(PARAMS_LAST_TRADE_EXCHANGE_TS)
         .map(UnixNanos::from)
+}
+
+fn resume_alert(request_id: UUID4) -> String {
+    format!("live-hold-resume:{request_id}")
+}
+
+fn deadline_alert(request_id: UUID4) -> String {
+    format!("live-hold-deadline:{request_id}")
 }
 
 fn nanos(ts: Option<UnixNanos>) -> String {

@@ -60,6 +60,12 @@ pub const PARAMS_LAST_TRADE_EXCHANGE_TS: &str = "last_trade_exchange_ts";
 /// after it carries the key too (see `DataActor::request_trades`).
 pub const PARAMS_LIVE_TAIL: &str = "live_tail";
 
+/// Params key of the first part of the answer of a `hold_live` trades request that waited for a
+/// live trade (it named `hold_live_deadline_ms`): the `end` the engine planned it with, in UNIX
+/// nanoseconds. That part holds no records and does not complete the request (see
+/// `DataActor::request_trades`).
+pub const PARAMS_PLANNED_END: &str = "planned_end";
+
 // Re-exports
 pub use identifiers::{
     IdentifierCountError, IntoBarTypes, IntoInstrumentIds, QuoteRouting, ensure_routable_bar_types,
