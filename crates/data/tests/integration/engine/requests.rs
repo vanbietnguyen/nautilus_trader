@@ -8693,6 +8693,57 @@ fn test_planned_answer_carries_where_its_client_legs_really_ended(
     assert_eq!(tail, expected_tail);
 }
 
+/// A merged answer whose last record is a quote completes with an empty trades part (its trades
+/// went out as earlier parts): that part is logged at debug, not warned of as an empty response.
+#[cfg(feature = "streaming")]
+#[rstest]
+fn test_merged_answer_ending_on_a_quote_does_not_warn_of_its_empty_closing_part(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    use log::Level;
+
+    let _ = stub_msgbus;
+    super::clients::capture_engine_logs();
+    let fixture = join_fixture(audusd_sim, client_id, venue, NY_2026_11_12_2000);
+    let t = edge_ns;
+    let window = (t("09:59:00"), t("10:00:00") - 1);
+    let delivered = run_merged(
+        &fixture,
+        "merged-ends-on-a-quote",
+        &[bar_type_of(fixture.instrument_id, "1-MINUTE")],
+        window,
+        &[merged_run(
+            window,
+            &[quote_at(t("09:59:10")), quote_at(t("09:59:50"))],
+            &[(t("09:59:30"), "t1")],
+        )],
+    );
+
+    let [.., closing, end] = delivered.as_slice() else {
+        panic!("a closing part and an end: {delivered:?}");
+    };
+    assert!(
+        matches!(closing, Merged::Trades(ids, _) if ids.is_empty()),
+        "{closing:?}"
+    );
+    assert!(matches!(end, Merged::End(None)), "{end:?}");
+    let logs = super::clients::take_engine_logs();
+    assert!(
+        !logs
+            .iter()
+            .any(|(level, line)| *level == Level::Warn && line.starts_with("Received empty")),
+        "{logs:?}",
+    );
+    assert!(
+        logs.iter().any(|(level, line)| *level == Level::Debug
+            && line.starts_with("Received the empty closing trades part of the merged answer")),
+        "{logs:?}",
+    );
+}
+
 /// A `hold_live` request that names `hold_live_deadline_ms`, planned on a catalog (trades and
 /// quotes through 09:59:59.999999999), waits: no leg goes out and its requester gets nothing
 /// until one second after its first held trade (10:00:40); then its requester first gets the

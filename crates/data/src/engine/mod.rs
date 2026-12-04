@@ -2091,6 +2091,14 @@ impl DataEngine {
         #[cfg(not(feature = "streaming"))]
         let _ = request;
 
+        // A leg of a `quotes` request whose pipeline it finishes yields the merged answer's
+        // closing trades part (see `send_quote_parts`)
+        let merged_answer = self
+            .request_pipeline_parent_request_id
+            .get(envelope.correlation_id())
+            .and_then(|(parent_id, _)| self.request_pipeline_parent_request.get(parent_id))
+            .is_some_and(sets_quotes);
+
         let Some(envelope) = self.handle_request_pipeline_response(envelope) else {
             return;
         };
@@ -2114,7 +2122,7 @@ impl DataEngine {
             return;
         };
 
-        self.route_response_payload(resp, envelope);
+        self.route_response_payload(resp, envelope, merged_answer);
     }
 
     fn finish_empty_response(&mut self, envelope: &DataResponseEnvelope) {
@@ -2155,7 +2163,15 @@ impl DataEngine {
         self.deliver_response_envelope(envelope);
     }
 
-    fn route_response_payload(&mut self, resp: DataResponse, mut envelope: DataResponseEnvelope) {
+    /// Routes `resp`, the payload of `envelope`; `merged_answer` when it is the closing trades
+    /// part of a merged `quotes` answer, which is empty when the merge ended on quotes (its
+    /// trades went out as earlier parts) and is then not warned of.
+    fn route_response_payload(
+        &mut self,
+        resp: DataResponse,
+        mut envelope: DataResponseEnvelope,
+        merged_answer: bool,
+    ) {
         let resp = rebind_response_correlation(resp, *envelope.correlation_id());
         if log::log_enabled!(log::Level::Debug) {
             let correlation_id = resp.correlation_id();
@@ -2182,7 +2198,14 @@ impl DataEngine {
             return;
         }
 
-        if !self.handle_response_payload(&resp) {
+        let empty_merged_close =
+            merged_answer && matches!(&resp, DataResponse::Trades(r) if r.data.is_empty());
+        if empty_merged_close {
+            log::debug!(
+                "Received the empty closing trades part of the merged answer {}",
+                resp.correlation_id(),
+            );
+        } else if !self.handle_response_payload(&resp) {
             return;
         }
 
