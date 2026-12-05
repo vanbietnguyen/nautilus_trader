@@ -778,7 +778,11 @@ impl WaitingRig {
     }
 
     fn live_trade_of(&self, trade_id: &str, second: u64, size: u64) {
-        let trade = make_trade(self.instrument_id, "100.00", size, trade_id, at(second));
+        self.live_trade_at(trade_id, second, size, "100.00");
+    }
+
+    fn live_trade_at(&self, trade_id: &str, second: u64, size: u64, price: &str) {
+        let trade = make_trade(self.instrument_id, price, size, trade_id, at(second));
         self.engine.borrow_mut().process_data(Data::Trade(trade));
     }
 
@@ -1143,7 +1147,7 @@ fn test_waiting_request_logs_its_seam(
     let logs = take_engine_logs();
     let seam: Vec<&str> = logs
         .iter()
-        .filter(|(_, line)| line.starts_with("Live tail seam"))
+        .filter(|(_, line)| line.starts_with("Live tail seam of"))
         .map(|(_, line)| line.as_str())
         .collect();
     let answer = if exchange_times {
@@ -1170,6 +1174,93 @@ fn test_waiting_request_logs_its_seam(
             .iter()
             .any(|(level, line)| *level == Level::Warn && line.starts_with("Received empty")),
         "{logs:?}",
+    );
+}
+
+/// A waiting request's seam compared by key, logged as one more line: over 309 s through 310 s,
+/// the answer's three trades at 100.00 (10 and 20 at 309 s, 20 at 310 s) against the held trades
+/// the cut dropped, each key's sizes summed. Two grouped held trades (30 at 309 s, 20 at 310 s)
+/// match both keys; with the held trade at 310 s missing, that key is only in the answer; with
+/// it at another price, the keys are equal by time and differ by time and price. The held size
+/// at the answer's last trade (310 s) counts every held trade there. Without the exchange's time
+/// on the answer's trades the line says so and gives no counts.
+#[rstest]
+#[case::grouped(
+    true,
+    Some("100.00"),
+    "by exchange time and price, keys equal 2, of a different size 0, only in the answer 0, \
+     only in the held 0; at the answer's last trade, the answer's size 20 and the held size 20; \
+     by exchange time alone, keys equal 2, of a different size 0, only in the answer 0, \
+     only in the held 0"
+)]
+#[case::missing_held(
+    true,
+    None,
+    "by exchange time and price, keys equal 1, of a different size 0, only in the answer 1, \
+     only in the held 0; at the answer's last trade, the answer's size 20 and the held size 0; \
+     by exchange time alone, keys equal 1, of a different size 0, only in the answer 1, \
+     only in the held 0"
+)]
+#[case::other_price(
+    true,
+    Some("100.25"),
+    "by exchange time and price, keys equal 1, of a different size 0, only in the answer 1, \
+     only in the held 1; at the answer's last trade, the answer's size 20 and the held size 20; \
+     by exchange time alone, keys equal 2, of a different size 0, only in the answer 0, \
+     only in the held 0"
+)]
+#[case::receive_times(false, Some("100.00"), "the answer's trades carry no exchange time")]
+fn test_waiting_request_logs_its_seam_keys(
+    #[case] exchange_times: bool,
+    #[case] held_at_310: Option<&str>,
+    #[case] expected: &str,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+) {
+    let _ = stub_msgbus;
+    capture_engine_logs();
+    let rig = WaitingRig::new(client_id);
+    let mut extra = json!({ "hold_live_deadline_ms": 60_000 });
+    if exchange_times {
+        extra["ts_event_source"] = json!("exchange");
+    }
+    let (request_id, saver) = rig.request(&extra);
+
+    rig.advance_to(309);
+    rig.live_trade_of("g0", 309, 30);
+    if let Some(price) = held_at_310 {
+        rig.live_trade_at("g1", 310, 20, price);
+    }
+    rig.advance_to(310);
+    rig.advance_to(311);
+    rig.live_trade_of("t2", 311, 10);
+    rig.answer_sized(
+        request_id,
+        &[
+            ("h0", 250, 10),
+            ("a1", 309, 10),
+            ("a2", 309, 20),
+            ("a3", 310, 20),
+        ],
+        310,
+        310,
+        315,
+    );
+
+    assert!(failure(&saver).is_none());
+    let lines: Vec<String> = take_engine_logs()
+        .into_iter()
+        .filter(|(level, line)| *level == Level::Info && line.starts_with("Live tail seam keys"))
+        .map(|(_, line)| line)
+        .collect();
+    assert_eq!(
+        lines,
+        [format!(
+            "Live tail seam keys of AAPL.XNAS for the request {request_id}: overlap {} through \
+             {}: {expected}",
+            at(309),
+            at(310),
+        )],
     );
 }
 

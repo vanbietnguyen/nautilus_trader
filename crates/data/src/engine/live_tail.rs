@@ -22,8 +22,9 @@
 //! once: it waits in its hold for the first held live trade, then is planned with its `end` moved
 //! to one second after it, an end in the past that the answer can reach.
 
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, hash::Hash, rc::Rc};
 
+use ahash::AHashMap;
 use indexmap::IndexMap;
 use nautilus_common::{
     clock::{Clock, VirtualClock},
@@ -41,7 +42,7 @@ use nautilus_core::{
 use nautilus_model::{
     data::{DataRef, QuoteTick, TradeTick},
     identifiers::{ClientId, InstrumentId},
-    types::Quantity,
+    types::{Price, Quantity},
 };
 use serde_json::Value;
 
@@ -85,10 +86,13 @@ pub(super) struct LiveHold {
     /// Whether the alert that plans the waiting request is set (at its first held trade).
     resume_set: bool,
     held: Vec<Held>,
-    /// The `ts_event` and size of each trade of the answer at or after the first held trade's
-    /// `ts_event`, as the answer passes (see [`DataEngine::note_answer_trades`]).
-    answer_trades: Vec<(UnixNanos, Quantity)>,
+    /// The `ts_event`, price and size of each trade of the answer at or after the first held
+    /// trade's `ts_event`, as the answer passes (see [`DataEngine::note_answer_trades`]).
+    answer_trades: Vec<Fill>,
 }
+
+/// A trade's `ts_event`, price and size, as the seam's reports compare them.
+type Fill = (UnixNanos, Price, Quantity);
 
 /// Routes the clock alerts of a waiting `hold_live` request back to the engine, through a weak
 /// reference (the clock owns the alert's callback), as `ContinuousFutureRoller` does.
@@ -552,6 +556,11 @@ impl DataEngine {
             hold.instrument_id,
             hold.seam(last_trade),
         );
+        log::info!(
+            "Live tail seam keys of {} for the request {request_id}: {}",
+            hold.instrument_id,
+            hold.seam_keys(last_trade),
+        );
 
         if let Some(closing) = closing
             && !closing.pending.is_empty()
@@ -616,8 +625,8 @@ impl DataEngine {
         }
     }
 
-    /// Keeps, for the seam's report (see [`LiveHold::seam`]), the `ts_event` and size of each of
-    /// `trades`, a part of the answer of `request_id`, at or after the first held trade's
+    /// Keeps, for the seam's reports (see [`LiveHold::seam`]), the `ts_event`, price and size of
+    /// each of `trades`, a part of the answer of `request_id`, at or after the first held trade's
     /// `ts_event`, once a trade is held: a request that waited for a live trade has one before
     /// its answer starts; one that did not keeps those that pass after it.
     pub(super) fn note_answer_trades(&mut self, request_id: UUID4, trades: &[TradeTick]) {
@@ -639,7 +648,7 @@ impl DataEngine {
             trades
                 .iter()
                 .filter(|trade| trade.ts_event >= first)
-                .map(|trade| (trade.ts_event, trade.size)),
+                .map(|trade| (trade.ts_event, trade.price, trade.size)),
         );
     }
 
@@ -776,8 +785,8 @@ impl LiveHold {
                     sized(
                         self.answer_trades
                             .iter()
-                            .filter(|(ts, _)| within(*ts))
-                            .map(|(_, size)| *size),
+                            .filter(|(ts, _, _)| within(*ts))
+                            .map(|(_, _, size)| *size),
                     )
                 } else {
                     "exchange times not available".to_owned()
@@ -803,6 +812,58 @@ impl LiveHold {
             nanos(last_trade),
             nanos(first),
             nanos(first_kept),
+        )
+    }
+
+    // The overlap of an admitted answer whose last trade's exchange time is `last_trade` (the
+    // first held trade's exchange time through it, both inclusive) compared by key: the answer's
+    // trades in it and the dropped held trades in it as multisets keyed by exchange time and
+    // price, each key's sizes summed (a venue groups the fills of one aggressor order into one
+    // tick), as counts of keys; the answer's and every held trade's summed size at `last_trade`;
+    // then the same counts keyed by exchange time alone, so that a difference in price precision
+    // reads as equal by time and different by time and price. No other price, size or time goes
+    // into it. A report only: nothing is refused on it
+    fn seam_keys(&self, last_trade: Option<UnixNanos>) -> String {
+        let (Some(first), Some(last)) = (self.first_trade(), last_trade) else {
+            return "no overlap to compare".to_owned();
+        };
+        let overlap = format!("overlap {} through {}", first.as_u64(), last.as_u64());
+        if !exchange_times_stamped(self.params.as_ref()) {
+            return format!("{overlap}: the answer's trades carry no exchange time");
+        }
+
+        let within = |ts: UnixNanos| first <= ts && ts <= last;
+        let answer: Vec<Fill> = self
+            .answer_trades
+            .iter()
+            .copied()
+            .filter(|(ts, _, _)| within(*ts))
+            .collect();
+        let held_trades = || self.held.iter().filter_map(Held::trade);
+        // Within the overlap every held trade is at or before `last_trade`: the cut dropped it
+        let dropped: Vec<Fill> = held_trades()
+            .filter(|trade| within(trade.ts_event))
+            .map(|trade| (trade.ts_event, trade.price, trade.size))
+            .collect();
+
+        let by_price = compare_keys(&answer, &dropped, |(ts, price, _)| (*ts, *price));
+        let by_time = compare_keys(&answer, &dropped, |(ts, _, _)| *ts);
+        let answer_at_last = total(
+            answer
+                .iter()
+                .filter(|(ts, _, _)| *ts == last)
+                .map(|(_, _, size)| *size),
+        );
+        let held_at_last = total(
+            held_trades()
+                .filter(|trade| trade.ts_event == last)
+                .map(|trade| trade.size),
+        );
+
+        format!(
+            "{overlap}: by exchange time and price, {by_price}; at the answer's last trade, the \
+             answer's size {answer_at_last} and the held size {held_at_last}; by exchange time \
+             alone, {by_time}"
         )
     }
 
@@ -853,14 +914,47 @@ fn exchange_times_stamped(params: Option<&Params>) -> bool {
 
 // `sizes` as "N trades of size S"
 fn sized(sizes: impl Iterator<Item = Quantity>) -> String {
-    let (count, total) = sizes.fold((0_usize, None), |(count, total), size| {
-        (
-            count + 1,
-            Some(total.map_or(size, |total: Quantity| total + size)),
-        )
-    });
-    let total = total.map_or_else(|| "0".to_owned(), |total| total.to_string());
+    let mut count = 0_usize;
+    let total = total(sizes.inspect(|_| count += 1));
     format!("{count} trades of size {total}")
+}
+
+// The sum of `sizes`, "0" when there are none
+fn total(sizes: impl Iterator<Item = Quantity>) -> String {
+    sizes
+        .reduce(|total, size| total + size)
+        .map_or_else(|| "0".to_owned(), |total| total.to_string())
+}
+
+// `answer` against `held` as multisets keyed by `key`, each key's sizes summed: how many keys
+// are on both sides with equal and with different sizes, and how many on one side only
+fn compare_keys<K: Hash + Eq>(answer: &[Fill], held: &[Fill], key: impl Fn(&Fill) -> K) -> String {
+    let summed = |fills: &[Fill]| {
+        let mut sums: AHashMap<K, Quantity> = AHashMap::new();
+        for fill in fills {
+            sums.entry(key(fill))
+                .and_modify(|sum| *sum = *sum + fill.2)
+                .or_insert(fill.2);
+        }
+        sums
+    };
+    let answer = summed(answer);
+    let mut held = summed(held);
+
+    let (mut equal, mut different, mut answer_only) = (0_usize, 0_usize, 0_usize);
+    for (key, size) in answer {
+        match held.remove(&key) {
+            Some(held_size) if held_size == size => equal += 1,
+            Some(_) => different += 1,
+            None => answer_only += 1,
+        }
+    }
+
+    format!(
+        "keys equal {equal}, of a different size {different}, only in the answer {answer_only}, \
+         only in the held {}",
+        held.len(),
+    )
 }
 
 fn resume_alert(request_id: UUID4) -> String {
