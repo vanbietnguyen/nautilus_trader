@@ -27,6 +27,9 @@
 //! when no record arrives for [`REPLAY_QUIET_AFTER_END`] once the wall clock has passed that end.
 //! Nothing is retried: an error from the gateway, a closed session, a decode error or
 //! [`REPLAY_TIME_BOUND`] without reaching the stop fails the replay.
+//!
+//! For a measurement only, a replay then reads on past its stop, keeping nothing, until a
+//! "replay completed" system message or [`REPLAY_DRAIN_AFTER_STOP`], and logs what it read.
 
 use std::time::Duration;
 
@@ -59,6 +62,15 @@ pub(crate) const REPLAY_TIME_BOUND: Duration = Duration::from_secs(120);
 
 /// How far before the available end a replay's session starts.
 const REPLAY_START_BEFORE: DurationNanos = DurationNanos::from_secs(1);
+
+/// How long a replay reads on past its stop, keeping nothing, for the gateway's "replay
+/// completed" system message. It exists only for the slice 0 measurement of #3018 (does the
+/// gateway send that message for a `tbbo` replay, and where): what a replay returns does not
+/// depend on it. Tests shorten it.
+#[cfg(not(test))]
+const REPLAY_DRAIN_AFTER_STOP: Duration = Duration::from_secs(20);
+#[cfg(test)]
+const REPLAY_DRAIN_AFTER_STOP: Duration = Duration::from_millis(300);
 
 /// When a replay stops: [`REPLAY_QUIET_AFTER_END`] and [`REPLAY_TIME_BOUND`] unless a test
 /// shortens them.
@@ -116,6 +128,47 @@ enum ReplayStop {
     PastEnd,
     /// No record arrived for the quiet time once the wall clock passed the range's end.
     Quiet,
+}
+
+/// A replay session at its stop, still open.
+#[derive(Debug)]
+struct StoppedSession {
+    stop: ReplayStop,
+    /// The `tbbo` records dropped, before the range's first `ts_recv`.
+    dropped: u64,
+    client: LiveClient,
+    progress: SessionProgress,
+}
+
+/// What a replay read on past its stop (see [`REPLAY_DRAIN_AFTER_STOP`]).
+#[derive(Debug, Default)]
+struct Drain {
+    /// The `tbbo` records read after the stop.
+    read: u64,
+    first_ts_recv: Option<u64>,
+    last_ts_recv: Option<u64>,
+    /// The `ts_recv` of the last `tbbo` record the session read, before or after the stop.
+    session_last_ts_recv: Option<u64>,
+    end: DrainEnd,
+}
+
+/// How reading on past a replay's stop ended.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DrainEnd {
+    /// A "replay completed" system message arrived: its header's `ts_event`, the wall clock
+    /// then, and the wall time since the stop.
+    Completed {
+        ts_event: u64,
+        wall: u64,
+        after_stop: Duration,
+    },
+    /// None arrived within [`REPLAY_DRAIN_AFTER_STOP`].
+    #[default]
+    Bound,
+    /// The session ended after the wall time since the stop.
+    SessionEnded(Duration),
+    /// Reading failed after the wall time since the stop.
+    Failed(Duration),
 }
 
 /// What a replay session has read so far, for the line each of its system messages logs.
@@ -206,8 +259,13 @@ impl ReplayGateway {
                 self.limits.time_bound.as_secs_f64(),
             );
         };
-        let (stop, kept, dropped) =
-            result.map_err(|e| anyhow::anyhow!("Replay of {} failed: {e}", range.raw_symbol))?;
+        let StoppedSession {
+            stop,
+            dropped,
+            mut client,
+            mut progress,
+        } = result.map_err(|e| anyhow::anyhow!("Replay of {} failed: {e}", range.raw_symbol))?;
+        let kept = progress.kept;
 
         log::info!(
             "Replayed {} {} from {} through {}: kept {kept}, dropped {dropped}, {:.3}s, stopped {}",
@@ -221,16 +279,35 @@ impl ReplayGateway {
                 ReplayStop::Quiet => "quiet after the end",
             },
         );
+
+        let drain = drain_after_stop(
+            &mut client,
+            &mut progress,
+            &range.raw_symbol,
+            clock,
+            REPLAY_DRAIN_AFTER_STOP,
+        )
+        .await;
+        log::info!(
+            "Replay of {} after its stop: {}",
+            range.raw_symbol,
+            drain.line(REPLAY_DRAIN_AFTER_STOP),
+        );
+
+        if let Err(e) = client.close().await {
+            log::debug!("Closing replay session of {}: {e}", range.raw_symbol);
+        }
         Ok(())
     }
 
-    /// Reads one session until its stop; returns why it stopped and the records kept and dropped.
+    /// Reads one session until its stop; returns why it stopped, the records dropped, and the
+    /// session, still open, with what it read.
     async fn read_session(
         &self,
         range: &RangeReplay,
         clock: &'static AtomicTime,
         mut keep: impl FnMut(&dbn::RecordRef) -> anyhow::Result<()>,
-    ) -> anyhow::Result<(ReplayStop, u64, u64)> {
+    ) -> anyhow::Result<StoppedSession> {
         let mut client = self.start_session(range).await?;
         let mut progress = SessionProgress::new(Instant::now());
 
@@ -264,12 +341,7 @@ impl ReplayGateway {
             }
 
             if let Ok(msg) = record.try_get::<dbn::SystemMsg>() {
-                let line = progress.system_line(msg);
-                if msg.is_heartbeat() {
-                    log::debug!("Replay of {}: {line}", range.raw_symbol);
-                } else {
-                    log::info!("Replay of {}: {line}", range.raw_symbol);
-                }
+                progress.log_system(&range.raw_symbol, msg);
             }
 
             let Some(msg) = record.get::<dbn::TbboMsg>() else {
@@ -291,10 +363,12 @@ impl ReplayGateway {
             progress.kept += 1;
         };
 
-        if let Err(e) = client.close().await {
-            log::debug!("Closing replay session of {}: {e}", range.raw_symbol);
-        }
-        Ok((stop, progress.kept, dropped))
+        Ok(StoppedSession {
+            stop,
+            dropped,
+            client,
+            progress,
+        })
     }
 
     async fn start_session(&self, range: &RangeReplay) -> anyhow::Result<LiveClient> {
@@ -325,6 +399,110 @@ impl ReplayGateway {
     }
 }
 
+// Reads `client` on past a replay's stop, keeping nothing, until a "replay completed" system
+// message, the end of the session, a failure, or `bound`; logs each system message as the
+// replay does and a failure at warn. Never fails: the replay's answer was complete at its stop
+async fn drain_after_stop(
+    client: &mut LiveClient,
+    progress: &mut SessionProgress,
+    raw_symbol: &str,
+    clock: &'static AtomicTime,
+    bound: Duration,
+) -> Drain {
+    let stopped = Instant::now();
+    let mut drain = Drain::default();
+
+    drain.end = loop {
+        let Ok(next) = timeout_at(stopped + bound, client.next_record()).await else {
+            break DrainEnd::Bound;
+        };
+        let record = match next {
+            Ok(Some(record)) => record,
+            Ok(None) => break DrainEnd::SessionEnded(stopped.elapsed()),
+            Err(e) => {
+                log::warn!("Replay of {raw_symbol}: reading after its stop failed: {e}");
+                break DrainEnd::Failed(stopped.elapsed());
+            }
+        };
+
+        if let Some(msg) = record.get::<dbn::ErrorMsg>() {
+            log::warn!("Replay of {raw_symbol} after its stop: {}", error_line(msg));
+            break DrainEnd::Failed(stopped.elapsed());
+        }
+
+        if let Ok(msg) = record.try_get::<dbn::SystemMsg>() {
+            progress.log_system(raw_symbol, msg);
+            if is_replay_completed(msg) {
+                break DrainEnd::Completed {
+                    ts_event: msg.hd.ts_event,
+                    wall: clock.get_time_ns().as_u64(),
+                    after_stop: stopped.elapsed(),
+                };
+            }
+            continue;
+        }
+
+        if let Some(msg) = record.get::<dbn::TbboMsg>() {
+            progress.read(msg.ts_recv);
+            drain.read += 1;
+            drain.first_ts_recv.get_or_insert(msg.ts_recv);
+            drain.last_ts_recv = Some(msg.ts_recv);
+        }
+    };
+    drain.session_last_ts_recv = progress.last_ts_recv;
+    drain
+}
+
+// Whether `msg` says the replay caught up: its code, or the older text form "Finished … replay"
+fn is_replay_completed(msg: &dbn::SystemMsg) -> bool {
+    matches!(msg.code(), Ok(dbn::SystemCode::ReplayCompleted))
+        || msg
+            .msg()
+            .is_ok_and(|text| text.starts_with("Finished ") && text.ends_with(" replay"))
+}
+
+impl Drain {
+    // The line of what was read after the stop: the `tbbo` records and the first and last of
+    // their `ts_recv`; the completion's header time against the last read record's `ts_recv`
+    // and against the wall clock, and the wall time from the stop to it, or why none arrived
+    fn line(&self, bound: Duration) -> String {
+        let ts = |ts: Option<u64>| ts.map_or_else(|| "none".to_owned(), |ts| ts.to_string());
+        let since = |ts_event: u64, other: u64| i128::from(ts_event) - i128::from(other);
+        let completion = match self.end {
+            DrainEnd::Completed {
+                ts_event,
+                wall,
+                after_stop,
+            } => format!(
+                "replay completed at {ts_event}, {} ns after the last read record's ts_recv {}, \
+                 {:+} ns after the wall clock {wall}, {:.3}s after the stop",
+                self.session_last_ts_recv.map_or_else(
+                    || "none".to_owned(),
+                    |last| format!("{:+}", since(ts_event, last))
+                ),
+                ts(self.session_last_ts_recv),
+                since(ts_event, wall),
+                after_stop.as_secs_f64(),
+            ),
+            DrainEnd::Bound => format!("replay completed none within {} s", bound.as_secs_f64()),
+            DrainEnd::SessionEnded(after) => format!(
+                "replay completed none: the session ended {:.3}s after the stop",
+                after.as_secs_f64()
+            ),
+            DrainEnd::Failed(after) => format!(
+                "replay completed none: reading failed {:.3}s after the stop",
+                after.as_secs_f64()
+            ),
+        };
+        format!(
+            "{} tbbo records read, ts_recv {} through {}; {completion}",
+            self.read,
+            ts(self.first_ts_recv),
+            ts(self.last_ts_recv),
+        )
+    }
+}
+
 impl SessionProgress {
     const fn new(started: Instant) -> Self {
         Self {
@@ -338,6 +516,16 @@ impl SessionProgress {
     const fn read(&mut self, ts_recv: u64) {
         self.read += 1;
         self.last_ts_recv = Some(ts_recv);
+    }
+
+    // Logs the system message `msg` of the replay of `raw_symbol` at info, a heartbeat at debug
+    fn log_system(&self, raw_symbol: &str, msg: &dbn::SystemMsg) {
+        let line = self.system_line(msg);
+        if msg.is_heartbeat() {
+            log::debug!("Replay of {raw_symbol}: {line}");
+        } else {
+            log::info!("Replay of {raw_symbol}: {line}");
+        }
     }
 
     // The line of the system message `msg`: its code (its text when it has none), its header's
@@ -394,8 +582,8 @@ mod tests {
     use tokio::time::{Duration, Instant, advance};
 
     use super::{
-        RangeReplay, ReplayGateway, ReplayLimits, SessionProgress, error_line,
-        mock_server::MockLsgServer,
+        Drain, DrainEnd, REPLAY_DRAIN_AFTER_STOP, RangeReplay, ReplayGateway, ReplayLimits,
+        ReplayStop, SessionProgress, drain_after_stop, error_line, mock_server::MockLsgServer,
     };
     use crate::{common::Credential, historical::tests::tbbo_record};
 
@@ -467,29 +655,8 @@ mod tests {
         );
     }
 
-    /// A replay that reads a heartbeat and a "replay completed" system message between its rows
-    /// keeps the same records and stops at the same record past its end as without them.
-    #[rstest]
-    #[tokio::test]
-    async fn test_system_messages_do_not_change_what_a_replay_keeps() {
-        let gateway = MockLsgServer::new("GLBX.MDP3").await;
-        gateway.authenticate();
-        gateway.expect_subscription();
-        gateway.start();
-        gateway.send_record(tbbo_record(T0 + 9 * SECOND + SECOND / 2, 100));
-        gateway.send_record(tbbo_record(T0 + 10 * SECOND, 101));
-        gateway.send_record(dbn::SystemMsg::heartbeat(T0 + 12 * SECOND));
-        gateway.send_record(tbbo_record(T0 + 15 * SECOND, 102));
-        gateway.send_record(
-            dbn::SystemMsg::new(
-                T0 + 16 * SECOND,
-                Some(dbn::SystemCode::ReplayCompleted),
-                "Finished tbbo replay",
-            )
-            .unwrap(),
-        );
-        gateway.send_record(tbbo_record(T0 + 18 * SECOND, 103));
-        gateway.send_record(tbbo_record(T0 + 21 * SECOND, 104));
+    /// The replay of `ESM4` from `T0` + 10 s through `T0` + 20 s, at `gateway`.
+    fn replay_at(gateway: &MockLsgServer) -> (ReplayGateway, RangeReplay) {
         let replay = ReplayGateway {
             credential: Credential::new("32-character-with-lots-of-filler"),
             addr: Some(gateway.addr()),
@@ -504,6 +671,50 @@ mod tests {
             from: UnixNanos::from(T0 + 10 * SECOND),
             end: UnixNanos::from(T0 + 20 * SECOND),
         };
+        (replay, range)
+    }
+
+    /// A fake gateway that opens a session and sends `tbbo` records at 9.5 s, 10 s, 15 s and 18 s
+    /// after `T0`, then the first past the range's end (21 s): the replay's stop.
+    async fn gateway_through_stop() -> MockLsgServer {
+        let gateway = MockLsgServer::new("GLBX.MDP3").await;
+        gateway.authenticate();
+        gateway.expect_subscription();
+        gateway.start();
+        gateway.send_record(tbbo_record(T0 + 9 * SECOND + SECOND / 2, 100));
+        gateway.send_record(tbbo_record(T0 + 10 * SECOND, 101));
+        gateway.send_record(tbbo_record(T0 + 15 * SECOND, 102));
+        gateway.send_record(tbbo_record(T0 + 18 * SECOND, 103));
+        gateway.send_record(tbbo_record(T0 + 21 * SECOND, 104));
+        gateway
+    }
+
+    fn replay_completed(ts_event: u64) -> dbn::SystemMsg {
+        dbn::SystemMsg::new(
+            ts_event,
+            Some(dbn::SystemCode::ReplayCompleted),
+            "Finished tbbo replay",
+        )
+        .unwrap()
+    }
+
+    /// A replay that reads a heartbeat and a "replay completed" system message between its rows
+    /// keeps the same records and stops at the same record past its end as without them.
+    #[rstest]
+    #[tokio::test]
+    async fn test_system_messages_do_not_change_what_a_replay_keeps() {
+        let gateway = MockLsgServer::new("GLBX.MDP3").await;
+        gateway.authenticate();
+        gateway.expect_subscription();
+        gateway.start();
+        gateway.send_record(tbbo_record(T0 + 9 * SECOND + SECOND / 2, 100));
+        gateway.send_record(tbbo_record(T0 + 10 * SECOND, 101));
+        gateway.send_record(dbn::SystemMsg::heartbeat(T0 + 12 * SECOND));
+        gateway.send_record(tbbo_record(T0 + 15 * SECOND, 102));
+        gateway.send_record(replay_completed(T0 + 16 * SECOND));
+        gateway.send_record(tbbo_record(T0 + 18 * SECOND, 103));
+        gateway.send_record(tbbo_record(T0 + 21 * SECOND, 104));
+        let (replay, range) = replay_at(&gateway);
 
         let replayed = replay
             .replay_trades(&range, get_atomic_clock_realtime())
@@ -520,6 +731,129 @@ mod tests {
         assert_eq!(
             replayed.last_trade_exchange_ts,
             Some(UnixNanos::from(T0 + 18 * SECOND - 3_000_000)),
+        );
+    }
+
+    /// Two more records and a "replay completed" message after the stop do not change what the
+    /// replay returns: the same trades and last exchange time as a replay with nothing after it.
+    #[rstest]
+    #[tokio::test]
+    async fn test_reading_on_after_the_stop_keeps_nothing() {
+        let plain = gateway_through_stop().await;
+        let (replay, range) = replay_at(&plain);
+        let without = replay
+            .replay_trades(&range, get_atomic_clock_realtime())
+            .await
+            .unwrap();
+        plain.stop().await;
+
+        let gateway = gateway_through_stop().await;
+        gateway.send_record(tbbo_record(T0 + 22 * SECOND, 105));
+        gateway.send_record(tbbo_record(T0 + 23 * SECOND, 106));
+        gateway.send_record(replay_completed(T0 + 23 * SECOND + SECOND / 2));
+        let (replay, range) = replay_at(&gateway);
+        let with = replay
+            .replay_trades(&range, get_atomic_clock_realtime())
+            .await
+            .unwrap();
+        gateway.stop().await;
+
+        assert_eq!(with.trades.len(), 3);
+        assert_eq!(with.trades, without.trades);
+        assert_eq!(with.last_trade_exchange_ts, without.last_trade_exchange_ts);
+    }
+
+    /// After the stop, the replay reads on to the "replay completed" message: the two records
+    /// read after the stop, the first and last of their `ts_recv`, and the completion's header
+    /// time; its line puts that time against the last read record's `ts_recv` and the wall clock.
+    #[rstest]
+    #[tokio::test]
+    async fn test_reading_on_after_the_stop_ends_at_the_completion() {
+        let gateway = gateway_through_stop().await;
+        gateway.send_record(tbbo_record(T0 + 22 * SECOND, 105));
+        gateway.send_record(dbn::SystemMsg::heartbeat(T0 + 22 * SECOND));
+        gateway.send_record(tbbo_record(T0 + 23 * SECOND, 106));
+        gateway.send_record(replay_completed(T0 + 23 * SECOND + SECOND / 2));
+        let (replay, range) = replay_at(&gateway);
+        let clock = get_atomic_clock_realtime();
+
+        let mut session = replay
+            .read_session(&range, clock, |_| Ok(()))
+            .await
+            .unwrap();
+        let drain = drain_after_stop(
+            &mut session.client,
+            &mut session.progress,
+            "ESM4",
+            clock,
+            REPLAY_DRAIN_AFTER_STOP,
+        )
+        .await;
+        gateway.stop().await;
+
+        assert_eq!(session.stop, ReplayStop::PastEnd);
+        assert_eq!(session.progress.kept, 3);
+        assert_eq!(drain.read, 2);
+        assert_eq!(drain.first_ts_recv, Some(T0 + 22 * SECOND));
+        assert_eq!(drain.last_ts_recv, Some(T0 + 23 * SECOND));
+        assert_eq!(drain.session_last_ts_recv, Some(T0 + 23 * SECOND));
+        let DrainEnd::Completed { ts_event, .. } = drain.end else {
+            panic!("expected a completion, read {drain:?}");
+        };
+        assert_eq!(ts_event, T0 + 23 * SECOND + SECOND / 2);
+
+        let reported = Drain {
+            end: DrainEnd::Completed {
+                ts_event,
+                wall: T0 + 30 * SECOND,
+                after_stop: Duration::from_millis(12),
+            },
+            ..drain
+        };
+        assert_eq!(
+            reported.line(REPLAY_DRAIN_AFTER_STOP),
+            format!(
+                "2 tbbo records read, ts_recv {} through {}; replay completed at {}, +500000000 ns \
+                 after the last read record's ts_recv {}, -6500000000 ns after the wall clock {}, \
+                 0.012s after the stop",
+                T0 + 22 * SECOND,
+                T0 + 23 * SECOND,
+                T0 + 23 * SECOND + SECOND / 2,
+                T0 + 23 * SECOND,
+                T0 + 30 * SECOND,
+            ),
+        );
+    }
+
+    /// With no "replay completed" message after the stop, reading on ends at its bound.
+    #[rstest]
+    #[tokio::test]
+    async fn test_reading_on_after_the_stop_ends_at_its_bound() {
+        let gateway = gateway_through_stop().await;
+        let (replay, range) = replay_at(&gateway);
+        let clock = get_atomic_clock_realtime();
+
+        let mut session = replay
+            .read_session(&range, clock, |_| Ok(()))
+            .await
+            .unwrap();
+        let started = Instant::now();
+        let drain = drain_after_stop(
+            &mut session.client,
+            &mut session.progress,
+            "ESM4",
+            clock,
+            REPLAY_DRAIN_AFTER_STOP,
+        )
+        .await;
+        let elapsed = started.elapsed();
+        gateway.stop().await;
+
+        assert_eq!(drain.end, DrainEnd::Bound);
+        assert!(REPLAY_DRAIN_AFTER_STOP <= elapsed && elapsed < Duration::from_secs(5));
+        assert_eq!(
+            drain.line(REPLAY_DRAIN_AFTER_STOP),
+            "0 tbbo records read, ts_recv none through none; replay completed none within 0.3 s",
         );
     }
 }
