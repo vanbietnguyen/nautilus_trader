@@ -20,9 +20,7 @@ use std::sync::Arc;
 
 use log::Level;
 use nautilus_common::{
-    messages::data::{
-        PARAMS_AVAILABLE_END, PARAMS_LAST_TRADE_EXCHANGE_TS, PARAMS_LIVE_TAIL, PARAMS_PLANNED_END,
-    },
+    messages::data::{PARAMS_AVAILABLE_END, PARAMS_LAST_TRADE_EXCHANGE_TS, PARAMS_LIVE_TAIL},
     timer::{TimeEventCallback, TimerSchedule},
 };
 use nautilus_model::instruments::stubs::equity_aapl;
@@ -519,8 +517,7 @@ fn test_answer_short_of_the_first_held_trade_is_refused_and_drops_the_hold(
 /// answer is admitted when the request gave the venue's close and the answer was not clamped or
 /// its available end `E`, which the source excludes, is at or after the close (`E` at the close
 /// holds every trade before it); the held quote follows the mark, after the bar due before it.
-/// A clamped answer whose `E` is short of the close, by 1 ns included, is refused, and so is any
-/// answer of an open session (no close given).
+/// A clamped answer whose `E` is short of the close, by 1 ns included, is refused.
 #[rstest]
 #[case::clamped_past_the_close(Some(280), Some(at(290)), None)]
 #[case::clamped_at_the_close(Some(280), Some(at(280)), None)]
@@ -530,7 +527,6 @@ fn test_answer_short_of_the_first_held_trade_is_refused_and_drops_the_hold(
     Some(at(280) - 1),
     Some("no trade is held and its available end is before the venue's close")
 )]
-#[case::open_session(None, None, Some("no trade is held and no venue close was given"))]
 fn test_answer_with_no_trade_held_is_admitted_only_through_the_venues_close(
     #[case] close_second: Option<u64>,
     #[case] available_end: Option<u64>,
@@ -566,6 +562,68 @@ fn test_answer_with_no_trade_held_is_admitted_only_through_the_venues_close(
             rig.assert_nothing_live_seen();
         }
     }
+}
+
+/// In an open session (no close given), an answer is admitted with no overlap when no held trade
+/// was received by its real end (300 s): only a quote held (290 s), or a trade held after that
+/// end (305 s), which the tail delivers. It logs one line saying "no trade overlap" with the
+/// time from the hold's first record (290 s) to the real end. With nothing held it is refused.
+#[rstest]
+#[case::quotes_only(None, Some(&["T[h1]", "T[]*", "Q[290]*", "B300*", "T[]*!"][..]))]
+#[case::trade_after_the_end(Some(305), Some(&["T[h1]", "T[]*", "Q[290]*", "B300*", "T[t0]*", "T[]*!"][..]))]
+#[case::nothing_held(None, None)]
+fn test_open_session_answer_with_no_trade_received_by_its_end_is_admitted_without_overlap(
+    #[case] trade_second: Option<u64>,
+    #[case] admitted: Option<&[&str]>,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+) {
+    let _ = stub_msgbus;
+    capture_engine_logs();
+    let mut rig = Rig::new(true, client_id);
+    let (request_id, saver) = rig.request(&json!({ "hold_live": true }));
+
+    if admitted.is_some() {
+        rig.live_quote(290);
+    }
+    if let Some(second) = trade_second {
+        rig.live_trade("t0", second);
+    }
+    rig.answer(request_id, &[("h1", 270)], Some(270), None, 345);
+
+    let notes: Vec<String> = take_engine_logs()
+        .into_iter()
+        .filter(|(level, line)| *level == Level::Info && line.contains("no trade overlap"))
+        .map(|(_, line)| line)
+        .collect();
+    let Some(admitted) = admitted else {
+        assert_eq!(parts(&saver), ["T[h1]!"]);
+        let reason = failure(&saver).unwrap();
+        assert!(
+            reason.starts_with(&format!(
+                "{REFUSED}: its answer does not reach the live data of AAPL.XNAS: no trade is \
+                 held and no venue close was given"
+            )),
+            "{reason}"
+        );
+        assert!(notes.is_empty(), "{notes:?}");
+        return;
+    };
+
+    assert_eq!(parts(&saver), admitted);
+    assert!(failure(&saver).is_none());
+    assert_eq!(
+        notes,
+        [format!(
+            "Live tail of AAPL.XNAS for the request {request_id}: no trade overlap: no held trade \
+             was received by the answer's real end {SENT}, so it is admitted on the order its \
+             client legs' gate made; {} ns from the hold's first record {} to the answer's real \
+             end (held {} trades and 1 quotes)",
+            10 * SECOND,
+            at(290),
+            usize::from(trade_second.is_some()),
+        )],
+    );
 }
 
 /// A request that fails drops what it held: its one terminal carries its own reason, and live
@@ -658,21 +716,18 @@ fn test_hold_live_request_refused_before_dispatch(
     );
 }
 
-/// An engine as [`Rig`]'s behind a shared handle, its message bus handlers registered so it can
-/// set the alerts a request that names `hold_live_deadline_ms` waits with, and the commands its
-/// client receives recorded.
-struct WaitingRig {
+/// An engine as [`Rig`]'s behind a shared handle, its message bus handlers registered, and the
+/// commands its client receives recorded.
+struct SharedRig {
     engine: Rc<RefCell<DataEngine>>,
     clock: Rc<RefCell<LiveStandIn>>,
     instrument_id: InstrumentId,
     client_id: ClientId,
     minute: BarType,
     recorder: Rc<RefCell<Vec<DataCommand>>>,
-    trades: TypedMessageSavingHandler<TradeTick>,
-    bars: TypedMessageSavingHandler<Bar>,
 }
 
-impl WaitingRig {
+impl SharedRig {
     fn new(client_id: ClientId) -> Self {
         let clock = Rc::new(RefCell::new(LiveStandIn(VirtualClock::new())));
         clock
@@ -703,25 +758,13 @@ impl WaitingRig {
             &mut engine.borrow_mut(),
         );
 
-        let minute = BarType::from("AAPL.XNAS-1-MINUTE-LAST-INTERNAL");
-        let (handler, trades) = get_typed_message_saving_handler::<TradeTick>(None);
-        msgbus::subscribe_trades(
-            switchboard::get_trades_topic(instrument_id).into(),
-            handler,
-            None,
-        );
-        let (handler, bars) = get_typed_message_saving_handler::<Bar>(None);
-        msgbus::subscribe_bars(switchboard::get_bars_topic(minute).into(), handler, None);
-
         Self {
             engine,
             clock,
             instrument_id,
             client_id,
-            minute,
+            minute: BarType::from("AAPL.XNAS-1-MINUTE-LAST-INTERNAL"),
             recorder,
-            trades,
-            bars,
         }
     }
 
@@ -755,26 +798,6 @@ impl WaitingRig {
                 Some(params_from_json(params)),
             )));
         (request_id, saver)
-    }
-
-    fn subscribe_minute_bars(&self) {
-        self.engine
-            .borrow_mut()
-            .execute(DataCommand::Subscribe(SubscribeCommand::Bars(
-                SubscribeBars::new(
-                    self.minute,
-                    Some(self.client_id),
-                    Some(self.instrument_id.venue),
-                    UUID4::new(),
-                    UnixNanos::default(),
-                    None,
-                    None,
-                ),
-            )));
-    }
-
-    fn live_trade(&self, trade_id: &str, second: u64) {
-        self.live_trade_of(trade_id, second, 10);
     }
 
     fn live_trade_of(&self, trade_id: &str, second: u64, size: u64) {
@@ -821,23 +844,7 @@ impl WaitingRig {
     }
 
     /// Answers `request_id` as its client would through `end` (seconds after `OPEN`) with
-    /// `history`'s trades and its last trade's exchange time, at `now`.
-    fn answer(
-        &self,
-        request_id: UUID4,
-        history: &[(&str, u64)],
-        last_trade_second: u64,
-        end: u64,
-        now: u64,
-    ) {
-        let history: Vec<(&str, u64, u64)> = history
-            .iter()
-            .map(|&(id, second)| (id, second, 10))
-            .collect();
-        self.answer_sized(request_id, &history, last_trade_second, end, now);
-    }
-
-    /// As [`Self::answer`], each trade of `history` with its size.
+    /// `history`'s trades, each with its size, and its last trade's exchange time, at `now`.
     fn answer_sized(
         &self,
         request_id: UUID4,
@@ -872,173 +879,16 @@ impl WaitingRig {
                 None,
             ));
     }
-
-    fn resume_alerts(&self) -> Vec<String> {
-        self.clock
-            .borrow()
-            .timer_names()
-            .into_iter()
-            .filter(|name| name.starts_with("live-hold-resume:"))
-            .map(str::to_owned)
-            .collect()
-    }
 }
 
-/// The planned end the first envelope carries, when it is a payload-free trades part that does
-/// not complete the request.
-fn planned_end(saver: &TypedMessageSavingHandler<DataResponseEnvelope>) -> Option<u64> {
-    let envelopes = saver.get_messages();
-    let first = envelopes.first()?;
-    match first.response() {
-        Some(DataResponse::Trades(r)) if r.data.is_empty() && !first.completed() => {
-            r.params.as_ref()?.get_u64(PARAMS_PLANNED_END)
-        }
-        _ => None,
-    }
-}
-
-/// A request that names `hold_live_deadline_ms` waits: nothing goes to its client or its
-/// requester while only a quote is held, nor at its first held trade (309 s), nor at a second
-/// (310 s), which sets no second alert. A minute bar subscription made meanwhile is deferred
-/// behind it. One second after the first trade (310 s) the request goes to its client with the
-/// same ID and its `end` the engine clock's time; its requester first gets one payload-free part
-/// carrying that end that does not complete it. A trade held after that (311 s) stays held. The
-/// client's answer through the new end holds the first held trade (exchange time 309 s), so it is
-/// admitted: the cut drops that trade and keeps the later ones in arrival order. After the
-/// terminal part the deferred subscription's builder takes over on the engine clock: it
-/// publishes the minute the tail left forming (360 s: h1, t1 and t2), then a bar at 420 s with
-/// only the live trade after the answer.
-#[rstest]
-fn test_waiting_request_is_planned_one_second_after_its_first_held_trade(
-    stub_msgbus: Rc<RefCell<MessageBus>>,
-    client_id: ClientId,
-) {
-    let _ = stub_msgbus;
-    let rig = WaitingRig::new(client_id);
-    let (request_id, saver) = rig.request(&json!({ "hold_live_deadline_ms": 60_000 }));
-    rig.subscribe_minute_bars();
-
-    rig.advance_to(305);
-    rig.live_quote(305);
-    rig.advance_to(309);
-    rig.live_trade("t0", 309);
-    assert_eq!(rig.resume_alerts().len(), 1);
-    rig.live_trade("t1", 310);
-    assert_eq!(rig.resume_alerts().len(), 1);
-    assert!(rig.client_requests().is_empty());
-    assert!(saver.get_messages().is_empty());
-
-    rig.advance_to(310);
-
-    assert_eq!(
-        rig.client_requests(),
-        [(request_id, Some(UnixNanos::from(at(310))))]
-    );
-    assert_eq!(planned_end(&saver), Some(at(310)));
-    assert_eq!(parts(&saver), ["T[]"]);
-    assert!(rig.resume_alerts().is_empty());
-
-    rig.advance_to(311);
-    rig.live_trade("t2", 311);
-    rig.answer(request_id, &[("h0", 250), ("h1", 309)], 309, 310, 315);
-
-    assert_eq!(
-        parts(&saver),
-        [
-            "T[]",
-            "T[h0]",
-            "B300",
-            "T[h1]",
-            "T[]*",
-            "Q[305]*",
-            "T[t1,t2]*",
-            "T[]*!",
-        ],
-    );
-    assert!(failure(&saver).is_none());
-    assert_eq!(rig.client_requests().len(), 1);
-    assert!(rig.trades.get_messages().is_empty());
-    assert!(rig.bars.get_messages().is_empty());
-
-    rig.advance_to(360);
-    rig.live_trade("t3", 405);
-    rig.advance_to(420);
-
-    assert_eq!(rig.trades.get_messages().len(), 1);
-    let live_bars: Vec<(UnixNanos, Quantity)> = rig
-        .bars
-        .get_messages()
-        .iter()
-        .map(|bar| (bar.ts_event, bar.volume))
-        .collect();
-    assert_eq!(
-        live_bars,
-        [
-            (UnixNanos::from(at(360)), Quantity::from(30)),
-            (UnixNanos::from(at(420)), Quantity::from(10)),
-        ],
-    );
-}
-
-/// With no trade held by its deadline (a quote does not count), the waiting request fails with
-/// one terminal naming the deadline and the held counts; nothing went to its client. Its hold is
-/// dropped (live trades flow again) and its builder released: a minute bar subscription, made
-/// while it waited (deferred) or after, builds its first live bar from live trades.
-#[rstest]
-#[case::subscribed_while_waiting(true)]
-#[case::subscribed_after(false)]
-fn test_waiting_request_with_no_trade_by_its_deadline_fails_and_releases_its_builders(
-    #[case] subscribed_while_waiting: bool,
-    stub_msgbus: Rc<RefCell<MessageBus>>,
-    client_id: ClientId,
-) {
-    let _ = stub_msgbus;
-    let rig = WaitingRig::new(client_id);
-    let (_, saver) = rig.request(&json!({ "hold_live_deadline_ms": 50_000 }));
-    if subscribed_while_waiting {
-        rig.subscribe_minute_bars();
-    }
-
-    rig.advance_to(310);
-    rig.live_quote(310);
-    rig.advance_to(349);
-    assert!(saver.get_messages().is_empty());
-
-    rig.advance_to(350);
-
-    assert_eq!(parts(&saver), ["-!"]);
-    assert_eq!(
-        failure(&saver).unwrap(),
-        format!(
-            "{REFUSED}: no live trade of AAPL.XNAS was held within 50000 ms (held 0 trades and 1 \
-             quotes)"
-        ),
-    );
-    assert!(rig.client_requests().is_empty());
-
-    if !subscribed_while_waiting {
-        rig.subscribe_minute_bars();
-    }
-    rig.advance_to(361);
-    rig.live_trade("t0", 361);
-    rig.advance_to(420);
-
-    assert_eq!(rig.trades.get_messages().len(), 1);
-    let live_bars = rig.bars.get_messages();
-    assert_eq!(live_bars.len(), 1);
-    assert_eq!(live_bars[0].ts_event, UnixNanos::from(at(420)));
-    assert_eq!(live_bars[0].volume, Quantity::from(10));
-}
-
-/// A `hold_live` request with `hold_live_close` and no deadline goes to its client at once, as
-/// before.
+/// A `hold_live` request with `hold_live_close` goes to its client at once, as before.
 #[rstest]
 fn test_closed_session_request_is_planned_at_once(
     stub_msgbus: Rc<RefCell<MessageBus>>,
     client_id: ClientId,
 ) {
     let _ = stub_msgbus;
-    let rig = WaitingRig::new(client_id);
+    let rig = SharedRig::new(client_id);
     let (request_id, saver) = rig.request(&json!({ "hold_live_close": at(280) }));
 
     assert_eq!(
@@ -1048,74 +898,26 @@ fn test_closed_session_request_is_planned_at_once(
     assert!(saver.get_messages().is_empty());
 }
 
-/// The engine refuses a request whose `hold_live_deadline_ms` is not a positive integer, or is
-/// named with `hold_live_close`, before dispatching anything, and one it cannot set the alerts
-/// of (its message bus handlers not registered); each with one terminal naming the reason and
-/// nothing held after it.
-#[rstest]
-#[case::zero(json!(0), false, true, "`hold_live_deadline_ms` must be a positive integer of milliseconds")]
-#[case::negative(json!(-5), false, true, "`hold_live_deadline_ms` must be a positive integer of milliseconds")]
-#[case::fraction(json!(1.5), false, true, "`hold_live_deadline_ms` must be a positive integer of milliseconds")]
-#[case::text(json!("60000"), false, true, "`hold_live_deadline_ms` must be a positive integer of milliseconds")]
-#[case::with_close(json!(60_000), true, true, "`hold_live_deadline_ms` waits for a live trade of an open session, so it cannot be named with `hold_live_close`")]
-#[case::no_alerts(json!(60_000), false, false, "the engine cannot set the alerts a request with `hold_live_deadline_ms` waits with")]
-fn test_waiting_request_refused_before_dispatch(
-    #[case] deadline: Value,
-    #[case] close: bool,
-    #[case] registered: bool,
-    #[case] expected: &str,
-    stub_msgbus: Rc<RefCell<MessageBus>>,
-    client_id: ClientId,
-) {
-    let _ = stub_msgbus;
-    let mut extra = json!({ "hold_live": true, "hold_live_deadline_ms": deadline });
-    if close {
-        extra["hold_live_close"] = json!(at(280));
-    }
-
-    let saver = if registered {
-        let rig = WaitingRig::new(client_id);
-        let (_, saver) = rig.request(&extra);
-        rig.live_trade("t0", 301);
-        assert_eq!(rig.trades.get_messages().len(), 1);
-        assert!(rig.client_requests().is_empty());
-        saver
-    } else {
-        let mut rig = Rig::new(true, client_id);
-        let (_, saver) = rig.request(&extra);
-        rig.live_trade("t0", 301);
-        assert_eq!(rig.trades.get_messages().len(), 1);
-        saver
-    };
-
-    assert_eq!(parts(&saver), ["-!"]);
-    let reason = failure(&saver).unwrap();
-    assert!(
-        reason.starts_with(&format!("{REFUSED}: {expected}")),
-        "{reason}"
-    );
-}
-
-/// A waiting request's seam, logged as one line when its tail is delivered: the answer's last
+/// A held request's seam, logged as one line when its tail is delivered: the answer's last
 /// trade (exchange time 310 s) and the first held trade (309 s); the cut drops the two held
 /// trades at or before 310 s (a venue's grouped fills, 30 at 309 s and 20 at 310 s) and keeps
 /// the one after (311 s); the held quote is delivered; over 309 s through 310 s the answer's
 /// three trades (10 and 20 at 309 s, 20 at 310 s) against the two dropped: the counts differ,
 /// the summed sizes agree. Without the exchange's time on the answer's trades (no
-/// `ts_event_source`) its side reads so. Neither the planned-end part nor the tail's mark warns
-/// of an empty response.
+/// `ts_event_source`) its side reads so. The tail's mark does not warn of an empty
+/// response.
 #[rstest]
 #[case::exchange_times(true)]
 #[case::receive_times(false)]
-fn test_waiting_request_logs_its_seam(
+fn test_held_request_logs_its_seam(
     #[case] exchange_times: bool,
     stub_msgbus: Rc<RefCell<MessageBus>>,
     client_id: ClientId,
 ) {
     let _ = stub_msgbus;
     capture_engine_logs();
-    let rig = WaitingRig::new(client_id);
-    let mut extra = json!({ "hold_live_deadline_ms": 60_000 });
+    let rig = SharedRig::new(client_id);
+    let mut extra = json!({});
     if exchange_times {
         extra["ts_event_source"] = json!("exchange");
     }
@@ -1142,7 +944,6 @@ fn test_waiting_request_logs_its_seam(
         315,
     );
 
-    assert_eq!(planned_end(&saver), Some(at(310)));
     assert!(failure(&saver).is_none());
     let logs = take_engine_logs();
     let seam: Vec<&str> = logs
@@ -1177,7 +978,7 @@ fn test_waiting_request_logs_its_seam(
     );
 }
 
-/// A waiting request's seam compared by key, logged as one more line: over 309 s through 310 s,
+/// A held request's seam compared by key, logged as one more line: over 309 s through 310 s,
 /// the answer's three trades at 100.00 (10 and 20 at 309 s, 20 at 310 s) against the held trades
 /// the cut dropped, each key's sizes summed. Two grouped held trades (30 at 309 s, 20 at 310 s)
 /// match both keys; with the held trade at 310 s missing, that key is only in the answer; with
@@ -1210,7 +1011,7 @@ fn test_waiting_request_logs_its_seam(
      only in the held 0"
 )]
 #[case::receive_times(false, Some("100.00"), "the answer's trades carry no exchange time")]
-fn test_waiting_request_logs_its_seam_keys(
+fn test_held_request_logs_its_seam_keys(
     #[case] exchange_times: bool,
     #[case] held_at_310: Option<&str>,
     #[case] expected: &str,
@@ -1219,8 +1020,8 @@ fn test_waiting_request_logs_its_seam_keys(
 ) {
     let _ = stub_msgbus;
     capture_engine_logs();
-    let rig = WaitingRig::new(client_id);
-    let mut extra = json!({ "hold_live_deadline_ms": 60_000 });
+    let rig = SharedRig::new(client_id);
+    let mut extra = json!({});
     if exchange_times {
         extra["ts_event_source"] = json!("exchange");
     }
@@ -1272,7 +1073,7 @@ fn test_ordinary_empty_trades_answer_warns(
 ) {
     let _ = stub_msgbus;
     capture_engine_logs();
-    let rig = WaitingRig::new(client_id);
+    let rig = SharedRig::new(client_id);
     let request_id = UUID4::new();
     rig.engine
         .borrow_mut()

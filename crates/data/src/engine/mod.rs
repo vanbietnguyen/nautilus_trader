@@ -238,8 +238,6 @@ pub struct DataEngine {
     request_replays: AHashMap<UUID4, RequestReplay>,
     /// The live data held for each `hold_live` request, by its instrument, until its answer ends.
     live_holds: AHashMap<InstrumentId, live_tail::LiveHold>,
-    /// Routes the clock alerts of a parked `hold_live` request back to the engine.
-    live_hold_alarm: Option<Rc<live_tail::LiveHoldAlarm>>,
     option_chain_bootstrapper: Option<Rc<OptionChainBootstrapper>>,
     pending_option_chain_requests: IndexMap<UUID4, PendingOptionChainRequest>,
     option_chain_greeks_bootstraps: AHashMap<(OptionSeriesId, UUID4), OptionChainGreeksBootstrap>,
@@ -263,6 +261,10 @@ pub struct DataEngine {
     /// for as long as its slots: taken when they are, dropped by `reset` or `dispose`.
     #[cfg(feature = "streaming")]
     catalog_leg_sessions: AHashMap<UUID4, CatalogLegSessions>,
+    /// The client legs of each `hold_live` request of an open session (keyed by the request) kept
+    /// back until its hold's first live record: sent then, or ended unsent with the request.
+    #[cfg(feature = "streaming")]
+    gated_client_legs: AHashMap<UUID4, Vec<streaming::RequestLeg>>,
     #[cfg(feature = "defi")]
     pub(crate) pool_updaters: AHashMap<InstrumentId, Rc<PoolUpdater>>,
     #[cfg(feature = "defi")]
@@ -334,7 +336,6 @@ impl DataEngine {
             deferred_bars: Rc::new(RefCell::new(VecDeque::new())),
             interleaved_requests: AHashMap::new(),
             live_holds: AHashMap::new(),
-            live_hold_alarm: None,
             request_replays: AHashMap::new(),
             option_chain_bootstrapper: None,
             pending_option_chain_requests: IndexMap::new(),
@@ -355,6 +356,8 @@ impl DataEngine {
             client_feed_missing: AHashMap::new(),
             #[cfg(feature = "streaming")]
             catalog_leg_sessions: AHashMap::new(),
+            #[cfg(feature = "streaming")]
+            gated_client_legs: AHashMap::new(),
             #[cfg(feature = "defi")]
             pool_updaters: AHashMap::new(),
             #[cfg(feature = "defi")]
@@ -395,7 +398,6 @@ impl DataEngine {
         let weak = WeakCell::from(Rc::downgrade(engine));
         engine.borrow_mut().continuous_future_roller =
             Some(Rc::new(ContinuousFutureRoller::new(engine)));
-        engine.borrow_mut().live_hold_alarm = Some(Rc::new(live_tail::LiveHoldAlarm::new(engine)));
         engine.borrow_mut().option_chain_bootstrapper =
             Some(Rc::new(OptionChainBootstrapper::new(engine)));
 
@@ -642,6 +644,8 @@ impl DataEngine {
         self.client_feed_missing.clear();
         #[cfg(feature = "streaming")]
         self.catalog_leg_sessions.clear();
+        #[cfg(feature = "streaming")]
+        self.gated_client_legs.clear();
         self.time_range_pipeline_requests.clear();
         self.time_range_pipeline_parent_request_id.clear();
         self.parent_join_request_id.clear();
@@ -1668,16 +1672,7 @@ impl DataEngine {
         admit_quotes_at(&req)?;
         // A `hold_live` request is admitted last, as it starts holding its live data
         self.admit_live_hold(&req)?;
-        // One that names a deadline waits there for its first held live trade (see `live_tail`)
-        let Some(req) = self.park_live_hold(req)? else {
-            return Ok(());
-        };
 
-        self.execute_admitted_request(req)
-    }
-
-    /// Executes `req` once it is admitted: a parked `hold_live` request resumes here.
-    pub(super) fn execute_admitted_request(&mut self, req: RequestCommand) -> anyhow::Result<()> {
         // A `quotes` request is admitted on its whole route and plan before any of it runs
         if carries_quotes(&req) {
             #[cfg(feature = "streaming")]
@@ -2033,7 +2028,7 @@ impl DataEngine {
         );
 
         let envelope = if let Some(mut response) = failure.response {
-            response.trim_to_bounds();
+            live_tail::trim_to_reach(&mut response);
             DataResponseEnvelope::new(response, true, None)
                 .with_correlation_id(failure.request_id)
                 .with_failure(failure.reason)
@@ -2047,7 +2042,7 @@ impl DataEngine {
     /// Processes an adapter envelope, retaining intermediate request handlers.
     pub fn response_envelope(&mut self, mut envelope: DataResponseEnvelope) {
         if let Some(response) = envelope.response_mut() {
-            response.trim_to_bounds();
+            live_tail::trim_to_reach(response);
         }
 
         self.process_response_envelope(envelope);
@@ -2099,7 +2094,24 @@ impl DataEngine {
             .and_then(|(parent_id, _)| self.request_pipeline_parent_request.get(parent_id))
             .is_some_and(sets_quotes);
 
+        // A leg that fails while its request's client legs wait for its hold's first live record
+        // ends the request: the hold is dropped and those legs are not sent (see `live_tail`)
+        #[cfg(feature = "streaming")]
+        let failed_before_gate = self
+            .request_pipeline_parent_request_id
+            .get(envelope.correlation_id())
+            .map(|&(parent_id, _)| parent_id)
+            .filter(|parent_id| {
+                envelope.completed()
+                    && envelope.failure_reason().is_some()
+                    && self.has_gated_client_legs(*parent_id)
+            });
+
         let Some(envelope) = self.handle_request_pipeline_response(envelope) else {
+            #[cfg(feature = "streaming")]
+            if let Some(parent_id) = failed_before_gate {
+                self.drop_live_hold(parent_id);
+            }
             return;
         };
 
@@ -2427,6 +2439,11 @@ impl DataEngine {
         if legs.is_empty() {
             return DataResponseEnvelope::terminal(parent_id, failure_reason);
         }
+
+        // An open session's held request ends where the earliest of its legs reaches, which can
+        // be after its `end`: its rows are bounded there (see `live_tail`)
+        let held_parent = self.held_answer_parent(parent_id, parent, &legs);
+        let parent = held_parent.as_ref().or(parent);
 
         // The quotes a `quotes` request's catalog and client legs answered go out with its trades
         let (quotes, mut legs) = if parent.is_some_and(sets_quotes) {

@@ -69,10 +69,10 @@ pub const PARAMS_LAST_TRADE_EXCHANGE_TS: &str = "last_trade_exchange_ts";
 /// after it carries the key too (see `DataActor::request_trades`).
 pub const PARAMS_LIVE_TAIL: &str = "live_tail";
 
-/// Params key of the first part of the answer of a `hold_live` trades request that waited for a
-/// live trade (it named `hold_live_deadline_ms`): the `end` the engine planned it with, in UNIX
-/// nanoseconds. That part holds no records and does not complete the request (see
-/// `DataActor::request_trades`).
+/// Params key of the first part of the answer of a `hold_live` trades request in an open session
+/// whose answer ends after its `end`: where the answer really ends, in UNIX nanoseconds (the
+/// earliest [`PARAMS_REPLAY_END`] of its client legs). That part holds no records and does not
+/// complete the request.
 pub const PARAMS_PLANNED_END: &str = "planned_end";
 
 // Re-exports

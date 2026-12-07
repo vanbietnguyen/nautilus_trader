@@ -51,6 +51,7 @@ use ustr::Ustr;
 
 use super::{
     DataEngine,
+    live_tail::HOLD_LIVE_TO_COMPLETION,
     requests::{
         FILTER_EXPR, QUOTES_REFUSED, has_continuous_future_params, request_params, response_params,
         sets_quotes, uncovered_window_reason,
@@ -675,10 +676,33 @@ impl DataEngine {
             plan.push(RequestLeg::Catalog { request, catalog });
         }
 
+        // An open session's held request asks its client legs to read on to their source's
+        // completion, and keeps a feed's rows past its end (see `live_tail`)
+        let held_open = self.holds_open_session(*req.request_id());
         let leg_request = |(start, end): (u64, u64)| {
             let start = UnixNanos::from(start).to_datetime_utc();
             let end = UnixNanos::from(end).to_datetime_utc();
-            with_client_leg_params(with_dates_for_pipeline(req, Some(start), Some(end), now_ns))
+            let leg = with_client_leg_params(with_dates_for_pipeline(
+                req,
+                Some(start),
+                Some(end),
+                now_ns,
+            ));
+            if held_open {
+                with_param(leg, HOLD_LIVE_TO_COMPLETION, Value::Bool(true))
+            } else {
+                leg
+            }
+        };
+        let kept_rows = |missing: &[(u64, u64)]| {
+            let mut missing = missing.to_vec();
+            if held_open
+                && let Some(last) = missing.last_mut()
+                && last.1 == end_ns.as_u64()
+            {
+                last.1 = u64::MAX;
+            }
+            missing
         };
         for part in missing_intervals {
             let Some(quotes_missing) = &quotes_missing else {
@@ -691,14 +715,14 @@ impl DataEngine {
             for interval in intervals_within(&trades_missing, part) {
                 plan.push(RequestLeg::ClientFeed {
                     request: leg_request(interval),
-                    missing: trades_missing.clone(),
+                    missing: kept_rows(&trades_missing),
                 });
             }
             for interval in intervals_within(quotes_missing, part) {
                 plan.extend(client_quotes_leg(&leg_request(interval)).map(|request| {
                     RequestLeg::ClientFeed {
                         request,
-                        missing: quotes_missing.clone(),
+                        missing: kept_rows(quotes_missing),
                     }
                 }));
             }
@@ -1018,44 +1042,114 @@ impl DataEngine {
             self.register_request_pipeline_leg(leg.request_id(), parent_id);
         }
 
-        for leg in plan {
-            let request_id = leg.request_id();
-
-            let result = match leg {
-                RequestLeg::Catalog { request, catalog } if sets_quotes(&request) => {
-                    self.open_catalog_leg_sessions(&request, catalog)
-                }
-                RequestLeg::Catalog { request, catalog } => self
-                    .query_catalog_leg(&request, catalog)
-                    .map(|response| self.payload_response(response)),
-                RequestLeg::Client(request) => self.dispatch_request_to_client(request).map(|_| ()),
-                RequestLeg::ClientFeed { request, missing } => {
-                    self.client_feed_missing.insert(request_id, missing);
-                    self.dispatch_request_to_client(request).map(|_| ())
-                }
-                RequestLeg::Response(response) => {
-                    self.payload_response(response);
-                    Ok(())
-                }
-                RequestLeg::Terminal { request_id, reason } => {
-                    self.process_response_envelope(DataResponseEnvelope::terminal(
-                        request_id,
-                        Some(reason),
-                    ));
-                    Ok(())
-                }
-            };
-
-            if let Err(e) = result {
-                self.request_failed(DataRequestFailed {
-                    request_id,
-                    reason: e.to_string(),
-                    response: None,
-                });
-            }
+        for leg in self.gate_client_legs(parent_id, plan) {
+            self.dispatch_plan_leg(leg);
         }
 
         Ok(())
+    }
+
+    /// Returns the legs of `plan`, the plan of `parent_id`, to send now. When `parent_id` holds
+    /// an open session and has held no live record yet, its client legs (those its client
+    /// serves) are kept back, registered with its pipeline, until its hold's first live record
+    /// (see [`Self::send_gated_client_legs`]); its other legs go now, before them.
+    fn gate_client_legs(&mut self, parent_id: UUID4, plan: Vec<RequestLeg>) -> Vec<RequestLeg> {
+        if !self.awaits_first_live_record(parent_id) {
+            return plan;
+        }
+
+        let (gated, now): (Vec<_>, Vec<_>) = plan
+            .into_iter()
+            .partition(|leg| matches!(leg, RequestLeg::Client(_) | RequestLeg::ClientFeed { .. }));
+        if !gated.is_empty() {
+            log::info!(
+                "Holding back the {} client legs of the request {parent_id} until its hold's \
+                 first live record",
+                gated.len(),
+            );
+            self.gated_client_legs.insert(parent_id, gated);
+        }
+        now
+    }
+
+    /// Sends the client legs of `parent_id` kept back for its hold's first live record (see
+    /// [`Self::gate_client_legs`]), in their plan's order.
+    pub(super) fn send_gated_client_legs(&mut self, parent_id: UUID4) {
+        let Some(legs) = self.gated_client_legs.remove(&parent_id) else {
+            return;
+        };
+
+        log::info!(
+            "Sending the {} client legs of the request {parent_id} at its hold's first live record",
+            legs.len(),
+        );
+        for leg in legs {
+            self.dispatch_plan_leg(leg);
+        }
+    }
+
+    /// Ends the client legs of `parent_id` kept back for its hold's first live record, unsent:
+    /// each completes with no payload, the first carrying the reason, so its pipeline ends the
+    /// request with a failure through the engine's ordinary path.
+    pub(super) fn end_gated_client_legs(&mut self, parent_id: UUID4) {
+        let Some(legs) = self.gated_client_legs.remove(&parent_id) else {
+            return;
+        };
+
+        let mut reason = Some(format!(
+            "Did not send the {} client legs of the request {parent_id}: it ended before its \
+             hold's first live record",
+            legs.len(),
+        ));
+        for leg in legs {
+            self.process_response_envelope(DataResponseEnvelope::terminal(
+                leg.request_id(),
+                reason.take(),
+            ));
+        }
+    }
+
+    /// Whether `parent_id` has client legs kept back for its hold's first live record.
+    pub(super) fn has_gated_client_legs(&self, parent_id: UUID4) -> bool {
+        self.gated_client_legs.contains_key(&parent_id)
+    }
+
+    // Sends `leg` of a plan; a leg that cannot be sent fails as its source's failure would
+    fn dispatch_plan_leg(&mut self, leg: RequestLeg) {
+        let request_id = leg.request_id();
+
+        let result = match leg {
+            RequestLeg::Catalog { request, catalog } if sets_quotes(&request) => {
+                self.open_catalog_leg_sessions(&request, catalog)
+            }
+            RequestLeg::Catalog { request, catalog } => self
+                .query_catalog_leg(&request, catalog)
+                .map(|response| self.payload_response(response)),
+            RequestLeg::Client(request) => self.dispatch_request_to_client(request).map(|_| ()),
+            RequestLeg::ClientFeed { request, missing } => {
+                self.client_feed_missing.insert(request_id, missing);
+                self.dispatch_request_to_client(request).map(|_| ())
+            }
+            RequestLeg::Response(response) => {
+                self.payload_response(response);
+                Ok(())
+            }
+            RequestLeg::Terminal { request_id, reason } => {
+                self.process_response_envelope(DataResponseEnvelope::terminal(
+                    request_id,
+                    Some(reason),
+                ));
+                Ok(())
+            }
+        };
+
+        if let Err(e) = result {
+            self.request_failed(DataRequestFailed {
+                request_id,
+                reason: e.to_string(),
+                response: None,
+            });
+        }
     }
 
     fn query_catalog_leg(
@@ -1668,7 +1762,8 @@ fn session_chunks(
     std::iter::from_fn(move || session.next_batch().transpose())
 }
 
-enum RequestLeg {
+#[derive(Debug)]
+pub(super) enum RequestLeg {
     Catalog {
         request: RequestCommand,
         catalog: Ustr,
@@ -1979,6 +2074,27 @@ fn with_client_leg_params(request: RequestCommand) -> RequestCommand {
         }
         RequestCommand::Quotes(mut cmd) => {
             cmd.params = leg_params;
+            RequestCommand::Quotes(cmd)
+        }
+        request => request,
+    }
+}
+
+/// Returns `request`, a trades or quotes client leg, with its param `key` set to `value`.
+fn with_param(request: RequestCommand, key: &str, value: Value) -> RequestCommand {
+    let with = |params: Option<Params>| {
+        let mut params = params.map_or_default(|params| IndexMap::clone(&params));
+        params.insert(key.to_owned(), value);
+        Some(Params::new(params))
+    };
+
+    match request {
+        RequestCommand::Trades(mut cmd) => {
+            cmd.params = with(cmd.params);
+            RequestCommand::Trades(cmd)
+        }
+        RequestCommand::Quotes(mut cmd) => {
+            cmd.params = with(cmd.params);
             RequestCommand::Quotes(cmd)
         }
         request => request,

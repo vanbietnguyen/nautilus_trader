@@ -8744,173 +8744,442 @@ fn test_merged_answer_ending_on_a_quote_does_not_warn_of_its_empty_closing_part(
     );
 }
 
-/// A `hold_live` request that names `hold_live_deadline_ms`, planned on a catalog (trades and
-/// quotes through 09:59:59.999999999), waits: no leg goes out and its requester gets nothing
-/// until one second after its first held trade (10:00:40); then its requester first gets the
-/// payload-free part carrying its new end, 10:00:41 (the engine clock's time), and its client
-/// legs ask the rest of the window through that end. Its trades leg answered through that end,
-/// as the Databento adapter completes a leg from a live replay, holds the first held trade
-/// (exchange time 10:00:40), so the answer is admitted and the cut keeps only the trade held
-/// after it.
+/// A `hold_live` request planned on a catalog that holds trades and quotes through
+/// 09:59:59.999999999, on a live stand-in clock at 10:00:30: its window 09:59:00 to 10:00:20,
+/// `quotes` and `extra` params, its catalog's trade files made unreadable when `unreadable`.
 #[cfg(feature = "streaming")]
-#[rstest]
-fn test_waiting_request_plans_its_client_legs_through_its_new_end(
-    audusd_sim: CurrencyPair,
-    stub_msgbus: Rc<RefCell<MessageBus>>,
-    client_id: ClientId,
-) {
-    use nautilus_common::messages::data::{
-        PARAMS_LAST_TRADE_EXCHANGE_TS, PARAMS_LIVE_TAIL, PARAMS_PLANNED_END,
-    };
+struct HeldOnCatalog {
+    fixture: JoinFixture,
+    _catalog_dir: CatalogTempDir,
+    request_id: UUID4,
+    saver: TypedMessageSavingHandler<DataResponseEnvelope>,
+}
 
-    let _ = stub_msgbus;
-    let t = edge_ns;
-    let clock = Rc::new(RefCell::new(super::live_tail::LiveStandIn(
-        VirtualClock::new(),
-    )));
-    let _ = clock
-        .borrow_mut()
-        .0
-        .advance_time(UnixNanos::from(t("10:00:30")), true);
-    let fixture = join_fixture_on(
-        audusd_sim,
-        client_id,
-        Venue::test_default(),
-        Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
-        None,
-    );
-    let instrument_id = fixture.instrument_id;
-    let minute = bar_type_of(instrument_id, "1-MINUTE");
-    let _catalog_dir = register_quoted_catalog(
-        &fixture,
-        "waiting-planned-end",
-        &[merged_run(
-            (t("09:59:00"), t("10:00:00") - 1),
-            &[quote_at(t("09:59:00.010"))],
-            &[(t("09:59:30"), "t1")],
-        )],
-    );
-    let params = json!({
-        "bar_types": [minute.to_string()],
-        "update_subscriptions": true,
-        "interleave": true,
-        "quotes": true,
-        "quotes_at": "unsided_trades",
-        "client_schema": "tbbo",
-        "hold_live": true,
-        "hold_live_deadline_ms": 60_000,
-    });
-    let request = windowed_trades_request(&fixture, (t("09:59:00"), t("10:00:20")), params);
-    let request_id = *request.request_id();
-    let (handler, saver) = get_typed_message_saving_handler::<DataResponseEnvelope>(None);
-    msgbus::register_response_handler(&request_id, handler);
-    fixture
-        .engine
-        .borrow_mut()
-        .execute_request(request)
-        .unwrap();
-
-    let advance = |time: &str| {
-        let events = clock
+#[cfg(feature = "streaming")]
+impl HeldOnCatalog {
+    fn new(
+        audusd_sim: CurrencyPair,
+        client_id: ClientId,
+        label: &str,
+        extra: &Value,
+        unreadable: bool,
+    ) -> Self {
+        let t = edge_ns;
+        let clock = Rc::new(RefCell::new(super::live_tail::LiveStandIn(
+            VirtualClock::new(),
+        )));
+        let _ = clock
             .borrow_mut()
             .0
-            .advance_time(UnixNanos::from(t(time)), true);
-        let handlers = clock.borrow().0.match_handlers(events);
-        for handler in handlers {
-            handler.callback.call(handler.event);
+            .advance_time(UnixNanos::from(t("10:00:30")), true);
+        let fixture = join_fixture_on(
+            audusd_sim,
+            client_id,
+            Venue::test_default(),
+            clock as Rc<RefCell<dyn Clock>>,
+            None,
+        );
+        let catalog_dir = register_quoted_catalog(
+            &fixture,
+            label,
+            &[merged_run(
+                (t("09:59:00"), t("10:00:00") - 1),
+                &[quote_at(t("09:59:00.010"))],
+                &[(t("09:59:30"), "t1")],
+            )],
+        );
+        if unreadable {
+            overwrite_trade_files(catalog_dir.path());
         }
-    };
-    let hold = |time: &str, id: &str| {
-        let trade = unsided_trade(instrument_id, t(time), "1.0002", id);
-        fixture.engine.borrow_mut().process_data(Data::Trade(trade));
-    };
 
-    advance("10:00:40");
-    hold("10:00:40", "live-a");
-    assert!(fixture.recorder.borrow().is_empty());
-    assert!(saver.get_messages().is_empty());
+        let mut params = json!({
+            "bar_types": [bar_type_of(fixture.instrument_id, "1-MINUTE").to_string()],
+            "update_subscriptions": true,
+            "interleave": true,
+            "quotes": true,
+            "client_schema": "tbbo",
+            "hold_live": true,
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            params[key] = value.clone();
+        }
+        let request = windowed_trades_request(&fixture, (t("09:59:00"), t("10:00:20")), params);
+        let request_id = *request.request_id();
+        let (handler, saver) = get_typed_message_saving_handler::<DataResponseEnvelope>(None);
+        msgbus::register_response_handler(&request_id, handler);
+        let _ = fixture.engine.borrow_mut().execute_request(request);
 
-    advance("10:00:41");
-    hold("10:00:41.500", "live-b");
+        Self {
+            fixture,
+            _catalog_dir: catalog_dir,
+            request_id,
+            saver,
+        }
+    }
 
-    let legs = client_legs(&fixture);
-    assert_eq!(
-        legs.iter()
-            .map(|&(kind, start, end, _)| (kind, start, end))
-            .collect::<Vec<_>>(),
-        [
-            ("trades", t("10:00:00"), t("10:00:41")),
-            ("quotes", t("10:00:00"), t("10:00:41")),
-        ],
-    );
-    let envelopes = saver.get_messages();
-    let [first] = envelopes.as_slice() else {
-        panic!("one part before the legs answer: {envelopes:?}");
-    };
-    let Some(DataResponse::Trades(planned)) = first.response() else {
-        panic!("a trades part: {first:?}");
-    };
-    assert!(planned.data.is_empty());
-    assert!(!first.completed());
-    assert_eq!(
-        planned.params.as_ref().unwrap().get_u64(PARAMS_PLANNED_END),
-        Some(t("10:00:41")),
-    );
+    fn live_quote(&self, time: &str) {
+        let (ts, bid, ask) = quote_at(edge_ns(time));
+        let quote = make_quote(self.fixture.instrument_id, bid, ask, ts);
+        self.fixture
+            .engine
+            .borrow_mut()
+            .process_data(Data::Quote(quote));
+    }
 
-    let ts_init = UnixNanos::from(t("10:00:45"));
-    for (kind, start, end, leg_id) in legs {
-        let response = if kind == "quotes" {
-            let (ts, bid, ask) = quote_at(t("10:00:01"));
-            DataResponse::Quotes(QuotesResponse::new(
+    fn live_trade(&self, time: &str, id: &str) {
+        let trade = unsided_trade(self.fixture.instrument_id, edge_ns(time), "1.0002", id);
+        self.fixture
+            .engine
+            .borrow_mut()
+            .process_data(Data::Trade(trade));
+    }
+
+    /// Whether each client leg sent asks `hold_live_to_completion`, in order.
+    fn legs_to_completion(&self) -> Vec<bool> {
+        self.fixture
+            .recorder
+            .borrow()
+            .iter()
+            .map(|command| {
+                let DataCommand::Request(request) = command else {
+                    panic!("a request: {command:?}");
+                };
+                leg_params(request).and_then(|params| params.get_bool("hold_live_to_completion"))
+                    == Some(true)
+            })
+            .collect()
+    }
+
+    /// Answers the client leg `leg_id` as a Databento leg read to its replay's completion: its
+    /// rows through `replay_end` (none of its records is past where they reach), with its own
+    /// params plus that reach and its last trade's exchange time, its window its request's.
+    fn answer_leg(&self, leg_id: UUID4, rows: LegRows, replay_end: u64) {
+        use nautilus_common::messages::data::{PARAMS_LAST_TRADE_EXCHANGE_TS, PARAMS_REPLAY_END};
+
+        let t = edge_ns;
+        let recorder = self.fixture.recorder.borrow();
+        let request = recorder
+            .iter()
+            .find_map(|command| match command {
+                DataCommand::Request(request) if *request.request_id() == leg_id => Some(request),
+                _ => None,
+            })
+            .expect("a leg sent");
+        let mut params = serde_json::to_value(leg_params(request).unwrap()).unwrap();
+        params[PARAMS_REPLAY_END] = json!(replay_end);
+        let reached = |time: &str| t(time) <= replay_end;
+        if let LegRows::Trades(trades) = rows
+            && let Some((last, _)) = trades.iter().rev().find(|(time, _)| reached(time))
+        {
+            params[PARAMS_LAST_TRADE_EXCHANGE_TS] = json!(t(last));
+        }
+        let params = Some(params_from_json(params));
+        let (start, end) = (
+            Some(UnixNanos::from(t("10:00:00"))),
+            Some(UnixNanos::from(t("10:00:20"))),
+        );
+        let instrument_id = self.fixture.instrument_id;
+        let ts_init = UnixNanos::from(t("10:00:47"));
+        let response = match rows {
+            LegRows::Quotes(stamps) => DataResponse::Quotes(QuotesResponse::new(
                 leg_id,
-                client_id,
+                self.fixture.client_id,
                 instrument_id,
-                vec![make_quote(instrument_id, bid, ask, ts)],
-                Some(UnixNanos::from(start)),
-                Some(UnixNanos::from(end)),
+                stamps
+                    .iter()
+                    .filter(|time| reached(time))
+                    .map(|time| {
+                        let (ts, bid, ask) = quote_at(t(time));
+                        make_quote(instrument_id, bid, ask, ts)
+                    })
+                    .collect::<Vec<_>>(),
+                start,
+                end,
                 ts_init,
-                None,
-            ))
-        } else {
-            DataResponse::Trades(TradesResponse::new(
+                params,
+            )),
+            LegRows::Trades(trades) => DataResponse::Trades(TradesResponse::new(
                 leg_id,
-                client_id,
+                self.fixture.client_id,
                 instrument_id,
-                vec![
-                    unsided_trade(instrument_id, t("10:00:06"), "1.0002", "t2"),
-                    unsided_trade(instrument_id, t("10:00:40"), "1.0002", "replayed-a"),
-                ],
-                Some(UnixNanos::from(start)),
-                Some(UnixNanos::from(end)),
+                trades
+                    .iter()
+                    .filter(|(time, _)| reached(time))
+                    .map(|(time, id)| unsided_trade(instrument_id, t(time), "1.0002", id))
+                    .collect::<Vec<_>>(),
+                start,
+                end,
                 ts_init,
-                Some(params_from_json(
-                    json!({ PARAMS_LAST_TRADE_EXCHANGE_TS: t("10:00:40") }),
-                )),
-            ))
+                params,
+            )),
         };
-        fixture
+        drop(recorder);
+        self.fixture
             .engine
             .borrow_mut()
             .response_envelope(DataResponseEnvelope::new(response, true, None));
     }
+}
 
-    let envelopes = saver.get_messages();
+/// The params of `request`, a trades or quotes leg.
+#[cfg(feature = "streaming")]
+fn leg_params(request: &RequestCommand) -> Option<&Params> {
+    match request {
+        RequestCommand::Trades(cmd) => cmd.params.as_ref(),
+        RequestCommand::Quotes(cmd) => cmd.params.as_ref(),
+        request => panic!("a trades or quotes leg: {request:?}"),
+    }
+}
+
+/// The rows a client leg answers: quotes (their times) or trades (their times and IDs).
+#[cfg(feature = "streaming")]
+#[derive(Clone, Copy)]
+enum LegRows {
+    Quotes(&'static [&'static str]),
+    Trades(&'static [(&'static str, &'static str)]),
+}
+
+/// Overwrites every trade file under `dir` with bytes that are not Parquet.
+#[cfg(feature = "streaming")]
+fn overwrite_trade_files(dir: &Path) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            overwrite_trade_files(&path);
+        } else if path.to_string_lossy().contains("trade") {
+            std::fs::write(&path, b"not a parquet file").unwrap();
+        }
+    }
+}
+
+/// The client legs of a `hold_live` request in an open session, planned on a catalog, wait:
+/// nothing goes to its client and its requester gets nothing until its hold's first live
+/// record, here a quote (10:00:39). Then its trades and its quotes legs go out over the part the
+/// catalog lacks (10:00:00 to 10:00:20), each asking `hold_live_to_completion`. Each answers
+/// past the request's end, as a Databento leg read to its replay's completion does, reporting
+/// where its records reach (`replay_end`): the trades 10:00:45 and the quotes 10:00:43.5, or the
+/// other way round. The answer ends at the earlier, 10:00:43.5, for both feeds: its requester
+/// first gets one payload-free part under the request's ID carrying that end, which does not
+/// complete it, and only one; then the catalog's and the legs' rows through it, none after (the
+/// trades at 10:00:44 and 10:00:50, the quotes at 10:00:44.5 and 10:00:46). Its last trade
+/// (10:00:42) is at or after the first held trade (10:00:41, received before the real end), so
+/// it is admitted: the tail keeps the held trade after it.
+#[cfg(feature = "streaming")]
+#[rstest]
+#[case::quotes_end_first("10:00:45", "10:00:43.500")]
+#[case::trades_end_first("10:00:43.500", "10:00:45")]
+fn test_held_request_sends_its_client_legs_at_its_first_live_record_and_ends_where_they_reach(
+    #[case] trades_end: &str,
+    #[case] quotes_end: &str,
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+) {
+    use nautilus_common::messages::data::{PARAMS_LIVE_TAIL, PARAMS_PLANNED_END};
+
+    let _ = stub_msgbus;
+    let t = edge_ns;
+    let held = HeldOnCatalog::new(audusd_sim, client_id, "held-gate", &json!({}), false);
+    assert!(held.fixture.recorder.borrow().is_empty());
+    assert!(held.saver.get_messages().is_empty());
+
+    held.live_quote("10:00:39");
+
+    let legs = client_legs(&held.fixture);
+    assert_eq!(
+        leg_windows(&legs),
+        [
+            ("trades", t("10:00:00"), t("10:00:20")),
+            ("quotes", t("10:00:00"), t("10:00:20")),
+        ],
+    );
+    assert_eq!(held.legs_to_completion(), [true, true]);
+    assert!(held.saver.get_messages().is_empty());
+
+    held.live_trade("10:00:41", "live-a");
+    held.live_trade("10:00:44", "live-b");
+    assert_eq!(client_legs(&held.fixture).len(), 2);
+
+    for (kind, _, _, leg_id) in legs {
+        if kind == "trades" {
+            held.answer_leg(
+                leg_id,
+                LegRows::Trades(&[
+                    ("10:00:06", "t2"),
+                    ("10:00:41", "replayed-a"),
+                    ("10:00:42", "replayed-b"),
+                    ("10:00:44", "replayed-c"),
+                    ("10:00:50", "replayed-d"),
+                ]),
+                t(trades_end),
+            );
+        } else {
+            held.answer_leg(
+                leg_id,
+                LegRows::Quotes(&["10:00:01", "10:00:43", "10:00:44.500", "10:00:46"]),
+                t(quotes_end),
+            );
+        }
+    }
+
+    let envelopes = held.saver.get_messages();
+    let first = &envelopes[0];
+    assert!(!first.completed());
+    assert_eq!(*first.correlation_id(), held.request_id);
+    let Some(DataResponse::Trades(planned)) = first.response() else {
+        panic!("a trades part: {first:?}");
+    };
+    assert!(planned.data.is_empty());
+    assert_eq!(
+        planned.params.as_ref().unwrap().get_u64(PARAMS_PLANNED_END),
+        Some(t("10:00:43.500")),
+    );
+    let planned_parts = envelopes
+        .iter()
+        .filter(|envelope| match envelope.response() {
+            Some(DataResponse::Trades(r)) => r
+                .params
+                .as_ref()
+                .is_some_and(|params| params.contains_key(PARAMS_PLANNED_END)),
+            _ => false,
+        })
+        .count();
+    assert_eq!(planned_parts, 1);
+
+    let marked = |params: Option<&Params>| {
+        params.is_some_and(|p| p.get_bool(PARAMS_LIVE_TAIL) == Some(true))
+    };
+    let (mut answer_trades, mut answer_quotes, mut tail_trades) = (vec![], vec![], vec![]);
+    for envelope in &envelopes[1..] {
+        match envelope.response() {
+            Some(DataResponse::Trades(r)) => {
+                let ids = r.data.iter().map(|trade| trade.trade_id.to_string());
+                if marked(r.params.as_ref()) {
+                    tail_trades.extend(ids);
+                } else {
+                    answer_trades.extend(ids);
+                }
+            }
+            Some(DataResponse::Quotes(r)) if !marked(r.params.as_ref()) => {
+                answer_quotes.extend(r.data.iter().map(|quote| quote.ts_init.as_u64()));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(answer_trades, ["t1", "t2", "replayed-a", "replayed-b"]);
+    assert_eq!(
+        answer_quotes,
+        [t("09:59:00.010"), t("10:00:01"), t("10:00:43")],
+    );
+    assert_eq!(tail_trades, ["live-b"]);
     let terminal = envelopes.last().unwrap();
     assert!(terminal.completed());
     assert_eq!(terminal.failure_reason(), None);
-    let tail: Vec<String> = envelopes
+}
+
+/// A `hold_live` request with `hold_live_close` (a closed session), planned on a catalog, sends
+/// its client legs at once, as before, without `hold_live_to_completion`.
+#[cfg(feature = "streaming")]
+#[rstest]
+fn test_closed_session_held_request_sends_its_client_legs_at_once(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+) {
+    let _ = stub_msgbus;
+    let t = edge_ns;
+    let held = HeldOnCatalog::new(
+        audusd_sim,
+        client_id,
+        "held-closed",
+        &json!({ "hold_live_close": t("09:30:00") }),
+        false,
+    );
+
+    assert_eq!(
+        leg_windows(&client_legs(&held.fixture)),
+        [
+            ("trades", t("10:00:00"), t("10:00:20")),
+            ("quotes", t("10:00:00"), t("10:00:20")),
+        ],
+    );
+    assert_eq!(held.legs_to_completion(), [false, false]);
+    assert!(held.saver.get_messages().is_empty());
+}
+
+/// A `hold_live` request in an open session that sets `update_catalog` is refused before anything
+/// is dispatched: its answer can end after its `end`, so a write-back would claim its window.
+#[cfg(feature = "streaming")]
+#[rstest]
+fn test_held_request_in_an_open_session_refuses_update_catalog(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+) {
+    let _ = stub_msgbus;
+    let held = HeldOnCatalog::new(
+        audusd_sim,
+        client_id,
+        "held-update-catalog",
+        &json!({ "update_catalog": true }),
+        false,
+    );
+
+    let envelopes = held.saver.get_messages();
+    let [terminal] = envelopes.as_slice() else {
+        panic!("one terminal: {envelopes:?}");
+    };
+    assert!(terminal.completed());
+    assert_eq!(
+        terminal.failure_reason(),
+        Some(
+            "Cannot hold the live data of a `hold_live` request: in an open session its answer \
+             can end after its `end`, so it cannot set `update_catalog`"
+        ),
+    );
+    held.live_quote("10:00:39");
+    assert!(held.fixture.recorder.borrow().is_empty());
+}
+
+/// A `hold_live` request in an open session whose catalog leg fails while its client legs wait
+/// for its hold's first live record (its trade files unreadable) sends no client leg: its hold is
+/// dropped, its client legs end unsent, and it fails with one terminal through the ordinary
+/// path, naming the catalog's failure and the legs not sent. A live record after it sends
+/// nothing and is no longer held.
+#[cfg(feature = "streaming")]
+#[rstest]
+fn test_held_request_failing_before_its_first_live_record_sends_no_client_leg(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+) {
+    let _ = stub_msgbus;
+    let held = HeldOnCatalog::new(audusd_sim, client_id, "held-fails", &json!({}), true);
+
+    let envelopes = held.saver.get_messages();
+    let [terminal] = envelopes.as_slice() else {
+        panic!("one terminal: {envelopes:?}");
+    };
+    assert!(terminal.completed());
+    let reason = terminal.failure_reason().unwrap();
+    assert!(
+        reason.ends_with(&format!(
+            "; Did not send the 2 client legs of the request {}: it ended before its hold's \
+             first live record",
+            held.request_id,
+        )),
+        "{reason}"
+    );
+
+    held.live_trade("10:00:41", "live-a");
+    assert!(held.fixture.recorder.borrow().is_empty());
+    let cache = Rc::clone(held.fixture.engine.borrow().cache());
+    let cached = cache
+        .borrow()
+        .trades(&held.fixture.instrument_id)
+        .unwrap_or_default()
         .iter()
-        .filter_map(|envelope| match envelope.response() {
-            Some(DataResponse::Trades(r))
-                if r.params
-                    .as_ref()
-                    .is_some_and(|params| params.get_bool(PARAMS_LIVE_TAIL) == Some(true)) =>
-            {
-                Some(r.data.iter().map(|trade| trade.trade_id.to_string()))
-            }
-            _ => None,
-        })
-        .flatten()
-        .collect();
-    assert_eq!(tail, ["live-b"]);
+        .map(|trade| trade.trade_id.to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(cached, ["live-a"]);
 }

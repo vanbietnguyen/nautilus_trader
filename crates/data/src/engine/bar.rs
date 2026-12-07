@@ -549,7 +549,7 @@ impl DataEngine {
         }
     }
 
-    pub(super) fn can_start_request_bar_aggregators(
+    fn can_start_request_bar_aggregators(
         &self,
         request_id: UUID4,
         state: &RequestBarAggregation,
