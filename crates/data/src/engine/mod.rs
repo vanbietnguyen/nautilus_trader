@@ -2217,6 +2217,15 @@ impl DataEngine {
                 "Received the empty closing trades part of the merged answer {}",
                 resp.correlation_id(),
             );
+        } else if let DataResponse::Trades(trades) = &resp
+            && self.holds_back_answer(trades.correlation_id)
+        {
+            // Its trades are cached as they are released (see `live_tail`)
+            log_if_empty_response(
+                &trades.data,
+                &format_args!("{:?}", trades.instrument_ids),
+                &trades.correlation_id,
+            );
         } else if !self.handle_response_payload(&resp) {
             return;
         }
@@ -2608,7 +2617,12 @@ impl DataEngine {
             trade_sources,
             quotes_at(parent),
             |part| match part {
-                DataResponse::Quotes(run) => self.send_interleaved_quotes(trades, run),
+                // Behind an answer's trades held back (see `live_tail`), quotes are held back too
+                DataResponse::Quotes(run) => {
+                    if let Some(run) = self.hold_back_answer_quotes(run) {
+                        self.send_interleaved_quotes(trades, run);
+                    }
+                }
                 part => {
                     if let DataResponse::Trades(run) = &part {
                         last_sent = run.data.last().copied().or(last_sent);

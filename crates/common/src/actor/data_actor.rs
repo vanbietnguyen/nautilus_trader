@@ -3327,17 +3327,21 @@ pub trait DataActor {
     /// request before dispatching anything, with one terminal envelope naming the reason, when:
     /// `hold_live` is not a boolean; the engine's clock is virtual; the request does not set
     /// `interleave`, `bar_types` and `update_subscriptions`; `hold_live_close` is not an
-    /// integer; `hold_live_deadline_ms` is not a positive integer, or is named with
-    /// `hold_live_close`; or its instrument is held for another request, or has a live trades
-    /// or quotes subscription in the engine.
+    /// integer; without `hold_live_close` it sets `update_catalog`; or its instrument is held
+    /// for another request, or has a live trades or quotes subscription in the engine.
     ///
-    /// With `params["hold_live_deadline_ms"]` as well (an open session), the engine holds as
-    /// above but plans nothing yet: it waits for a live trade, its builders of `bar_types`
-    /// reserved, so a bar subscription made meanwhile is deferred behind the request as while it
-    /// runs. One second after the first held trade it sets the request's `end` to the engine
-    /// clock's time (same request ID) and sends one trades part with no records carrying that
-    /// end as `PARAMS_PLANNED_END`, which does not complete the request; the request then runs
-    /// as above. With no trade held within the deadline the request fails, naming it.
+    /// Without `hold_live_close` (an open session), the engine holds as above and plans the
+    /// request at once, but sends its client legs only when the hold receives its first live
+    /// record, a trade or a quote; there is no deadline. Each leg reads on past the request's
+    /// `end` to its source's own "caught up" event, so the answer can end later, where the
+    /// earliest of its legs reaches; it then first sends one trades part with no records
+    /// carrying that end as `PARAMS_PLANNED_END`, which does not complete the request. A trade
+    /// held is required to be reached only when it was received by the answer's end; with none
+    /// so received and some record held, the answer is admitted on the order of the legs' gate.
+    /// When its trades carry the exchange's time (`ts_event_source` or `client_ts_event_source`
+    /// is `"exchange"`), the trades at its last trade's exchange time come from one side only:
+    /// the held trades there when their total size is larger than the answer's there, which
+    /// are then not delivered; otherwise the answer's, as above.
     ///
     /// Limits: live, the order of a timer and a trade at the same instant is not defined. Bars
     /// never delivered do not reach the cache. A failure with no answer delivers no bar: its

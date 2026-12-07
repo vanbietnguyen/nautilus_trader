@@ -23,6 +23,14 @@
 //! `DataEngine::dispatch_request_plan`). Each asks its client to read on to the source's own
 //! "caught up" event ([`HOLD_LIVE_TO_COMPLETION`]), so its answer can end after the request's
 //! `end`: where the earliest of its legs reaches ([`PARAMS_REPLAY_END`]).
+//!
+//! Several fills can share one exchange time, and either side can hold only part of that event
+//! at the seam. So an open session's answer whose trades carry exchange times is held back at
+//! its newest exchange time (see [`DataEngine::hold_back_answer_trade`]): when it completes, what
+//! is held back is its trades at its last trade's exchange time `L`. History owns every trade
+//! before `L`, the hold every trade after it; at `L` the side with the larger total size owns
+//! it, history on equal totals or with no held trade there (see [`LiveHold::owner_at_last`]),
+//! and only the owner's trades at `L` are delivered.
 
 use std::hash::Hash;
 
@@ -38,14 +46,14 @@ use nautilus_common::{
 };
 use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_model::{
-    data::{DataRef, QuoteTick, TradeTick},
+    data::{Bar, DataRef, QuoteTick, TradeTick},
     identifiers::{ClientId, InstrumentId},
     types::{Price, Quantity},
 };
 use serde_json::Value;
 
 use super::{
-    DataEngine, DataResponse, RequestCommand,
+    DataEngine, DataResponse, Rc, RefCell, RequestBarAggregation, RequestCommand,
     bar::{ClosingPart, trades_part},
     request_bar_aggregation_from_params, request_params,
     responses::parent_request_window,
@@ -76,6 +84,9 @@ pub(super) struct LiveHold {
     /// The `ts_event`, price and size of each trade of the answer at or after the first held
     /// trade's `ts_event`, as the answer passes (see [`DataEngine::note_answer_trades`]).
     answer_trades: Vec<Fill>,
+    /// The answer's records from its first trade at the newest exchange time so far on, in
+    /// their order, not yet cached, fed or sent (see [`DataEngine::hold_back_answer_trade`]).
+    held_back: Vec<HeldBack>,
 }
 
 /// A trade's `ts_event`, price and size, as the seam's reports compare them.
@@ -85,6 +96,22 @@ type Fill = (UnixNanos, Price, Quantity);
 enum Held {
     Trade(TradeTick),
     Quote(QuoteTick),
+}
+
+/// A record of an answer held back at its newest exchange time: a trade, or a run of quotes of
+/// a merged answer that came after one.
+#[derive(Debug)]
+pub(super) enum HeldBack {
+    Trade(TradeTick),
+    Quotes(QuotesResponse),
+}
+
+/// Which side owns the answer's last trade's exchange time `L`, and each side's total size there.
+#[derive(Debug)]
+struct AtLast {
+    hold_owns: bool,
+    answer: Option<Quantity>,
+    held: Option<Quantity>,
 }
 
 impl DataEngine {
@@ -194,6 +221,7 @@ impl DataEngine {
                 close,
                 held: Vec::new(),
                 answer_trades: Vec::new(),
+                held_back: Vec::new(),
             },
         );
         Ok(())
@@ -302,23 +330,27 @@ impl DataEngine {
     /// answer reached the held data, the response whose identity its last parts carry.
     ///
     /// A request that failed drops its hold. An answer is admitted (see [`LiveHold::admit`]) or
-    /// refused with a reason, its hold dropped. An admitted answer's trades after its last bar go
-    /// out first; then one part with no records marked [`PARAMS_LIVE_TAIL`]; then the held trades
-    /// whose `ts_event` is after the answer's last trade's exchange time and every held quote, in
-    /// arrival order, through the interleave route, so its builders build their bars in
-    /// historical mode, each part marked. Its builders then fire the closes due through the
-    /// engine clock's time before they are taken over.
+    /// refused with a reason, its hold dropped; either way, what it held back of its answer goes
+    /// out as it came. An admitted answer's trades after its last bar go out first, with what it
+    /// held back but the trades the hold owns (see [`LiveHold::owner_at_last`]); then one part
+    /// with no records marked [`PARAMS_LIVE_TAIL`]; then the held trades whose `ts_event` is after
+    /// the answer's last trade's exchange time `L` (or at it, when the hold owns it) and every
+    /// held quote, in arrival order, through the interleave route, so its builders build their
+    /// bars in historical mode, each part marked. Its builders then fire the closes due through
+    /// the engine clock's time before they are taken over.
     pub(super) fn deliver_live_tail(
         &mut self,
         request_id: UUID4,
         failure: Option<String>,
-        closing: Option<&mut ClosingPart<'_>>,
+        mut closing: Option<&mut ClosingPart<'_>>,
     ) -> (Option<String>, Option<TradesResponse>) {
-        let Some(hold) = self.take_live_hold(request_id) else {
+        let Some(mut hold) = self.take_live_hold(request_id) else {
             return (failure, None);
         };
+        let held_back = std::mem::take(&mut hold.held_back);
 
         if failure.is_some() {
+            self.release_held_back(&hold, closing, held_back);
             log::warn!(
                 "Dropped the live data of {} held for the request {request_id}, which failed: {}",
                 hold.instrument_id,
@@ -333,11 +365,14 @@ impl DataEngine {
             Ok(None) => {}
             Err(reason) => {
                 log::warn!("{reason}");
+                self.release_held_back(&hold, closing, held_back);
                 return (Some(reason), None);
             }
         }
 
         let last_trade = answer.and_then(last_trade_exchange_ts);
+        let at_last = hold.owner_at_last(last_trade, &held_back);
+        let hold_owns = at_last.as_ref().is_some_and(|at_last| at_last.hold_owns);
         let tail = hold.tail_identity(answer);
         log::info!(
             "Delivering the live tail of {} for the request {request_id}: {}",
@@ -347,13 +382,24 @@ impl DataEngine {
         log::info!(
             "Live tail seam of {} for the request {request_id}: {}",
             hold.instrument_id,
-            hold.seam(last_trade),
+            hold.seam(last_trade, at_last.as_ref()),
         );
         log::info!(
             "Live tail seam keys of {} for the request {request_id}: {}",
             hold.instrument_id,
             hold.seam_keys(last_trade),
         );
+
+        // What it held back is the answer's trades at `L`: not delivered when the hold owns it
+        let released = if hold_owns {
+            held_back
+                .into_iter()
+                .filter(|record| !record.is_trade())
+                .collect()
+        } else {
+            held_back
+        };
+        self.release_held_back(&hold, closing.as_deref_mut(), released);
 
         if let Some(closing) = closing
             && !closing.pending.is_empty()
@@ -369,6 +415,7 @@ impl DataEngine {
             .held
             .into_iter()
             .filter(|held| match (held, last_trade) {
+                (Held::Trade(trade), Some(last)) if hold_owns => trade.ts_event >= last,
                 (Held::Trade(trade), Some(last)) => trade.ts_event > last,
                 _ => true,
             })
@@ -442,6 +489,141 @@ impl DataEngine {
                 .filter(|trade| trade.ts_event >= first)
                 .map(|trade| (trade.ts_event, trade.price, trade.size)),
         );
+    }
+
+    /// Whether the answer of `request_id` is held back at its newest exchange time: it holds the
+    /// live data of an open session (no `hold_live_close`) and its trades carry the exchange's
+    /// time (see [`exchange_times_stamped`]).
+    pub(super) fn holds_back_answer(&self, request_id: UUID4) -> bool {
+        self.live_holds
+            .values()
+            .any(|hold| hold.request_id == request_id && hold.holds_back())
+    }
+
+    /// Holds back `trade`, the next trade of the answer of `request_id` (see
+    /// [`Self::holds_back_answer`]), and returns the records it releases, in their order: the
+    /// trades from the first at the newest exchange time so far on and the quotes after them,
+    /// when `trade`'s exchange time is later (none otherwise). What is held back is not cached,
+    /// fed or sent until it is released (see [`Self::release_answer_records`]); when the answer
+    /// completes, it is its trades at its last trade's exchange time, which the cut takes (see
+    /// [`Self::deliver_live_tail`]).
+    pub(super) fn hold_back_answer_trade(
+        &mut self,
+        request_id: UUID4,
+        trade: TradeTick,
+    ) -> Vec<HeldBack> {
+        let Some(hold) = self
+            .live_holds
+            .values_mut()
+            .find(|hold| hold.request_id == request_id)
+        else {
+            return vec![HeldBack::Trade(trade)];
+        };
+
+        // The first record held back is a trade at the newest exchange time
+        let newest = hold
+            .held_back
+            .iter()
+            .find_map(HeldBack::trade)
+            .map(|t| t.ts_event);
+        let released = if newest.is_none_or(|newest| trade.ts_event > newest) {
+            std::mem::take(&mut hold.held_back)
+        } else {
+            Vec::new()
+        };
+        hold.held_back.push(HeldBack::Trade(trade));
+        released
+    }
+
+    /// Holds back `quotes`, a run of a merged answer, behind the answer's trades held back, so
+    /// they keep their order; returns them when nothing is held back.
+    pub(super) fn hold_back_answer_quotes(
+        &mut self,
+        quotes: QuotesResponse,
+    ) -> Option<QuotesResponse> {
+        let Some(hold) = self
+            .live_holds
+            .values_mut()
+            .find(|hold| hold.request_id == quotes.correlation_id && !hold.held_back.is_empty())
+        else {
+            return Some(quotes);
+        };
+        hold.held_back.push(HeldBack::Quotes(quotes));
+        None
+    }
+
+    /// Releases `records`, held back of an answer, in their order through the path they were
+    /// held back from, as parts of `resp`: each run of trades is cached, then fed trade by trade
+    /// to the request's aggregators (see [`Self::feed_interleaved_trade`]), gathered in `pending`;
+    /// before each run of quotes `pending` goes out, then the quotes as a merged answer's (see
+    /// [`Self::send_interleaved_quotes`]).
+    pub(super) fn release_answer_records(
+        &mut self,
+        resp: &TradesResponse,
+        state: &RequestBarAggregation,
+        bars: &Rc<RefCell<Vec<Bar>>>,
+        pending: &mut Vec<TradeTick>,
+        records: Vec<HeldBack>,
+    ) {
+        let mut records = records.into_iter().peekable();
+        while let Some(record) = records.next() {
+            match record {
+                HeldBack::Trade(first) => {
+                    let mut run = vec![first];
+                    while let Some(HeldBack::Trade(trade)) = records.next_if(HeldBack::is_trade) {
+                        run.push(trade);
+                    }
+                    self.handle_trades(&run);
+                    for trade in run {
+                        self.feed_interleaved_trade(resp, state, bars, pending, trade);
+                    }
+                }
+                HeldBack::Quotes(quotes) => {
+                    if !pending.is_empty() {
+                        let trades = trades_part(resp, std::mem::take(pending));
+                        msgbus::send_response_part(
+                            &resp.correlation_id,
+                            &DataResponse::Trades(trades),
+                        );
+                    }
+                    self.send_interleaved_quotes(resp, quotes);
+                }
+            }
+        }
+    }
+
+    // Releases `records`, held back of the answer of `hold` as it ends, through the path they
+    // were held back from: into the trades of `closing` after its last bar, or, with no answer,
+    // as parts with the request's identity
+    fn release_held_back(
+        &mut self,
+        hold: &LiveHold,
+        closing: Option<&mut ClosingPart<'_>>,
+        records: Vec<HeldBack>,
+    ) {
+        if records.is_empty() {
+            return;
+        }
+        let Some(state) = self.request_bar_aggregations.get(&hold.request_id).cloned() else {
+            return;
+        };
+        let bars = self.interleaved_bars(hold.request_id);
+
+        match closing {
+            Some(closing) => {
+                let resp = closing.resp;
+                self.release_answer_records(resp, &state, &bars, &mut closing.pending, records);
+            }
+            None => {
+                let identity = hold.request_identity();
+                let mut pending = Vec::new();
+                self.release_answer_records(&identity, &state, &bars, &mut pending, records);
+                if !pending.is_empty() {
+                    let trades = trades_part(&identity, pending);
+                    msgbus::send_response_part(&hold.request_id, &DataResponse::Trades(trades));
+                }
+            }
+        }
     }
 
     fn take_live_hold(&mut self, request_id: UUID4) -> Option<LiveHold> {
@@ -536,6 +718,49 @@ impl LiveHold {
         )
     }
 
+    // Whether its answer is held back at its newest exchange time: an open session's, whose
+    // trades carry the exchange's time
+    fn holds_back(&self) -> bool {
+        self.close.is_none() && exchange_times_stamped(self.params.as_ref())
+    }
+
+    /// Which side owns `last`, the answer's last trade's exchange time `L`, when its answer was
+    /// held back (see [`Self::holds_back`]; `None` otherwise or without `L`), given `held_back`,
+    /// what it held back as it completed: the hold when its trades at `L` total a larger size than
+    /// the answer's there; history on equal totals, or with no held trade at `L`, or when
+    /// something other than trades at `L` was held back (the answer's exchange times ran out of
+    /// order), as no trade at `L` is then held back alone.
+    fn owner_at_last(&self, last: Option<UnixNanos>, held_back: &[HeldBack]) -> Option<AtLast> {
+        let last = last.filter(|_| self.holds_back())?;
+        let answer = size_at(held_back.iter().filter_map(HeldBack::trade), last);
+        let held = size_at(self.held.iter().filter_map(Held::trade), last);
+        let alone = held_back
+            .iter()
+            .all(|record| record.trade().is_some_and(|trade| trade.ts_event == last));
+        let hold_owns =
+            alone && matches!((answer, held), (Some(answer), Some(held)) if held > answer);
+
+        Some(AtLast {
+            hold_owns,
+            answer,
+            held,
+        })
+    }
+
+    // The request's identity, for the parts of an answer that has none
+    fn request_identity(&self) -> TradesResponse {
+        TradesResponse::new(
+            self.request_id,
+            self.client_id,
+            self.instrument_id,
+            Vec::new(),
+            self.window.0,
+            self.window.1,
+            UnixNanos::default(),
+            self.params.clone(),
+        )
+    }
+
     // The answer's identity, or the request's without one, with the live tail's mark
     fn tail_identity(&self, answer: Option<&TradesResponse>) -> TradesResponse {
         let (client_id, (start, end), ts_init, params) = match answer {
@@ -600,11 +825,17 @@ impl LiveHold {
     // check over the first held trade's exchange time through `last_trade`, both inclusive: the
     // answer's trades in it against the dropped held trades in it, each a count and a summed
     // size. A venue groups fills apart from Databento, so the counts can differ; the sizes agree
-    // when no trade is missing or doubled at the seam. A report only: nothing is refused on it
-    fn seam(&self, last_trade: Option<UnixNanos>) -> String {
+    // when no trade is missing or doubled at the seam. With `at_last` (see `owner_at_last`), the
+    // side that owned `last_trade` and the two sides' total sizes there. A report only: nothing
+    // is refused on it
+    fn seam(&self, last_trade: Option<UnixNanos>, at_last: Option<&AtLast>) -> String {
         let first = self.first_trade();
         let trades = || self.held.iter().filter_map(Held::trade);
-        let dropped = |trade: &TradeTick| last_trade.is_some_and(|last| trade.ts_event <= last);
+        let hold_owns = at_last.is_some_and(|at_last| at_last.hold_owns);
+        let dropped = |trade: &TradeTick| {
+            last_trade
+                .is_some_and(|last| trade.ts_event < last || (trade.ts_event == last && !hold_owns))
+        };
         let dropped_count = trades().filter(|trade| dropped(trade)).count();
         let kept_count = trades().count() - dropped_count;
         let first_kept = trades().find(|trade| !dropped(trade)).map(|t| t.ts_event);
@@ -636,11 +867,24 @@ impl LiveHold {
             }
             _ => "no overlap to check".to_owned(),
         };
+        let owner = at_last.map_or_default(|at_last| {
+            format!(
+                "; {} owned the answer's last trade's exchange time, the answer's size there {} \
+                 against the held {}",
+                if at_last.hold_owns {
+                    "the hold"
+                } else {
+                    "history"
+                },
+                quantity(at_last.answer),
+                quantity(at_last.held),
+            )
+        });
 
         format!(
             "answer's last trade (exchange time) {}, first held trade {}; the cut dropped \
              {dropped_count} held trades and kept {kept_count}, the first kept {}; {quotes} held \
-             quotes delivered; {overlap}",
+             quotes delivered; {overlap}{owner}",
             nanos(last_trade),
             nanos(first),
             nanos(first_kept),
@@ -672,7 +916,8 @@ impl LiveHold {
             .filter(|(ts, _, _)| within(*ts))
             .collect();
         let held_trades = || self.held.iter().filter_map(Held::trade);
-        // Within the overlap every held trade is at or before `last_trade`: the cut dropped it
+        // Within the overlap every held trade is at or before `last_trade`: the cut dropped it,
+        // but those at `last_trade` when the hold owned it (see `seam`, which says so)
         let dropped: Vec<Fill> = held_trades()
             .filter(|trade| within(trade.ts_event))
             .map(|trade| (trade.ts_event, trade.price, trade.size))
@@ -733,6 +978,19 @@ impl Held {
     }
 }
 
+impl HeldBack {
+    const fn is_trade(&self) -> bool {
+        matches!(self, Self::Trade(_))
+    }
+
+    const fn trade(&self) -> Option<TradeTick> {
+        match self {
+            Self::Trade(trade) => Some(*trade),
+            Self::Quotes(_) => None,
+        }
+    }
+}
+
 fn last_trade_exchange_ts(answer: &TradesResponse) -> Option<UnixNanos> {
     answer
         .params
@@ -760,9 +1018,22 @@ fn sized(sizes: impl Iterator<Item = Quantity>) -> String {
 
 // The sum of `sizes`, "0" when there are none
 fn total(sizes: impl Iterator<Item = Quantity>) -> String {
-    sizes
-        .reduce(|total, size| total + size)
-        .map_or_else(|| "0".to_owned(), |total| total.to_string())
+    quantity(sum(sizes))
+}
+
+// The summed size of `trades` at `ts`, `None` when there are none
+fn size_at(trades: impl Iterator<Item = TradeTick>, ts: UnixNanos) -> Option<Quantity> {
+    sum(trades
+        .filter(|trade| trade.ts_event == ts)
+        .map(|trade| trade.size))
+}
+
+fn sum(sizes: impl Iterator<Item = Quantity>) -> Option<Quantity> {
+    sizes.reduce(|total, size| total + size)
+}
+
+fn quantity(size: Option<Quantity>) -> String {
+    size.map_or_else(|| "0".to_owned(), |size| size.to_string())
 }
 
 // `answer` against `held` as multisets keyed by `key`, each key's sizes summed: how many keys

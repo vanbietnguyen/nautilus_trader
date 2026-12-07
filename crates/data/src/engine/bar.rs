@@ -845,34 +845,20 @@ impl DataEngine {
         envelope: &DataResponseEnvelope,
     ) {
         let request_id = resp.correlation_id;
-        let bars = self
-            .interleaved_requests
-            .get(&request_id)
-            .map_or_default(|interleaved| Rc::clone(&interleaved.bars));
+        let bars = self.interleaved_bars(request_id);
         let mut pending = Vec::new();
         // A `hold_live` request's report of its seam (see `live_tail`)
         self.note_answer_trades(request_id, &resp.data);
+        // An open session's answer is held back at its newest exchange time (see `live_tail`)
+        let held_back = self.holds_back_answer(request_id);
 
         for trade in resp.data.iter() {
-            // The closes due before the trade, each bar before it
-            if state.update_subscriptions {
-                self.advance_historical_bar_aggregators(state, trade.ts_init);
+            if held_back {
+                let released = self.hold_back_answer_trade(request_id, *trade);
+                self.release_answer_records(resp, state, &bars, &mut pending, released);
             } else {
-                self.replay_until(request_id, trade.ts_init);
+                self.feed_interleaved_trade(resp, state, &bars, &mut pending, *trade);
             }
-            let fired = std::mem::take(&mut *bars.borrow_mut());
-            send_interleaved_bars(&self.cache, resp, &mut pending, fired);
-
-            self.update_request_bar_aggregators_from_trade(state, request_id, *trade);
-
-            let completed = std::mem::take(&mut *bars.borrow_mut());
-            let (after, before): (Vec<Bar>, Vec<Bar>) = completed
-                .into_iter()
-                .partition(is_delivered_after_its_trade);
-
-            send_interleaved_bars(&self.cache, resp, &mut pending, before);
-            pending.push(*trade);
-            send_interleaved_bars(&self.cache, resp, &mut pending, after);
         }
 
         if envelope.completed() {
@@ -893,6 +879,49 @@ impl DataEngine {
         )
         .with_correlation_id(*envelope.correlation_id());
         msgbus::send_response_envelope(&last);
+    }
+
+    /// The bars the aggregators of the interleaving request `request_id` completed and that are
+    /// not delivered yet (none when it does not interleave).
+    pub(super) fn interleaved_bars(&self, request_id: UUID4) -> Rc<RefCell<Vec<Bar>>> {
+        self.interleaved_requests
+            .get(&request_id)
+            .map_or_default(|interleaved| Rc::clone(&interleaved.bars))
+    }
+
+    /// Feeds `trade`, of the interleaving answer `resp`, to its request's aggregators (see
+    /// [`Self::respond_interleaved_trades`]): the closes due before it fire first, each bar sent
+    /// after the trades gathered in `pending`; the trade then joins `pending`, before or after the
+    /// bars it completes.
+    pub(super) fn feed_interleaved_trade(
+        &mut self,
+        resp: &TradesResponse,
+        state: &RequestBarAggregation,
+        bars: &Rc<RefCell<Vec<Bar>>>,
+        pending: &mut Vec<TradeTick>,
+        trade: TradeTick,
+    ) {
+        let request_id = resp.correlation_id;
+
+        // The closes due before the trade, each bar before it
+        if state.update_subscriptions {
+            self.advance_historical_bar_aggregators(state, trade.ts_init);
+        } else {
+            self.replay_until(request_id, trade.ts_init);
+        }
+        let fired = std::mem::take(&mut *bars.borrow_mut());
+        send_interleaved_bars(&self.cache, resp, pending, fired);
+
+        self.update_request_bar_aggregators_from_trade(state, request_id, trade);
+
+        let completed = std::mem::take(&mut *bars.borrow_mut());
+        let (after, before): (Vec<Bar>, Vec<Bar>) = completed
+            .into_iter()
+            .partition(is_delivered_after_its_trade);
+
+        send_interleaved_bars(&self.cache, resp, pending, before);
+        pending.push(trade);
+        send_interleaved_bars(&self.cache, resp, pending, after);
     }
 
     /// Sends `quotes`, one run of quotes of a `quotes` request's merged answer (see
