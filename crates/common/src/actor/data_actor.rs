@@ -3335,13 +3335,17 @@ pub trait DataActor {
     /// record, a trade or a quote; there is no deadline. Each leg reads on past the request's
     /// `end` to its source's own "caught up" event, so the answer can end later, where the
     /// earliest of its legs reaches; it then first sends one trades part with no records
-    /// carrying that end as `PARAMS_PLANNED_END`, which does not complete the request. A trade
-    /// held is required to be reached only when it was received by the answer's end; with none
-    /// so received and some record held, the answer is admitted on the order of the legs' gate.
-    /// When its trades carry the exchange's time (`ts_event_source` or `client_ts_event_source`
-    /// is `"exchange"`), the trades at its last trade's exchange time come from one side only:
-    /// the held trades there when their total size is larger than the answer's there, which
-    /// are then not delivered; otherwise the answer's, as above.
+    /// carrying that end as `PARAMS_PLANNED_END`, which does not complete the request. When its
+    /// legs report that end (`PARAMS_REPLAY_END`), a trade held is required to be reached only
+    /// when it was received by the answer's end; with none so received and some record held,
+    /// the answer is admitted on the order of the legs' gate. Its quotes then run to that end
+    /// too, so a held quote is delivered only when it arrived after the last held trade the cut
+    /// dropped, or, with none dropped, when it was received after that end. An answer whose
+    /// legs report no such end is admitted and delivered as above. When its trades carry the
+    /// exchange's time (`ts_event_source` or `client_ts_event_source` is `"exchange"`), the
+    /// trades at its last trade's exchange time come from one side only: the held trades there
+    /// when their total size is larger than the answer's there, which are then not delivered;
+    /// otherwise the answer's, as above.
     ///
     /// Limits: live, the order of a timer and a trade at the same instant is not defined. Bars
     /// never delivered do not reach the cache. A failure with no answer delivers no bar: its

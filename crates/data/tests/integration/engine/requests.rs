@@ -9077,6 +9077,163 @@ fn test_held_request_sends_its_client_legs_at_its_first_live_record_and_ends_whe
     assert_eq!(terminal.failure_reason(), None);
 }
 
+/// Answers the client legs of `held` as Databento legs read to their replay's completion at
+/// 10:00:43.5: its trades `trades` and one quote at 10:00:01.
+#[cfg(feature = "streaming")]
+fn answer_held_legs(held: &HeldOnCatalog, trades: &'static [(&'static str, &'static str)]) {
+    for (kind, _, _, leg_id) in client_legs(&held.fixture) {
+        let rows = if kind == "trades" {
+            LegRows::Trades(trades)
+        } else {
+            LegRows::Quotes(&["10:00:01"])
+        };
+        held.answer_leg(leg_id, rows, edge_ns("10:00:43.500"));
+    }
+}
+
+/// The records of `held`'s live tail, in order: `T<id>` for a trade, `Q<ts_init>` for a quote.
+#[cfg(feature = "streaming")]
+fn tail_records(held: &HeldOnCatalog) -> Vec<String> {
+    use nautilus_common::messages::data::PARAMS_LIVE_TAIL;
+
+    let marked = |params: Option<&Params>| {
+        params.is_some_and(|params| params.get_bool(PARAMS_LIVE_TAIL) == Some(true))
+    };
+    let mut records = Vec::new();
+    for envelope in held.saver.get_messages() {
+        match envelope.response() {
+            Some(DataResponse::Trades(r)) if marked(r.params.as_ref()) => {
+                records.extend(r.data.iter().map(|trade| format!("T{}", trade.trade_id)));
+            }
+            Some(DataResponse::Quotes(r)) if marked(r.params.as_ref()) => {
+                records.extend(
+                    r.data
+                        .iter()
+                        .map(|quote| format!("Q{}", quote.ts_init.as_u64())),
+                );
+            }
+            _ => {}
+        }
+    }
+    records
+}
+
+/// The one seam line among `logs` of `held`'s request.
+#[cfg(feature = "streaming")]
+fn seam_line(held: &HeldOnCatalog, logs: &[(log::Level, String)]) -> String {
+    let prefix = format!(
+        "Live tail seam of {} for the request {}",
+        held.fixture.instrument_id, held.request_id
+    );
+    let lines: Vec<&String> = logs
+        .iter()
+        .filter(|(_, line)| line.starts_with(&prefix))
+        .map(|(_, line)| line)
+        .collect();
+    let [line] = lines.as_slice() else {
+        panic!("one seam line: {lines:?}");
+    };
+    (*line).clone()
+}
+
+/// An open session's held request whose legs report where their records reach (10:00:43.5):
+/// its answer's quotes run to that end, so its held quotes the answer covers are cut. The held
+/// records arrive as a quote (10:00:39, the first, opening the gate), a trade (10:00:40), a quote
+/// (10:00:40.5), a trade (10:00:41), a quote (10:00:41.5), a trade (10:00:44) and a quote
+/// (10:00:44.5); the answer's last trade (10:00:42) cuts the held trades at 10:00:40 and
+/// 10:00:41. Only the held quotes after the last of them go out, in order with the kept trade;
+/// the seam line counts the quotes delivered and dropped.
+#[cfg(feature = "streaming")]
+#[rstest]
+fn test_held_request_whose_legs_report_their_reach_cuts_the_quotes_before_the_last_dropped_trade(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+) {
+    let _ = stub_msgbus;
+    super::clients::capture_engine_logs();
+    let t = edge_ns;
+    let held = HeldOnCatalog::new(audusd_sim, client_id, "held-quotes-cut", &json!({}), false);
+
+    held.live_quote("10:00:39");
+    held.live_trade("10:00:40", "live-a");
+    held.live_quote("10:00:40.500");
+    held.live_trade("10:00:41", "live-b");
+    held.live_quote("10:00:41.500");
+    held.live_trade("10:00:44", "live-c");
+    held.live_quote("10:00:44.500");
+    answer_held_legs(
+        &held,
+        &[
+            ("10:00:06", "t2"),
+            ("10:00:40", "replayed-a"),
+            ("10:00:41", "replayed-b"),
+            ("10:00:42", "replayed-c"),
+        ],
+    );
+
+    let terminal = held.saver.get_messages().last().cloned().unwrap();
+    assert!(terminal.completed());
+    assert_eq!(terminal.failure_reason(), None);
+    assert_eq!(
+        tail_records(&held),
+        [
+            format!("Q{}", t("10:00:41.500")),
+            "Tlive-c".to_owned(),
+            format!("Q{}", t("10:00:44.500")),
+        ],
+    );
+    let seam = seam_line(&held, &super::clients::take_engine_logs());
+    assert!(
+        seam.contains("the cut dropped 2 held trades and kept 1, the first kept ")
+            && seam.contains("; 2 held quotes delivered and 2 dropped;"),
+        "{seam}"
+    );
+}
+
+/// An open session's held request whose legs report where their records reach (10:00:43.5),
+/// with no held trade received by then (one at 10:00:45): admitted with no trade overlap, and as
+/// the cut dropped no held trade, its held quotes received at or before that end (10:00:39,
+/// 10:00:43) are cut and the later one (10:00:46) goes out after the held trade.
+#[cfg(feature = "streaming")]
+#[rstest]
+fn test_held_request_admitted_without_overlap_cuts_the_quotes_through_its_real_end(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+) {
+    let _ = stub_msgbus;
+    super::clients::capture_engine_logs();
+    let t = edge_ns;
+    let held = HeldOnCatalog::new(audusd_sim, client_id, "held-no-overlap", &json!({}), false);
+
+    held.live_quote("10:00:39");
+    held.live_quote("10:00:43");
+    held.live_trade("10:00:45", "live-a");
+    held.live_quote("10:00:46");
+    answer_held_legs(&held, &[("10:00:06", "t2"), ("10:00:42", "replayed-b")]);
+
+    let terminal = held.saver.get_messages().last().cloned().unwrap();
+    assert!(terminal.completed());
+    assert_eq!(terminal.failure_reason(), None);
+    assert_eq!(
+        tail_records(&held),
+        ["Tlive-a".to_owned(), format!("Q{}", t("10:00:46"))],
+    );
+    let logs = super::clients::take_engine_logs();
+    assert!(
+        logs.iter()
+            .any(|(_, line)| line.contains("no trade overlap")),
+        "{logs:?}"
+    );
+    let seam = seam_line(&held, &logs);
+    assert!(
+        seam.contains("the cut dropped 0 held trades and kept 1, the first kept ")
+            && seam.contains("; 1 held quotes delivered and 2 dropped;"),
+        "{seam}"
+    );
+}
+
 /// A `hold_live` request with `hold_live_close` (a closed session), planned on a catalog, sends
 /// its client legs at once, as before, without `hold_live_to_completion`.
 #[cfg(feature = "streaming")]

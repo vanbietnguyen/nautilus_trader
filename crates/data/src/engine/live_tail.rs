@@ -87,6 +87,9 @@ pub(super) struct LiveHold {
     /// The answer's records from its first trade at the newest exchange time so far on, in
     /// their order, not yet cached, fed or sent (see [`DataEngine::hold_back_answer_trade`]).
     held_back: Vec<HeldBack>,
+    /// Where its answer really ends, when its legs reported it ([`PARAMS_REPLAY_END`], see
+    /// [`DataEngine::held_answer_parent`]): an open session only.
+    replay_end: Option<UnixNanos>,
 }
 
 /// A trade's `ts_event`, price and size, as the seam's reports compare them.
@@ -222,6 +225,7 @@ impl DataEngine {
                 held: Vec::new(),
                 answer_trades: Vec::new(),
                 held_back: Vec::new(),
+                replay_end: None,
             },
         );
         Ok(())
@@ -291,9 +295,11 @@ impl DataEngine {
     /// records reach ([`PARAMS_REPLAY_END`]); `None` for any other request, or when no leg
     /// reports one. When that end is after the request's own, the requester first gets one
     /// trades part with no records carrying it as [`PARAMS_PLANNED_END`], which does not
-    /// complete the request, before any row of its answer.
+    /// complete the request, before any row of its answer. The hold keeps that end: its answer is
+    /// then admitted and its held quotes cut as one whose end its legs reported (see
+    /// [`LiveHold::admit`] and [`LiveHold::kept`]).
     pub(super) fn held_answer_parent(
-        &self,
+        &mut self,
         parent_id: UUID4,
         parent: Option<&RequestCommand>,
         legs: &[DataResponse],
@@ -308,8 +314,9 @@ impl DataEngine {
 
         let hold = self
             .live_holds
-            .values()
+            .values_mut()
             .find(|hold| hold.request_id == parent_id)?;
+        hold.replay_end = Some(real_end);
         if hold.window.1.is_none_or(|end| real_end > end) {
             log::info!(
                 "The answer of the request {parent_id} ends at {real_end}, where its client legs \
@@ -334,8 +341,9 @@ impl DataEngine {
     /// out as it came. An admitted answer's trades after its last bar go out first, with what it
     /// held back but the trades the hold owns (see [`LiveHold::owner_at_last`]); then one part
     /// with no records marked [`PARAMS_LIVE_TAIL`]; then the held trades whose `ts_event` is after
-    /// the answer's last trade's exchange time `L` (or at it, when the hold owns it) and every
-    /// held quote, in arrival order, through the interleave route, so its builders build their
+    /// the answer's last trade's exchange time `L` (or at it, when the hold owns it) and the held
+    /// quotes the answer does not cover (see [`LiveHold::kept`]), in arrival order, through the
+    /// interleave route, so its builders build their
     /// bars in historical mode, each part marked. Its builders then fire the closes due through
     /// the engine clock's time before they are taken over.
     pub(super) fn deliver_live_tail(
@@ -373,6 +381,7 @@ impl DataEngine {
         let last_trade = answer.and_then(last_trade_exchange_ts);
         let at_last = hold.owner_at_last(last_trade, &held_back);
         let hold_owns = at_last.as_ref().is_some_and(|at_last| at_last.hold_owns);
+        let kept = hold.kept(last_trade, hold_owns, answer.and_then(|answer| answer.end));
         let tail = hold.tail_identity(answer);
         log::info!(
             "Delivering the live tail of {} for the request {request_id}: {}",
@@ -382,7 +391,7 @@ impl DataEngine {
         log::info!(
             "Live tail seam of {} for the request {request_id}: {}",
             hold.instrument_id,
-            hold.seam(last_trade, at_last.as_ref()),
+            hold.seam(last_trade, at_last.as_ref(), &kept),
         );
         log::info!(
             "Live tail seam keys of {} for the request {request_id}: {}",
@@ -414,11 +423,8 @@ impl DataEngine {
         let records: Vec<Held> = hold
             .held
             .into_iter()
-            .filter(|held| match (held, last_trade) {
-                (Held::Trade(trade), Some(last)) if hold_owns => trade.ts_event >= last,
-                (Held::Trade(trade), Some(last)) => trade.ts_event > last,
-                _ => true,
-            })
+            .zip(kept)
+            .filter_map(|(held, kept)| kept.then_some(held))
             .collect();
         self.feed_live_tail(&tail, &records);
 
@@ -643,12 +649,13 @@ impl LiveHold {
     /// - With no trade held and a venue close given, it was not clamped, or its available end
     ///   ([`PARAMS_AVAILABLE_END`], which the source excludes) is at or after the close: it then
     ///   holds every trade before the close.
-    /// - In an open session (no venue close given), a trade held is required to overlap only
-    ///   when it was received (`ts_init`) at or before the answer's real end, its `end`. With
-    ///   none so received and some record held, the answer is admitted on the order its client
-    ///   legs' gate made (they went out after the first held record), and the returned note says
-    ///   so: "no trade overlap", with the time from the first held record's `ts_init` to the
-    ///   answer's real end.
+    /// - In an open session whose answer ends where its legs reported their records reach
+    ///   ([`PARAMS_REPLAY_END`]), a trade held is required to overlap only when it was received
+    ///   (`ts_init`) at or before the answer's real end, its `end`. With none so received and
+    ///   some record held, the answer is admitted on the order its client legs' gate made (they
+    ///   went out after the first held record), and the returned note says so: "no trade
+    ///   overlap", with the time from the first held record's `ts_init` to the answer's real
+    ///   end. Any other open session's answer is held to the rules above.
     /// - Otherwise it is refused.
     fn admit(&self, answer: Option<&TradesResponse>) -> Result<Option<String>, String> {
         let params = answer.and_then(|answer| answer.params.as_ref());
@@ -665,18 +672,23 @@ impl LiveHold {
             .filter_map(Held::trade)
             .any(|trade| real_end.is_none_or(|end| trade.ts_init <= end));
 
+        // Only an answer that ends where its legs' records reach can be admitted without overlap
+        let replayed = self.replay_end.is_some();
+
         let why = match (first_trade, self.close) {
             (Some(first), _) if last_trade.is_some_and(|last| last >= first) => return Ok(None),
-            (Some(_), Some(_)) => "its last trade is before the first held trade",
-            (Some(_), None) if trade_received_by_the_end => {
-                "its last trade is before the first held trade"
+            (Some(_), None) if replayed && !trade_received_by_the_end => {
+                return Ok(Some(self.no_trade_overlap(real_end)));
             }
-            (_, None) if !self.held.is_empty() => return Ok(Some(self.no_trade_overlap(real_end))),
+            (Some(_), _) => "its last trade is before the first held trade",
+            (None, None) if replayed && !self.held.is_empty() => {
+                return Ok(Some(self.no_trade_overlap(real_end)));
+            }
             (None, Some(close)) if !clamped || available_end.is_some_and(|end| end >= close) => {
                 return Ok(None);
             }
             (None, Some(_)) => "no trade is held and its available end is before the venue's close",
-            (_, None) => "no trade is held and no venue close was given",
+            (None, None) => "no trade is held and no venue close was given",
         };
 
         Err(format!(
@@ -820,26 +832,84 @@ impl LiveHold {
             .map(|trade| trade.ts_event)
     }
 
+    /// The cut of its held records, in arrival order: whether each goes out with the tail of an
+    /// answer whose last trade's exchange time is `last_trade` and whose real end is `real_end`.
+    /// A held trade is kept after `last_trade`, and at it when the hold owns it (`hold_owns`, see
+    /// [`Self::owner_at_last`]); with no `last_trade`, every one. A held quote is kept, but in an
+    /// open session whose answer ends where its legs reported their records reach
+    /// ([`Self::admit`]): the answer's quotes then run to that end, so a held quote is kept only
+    /// when it arrived after the last held trade the cut dropped, or, when the cut dropped none,
+    /// when it was received (`ts_init`) after `real_end`.
+    fn kept(
+        &self,
+        last_trade: Option<UnixNanos>,
+        hold_owns: bool,
+        real_end: Option<UnixNanos>,
+    ) -> Vec<bool> {
+        let trade_kept = |trade: &TradeTick| match last_trade {
+            Some(last) if hold_owns => trade.ts_event >= last,
+            Some(last) => trade.ts_event > last,
+            None => true,
+        };
+        let mut kept: Vec<bool> = self
+            .held
+            .iter()
+            .map(|held| held.trade().is_none_or(|trade| trade_kept(&trade)))
+            .collect();
+        if self.close.is_some() || self.replay_end.is_none() {
+            return kept;
+        }
+
+        let last_dropped = self
+            .held
+            .iter()
+            .zip(&kept)
+            .rposition(|(held, kept)| held.is_trade() && !kept);
+        for (i, (held, kept)) in self.held.iter().zip(kept.iter_mut()).enumerate() {
+            if let Held::Quote(quote) = held {
+                *kept = match last_dropped {
+                    Some(last_dropped) => i > last_dropped,
+                    None => real_end.is_none_or(|end| quote.ts_init > end),
+                };
+            }
+        }
+        kept
+    }
+
     // The seam of an admitted answer whose last trade's exchange time is `last_trade`: where the
     // answer ends and the held trades begin, what the cut dropped and kept, and the overlap
     // check over the first held trade's exchange time through `last_trade`, both inclusive: the
     // answer's trades in it against the dropped held trades in it, each a count and a summed
     // size. A venue groups fills apart from Databento, so the counts can differ; the sizes agree
     // when no trade is missing or doubled at the seam. With `at_last` (see `owner_at_last`), the
-    // side that owned `last_trade` and the two sides' total sizes there. A report only: nothing
-    // is refused on it
-    fn seam(&self, last_trade: Option<UnixNanos>, at_last: Option<&AtLast>) -> String {
+    // side that owned `last_trade` and the two sides' total sizes there. `kept` is the cut, one
+    // flag per held record (see `kept`). A report only: nothing is refused on it
+    fn seam(
+        &self,
+        last_trade: Option<UnixNanos>,
+        at_last: Option<&AtLast>,
+        kept: &[bool],
+    ) -> String {
         let first = self.first_trade();
-        let trades = || self.held.iter().filter_map(Held::trade);
-        let hold_owns = at_last.is_some_and(|at_last| at_last.hold_owns);
-        let dropped = |trade: &TradeTick| {
-            last_trade
-                .is_some_and(|last| trade.ts_event < last || (trade.ts_event == last && !hold_owns))
+        // Each held trade, and whether the cut dropped it
+        let trades = || {
+            self.held
+                .iter()
+                .zip(kept)
+                .filter_map(|(held, kept)| held.trade().map(|trade| (trade, !kept)))
         };
-        let dropped_count = trades().filter(|trade| dropped(trade)).count();
+        let dropped_count = trades().filter(|(_, dropped)| *dropped).count();
         let kept_count = trades().count() - dropped_count;
-        let first_kept = trades().find(|trade| !dropped(trade)).map(|t| t.ts_event);
+        let first_kept = trades()
+            .find(|(_, dropped)| !dropped)
+            .map(|(trade, _)| trade.ts_event);
         let quotes = self.held.len() - trades().count();
+        let quotes_dropped = self
+            .held
+            .iter()
+            .zip(kept)
+            .filter(|(held, kept)| !held.is_trade() && !**kept)
+            .count();
 
         let overlap = match (first, last_trade) {
             (Some(first), Some(last)) => {
@@ -856,8 +926,8 @@ impl LiveHold {
                 };
                 let held = sized(
                     trades()
-                        .filter(|trade| dropped(trade) && within(trade.ts_event))
-                        .map(|trade| trade.size),
+                        .filter(|(trade, dropped)| *dropped && within(trade.ts_event))
+                        .map(|(trade, _)| trade.size),
                 );
                 format!(
                     "overlap {} through {}: answer {answer}, dropped {held}",
@@ -883,11 +953,12 @@ impl LiveHold {
 
         format!(
             "answer's last trade (exchange time) {}, first held trade {}; the cut dropped \
-             {dropped_count} held trades and kept {kept_count}, the first kept {}; {quotes} held \
-             quotes delivered; {overlap}{owner}",
+             {dropped_count} held trades and kept {kept_count}, the first kept {}; {} held quotes \
+             delivered and {quotes_dropped} dropped; {overlap}{owner}",
             nanos(last_trade),
             nanos(first),
             nanos(first_kept),
+            quotes - quotes_dropped,
         )
     }
 

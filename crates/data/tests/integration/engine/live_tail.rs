@@ -564,17 +564,24 @@ fn test_answer_with_no_trade_held_is_admitted_only_through_the_venues_close(
     }
 }
 
-/// In an open session (no close given), an answer is admitted with no overlap when no held trade
-/// was received by its real end (300 s): only a quote held (290 s), or a trade held after that
-/// end (305 s), which the tail delivers. It logs one line saying "no trade overlap" with the
-/// time from the hold's first record (290 s) to the real end. With nothing held it is refused.
+/// In an open session whose answer's legs report no reach (`replay_end`; here its client answers
+/// the request itself), the answer ends at the request's end (300 s) and is held to the overlap
+/// rule however late a held trade was received: a held trade (305 s, received after that end)
+/// after the answer's last trade (270 s) is refused; an answer reaching it (its last trade at
+/// 305 s, its available end 310 s) is admitted and the held trade cut; with only a quote held it
+/// is refused as with no trade held and no venue close. None is noted "no trade overlap".
 #[rstest]
-#[case::quotes_only(None, Some(&["T[h1]", "T[]*", "Q[290]*", "B300*", "T[]*!"][..]))]
-#[case::trade_after_the_end(Some(305), Some(&["T[h1]", "T[]*", "Q[290]*", "B300*", "T[t0]*", "T[]*!"][..]))]
-#[case::nothing_held(None, None)]
-fn test_open_session_answer_with_no_trade_received_by_its_end_is_admitted_without_overlap(
+#[case::trade_after_the_last(
+    Some(305),
+    (270, None),
+    Some("its last trade is before the first held trade")
+)]
+#[case::reaching_the_trade(Some(305), (305, Some(at(310))), None)]
+#[case::quotes_only(None, (270, None), Some("no trade is held and no venue close was given"))]
+fn test_open_session_answer_whose_legs_report_no_reach_is_held_to_the_overlap(
     #[case] trade_second: Option<u64>,
-    #[case] admitted: Option<&[&str]>,
+    #[case] (last_trade_second, available_end): (u64, Option<u64>),
+    #[case] refusal: Option<&str>,
     stub_msgbus: Rc<RefCell<MessageBus>>,
     client_id: ClientId,
 ) {
@@ -583,47 +590,41 @@ fn test_open_session_answer_with_no_trade_received_by_its_end_is_admitted_withou
     let mut rig = Rig::new(true, client_id);
     let (request_id, saver) = rig.request(&json!({ "hold_live": true }));
 
-    if admitted.is_some() {
-        rig.live_quote(290);
-    }
+    rig.live_quote(290);
     if let Some(second) = trade_second {
         rig.live_trade("t0", second);
     }
-    rig.answer(request_id, &[("h1", 270)], Some(270), None, 345);
+    rig.answer(
+        request_id,
+        &[("h1", last_trade_second)],
+        Some(last_trade_second),
+        available_end,
+        345,
+    );
 
     let notes: Vec<String> = take_engine_logs()
         .into_iter()
-        .filter(|(level, line)| *level == Level::Info && line.contains("no trade overlap"))
+        .filter(|(_, line)| line.contains("no trade overlap"))
         .map(|(_, line)| line)
         .collect();
-    let Some(admitted) = admitted else {
-        assert_eq!(parts(&saver), ["T[h1]!"]);
-        let reason = failure(&saver).unwrap();
-        assert!(
-            reason.starts_with(&format!(
-                "{REFUSED}: its answer does not reach the live data of AAPL.XNAS: no trade is \
-                 held and no venue close was given"
-            )),
-            "{reason}"
-        );
-        assert!(notes.is_empty(), "{notes:?}");
-        return;
-    };
-
-    assert_eq!(parts(&saver), admitted);
-    assert!(failure(&saver).is_none());
-    assert_eq!(
-        notes,
-        [format!(
-            "Live tail of AAPL.XNAS for the request {request_id}: no trade overlap: no held trade \
-             was received by the answer's real end {SENT}, so it is admitted on the order its \
-             client legs' gate made; {} ns from the hold's first record {} to the answer's real \
-             end (held {} trades and 1 quotes)",
-            10 * SECOND,
-            at(290),
-            usize::from(trade_second.is_some()),
-        )],
-    );
+    assert!(notes.is_empty(), "{notes:?}");
+    match refusal {
+        Some(why) => {
+            assert_eq!(parts(&saver), ["T[h1]!"]);
+            let reason = failure(&saver).unwrap();
+            assert!(
+                reason.starts_with(&format!(
+                    "{REFUSED}: its answer does not reach the live data of AAPL.XNAS: {why}"
+                )),
+                "{reason}"
+            );
+            rig.assert_nothing_live_seen();
+        }
+        None => {
+            assert!(failure(&saver).is_none());
+            assert_eq!(parts(&saver), ["T[h1]", "T[]*", "Q[290]*", "T[]*!"]);
+        }
+    }
 }
 
 /// A request that fails drops what it held: its one terminal carries its own reason, and live
@@ -1038,8 +1039,8 @@ fn test_held_request_logs_its_seam(
         [format!(
             "Live tail seam of AAPL.XNAS for the request {request_id}: answer's last trade \
              (exchange time) {}, first held trade {}; the cut dropped 2 held trades and kept 1, \
-             the first kept {}; 1 held quotes delivered; overlap {} through {}: answer {answer}, \
-             dropped 2 trades of size 50{owner}",
+             the first kept {}; 1 held quotes delivered and 0 dropped; overlap {} through {}: \
+             answer {answer}, dropped 2 trades of size 50{owner}",
             at(310),
             at(309),
             at(311),
@@ -1344,9 +1345,9 @@ fn test_held_request_seam_line_names_the_owner_of_the_last_exchange_time(
         [format!(
             "Live tail seam of AAPL.XNAS for the request {request_id}: answer's last trade \
              (exchange time) {}, first held trade {}; the cut dropped 1 held trades and kept 4, \
-             the first kept {}; 0 held quotes delivered; overlap {} through {}: answer 2 trades \
-             of size 3, dropped 1 trades of size 2; the hold owned the answer's last trade's \
-             exchange time, the answer's size there 1 against the held 5",
+             the first kept {}; 0 held quotes delivered and 0 dropped; overlap {} through {}: \
+             answer 2 trades of size 3, dropped 1 trades of size 2; the hold owned the answer's \
+             last trade's exchange time, the answer's size there 1 against the held 5",
             at(310),
             at(309),
             at(310),
