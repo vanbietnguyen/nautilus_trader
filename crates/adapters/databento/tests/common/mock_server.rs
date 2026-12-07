@@ -20,7 +20,10 @@
 
 use std::{
     fmt::Debug,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use databento::dbn::{MetadataBuilder, SType, encode::dbn::AsyncMetadataEncoder, record::HasRType};
@@ -61,16 +64,22 @@ struct MockGateway {
     listener: TcpListener,
     stream: Option<BufReader<TcpStream>>,
     subscription_lines: Arc<Mutex<Vec<String>>>,
+    sessions: Arc<AtomicUsize>,
 }
 
 impl MockGateway {
-    async fn new(dataset: String, subscription_lines: Arc<Mutex<Vec<String>>>) -> Self {
+    async fn new(
+        dataset: String,
+        subscription_lines: Arc<Mutex<Vec<String>>>,
+        sessions: Arc<AtomicUsize>,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         Self {
             dataset,
             listener,
             stream: None,
             subscription_lines,
+            sessions,
         }
     }
 
@@ -81,6 +90,7 @@ impl MockGateway {
     async fn accept(&mut self) {
         let stream = self.listener.accept().await.unwrap().0;
         stream.set_nodelay(true).unwrap();
+        self.sessions.fetch_add(1, Ordering::Relaxed);
         self.stream = Some(BufReader::new(stream));
     }
 
@@ -165,6 +175,7 @@ pub(crate) struct MockLsgServer {
     tx: tokio::sync::mpsc::UnboundedSender<MockEvent>,
     port: u16,
     subscription_lines: Arc<Mutex<Vec<String>>>,
+    sessions: Arc<AtomicUsize>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -172,7 +183,13 @@ impl MockLsgServer {
     pub(crate) async fn new(dataset: &str) -> Self {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let subscription_lines = Arc::new(Mutex::new(Vec::new()));
-        let mut gateway = MockGateway::new(dataset.to_string(), subscription_lines.clone()).await;
+        let sessions = Arc::new(AtomicUsize::new(0));
+        let mut gateway = MockGateway::new(
+            dataset.to_string(),
+            subscription_lines.clone(),
+            sessions.clone(),
+        )
+        .await;
         let port = gateway.port();
 
         let task = tokio::task::spawn(async move {
@@ -196,6 +213,7 @@ impl MockLsgServer {
             tx,
             port,
             subscription_lines,
+            sessions,
             task,
         }
     }
@@ -221,6 +239,12 @@ impl MockLsgServer {
     /// Returns the subscription lines the gateway has read, oldest first.
     pub(crate) fn subscription_lines(&self) -> Vec<String> {
         self.subscription_lines.lock().unwrap().clone()
+    }
+
+    /// Returns how many sessions the gateway has accepted.
+    #[allow(dead_code, reason = "used by the replay tests")]
+    pub(crate) fn sessions(&self) -> usize {
+        self.sessions.load(Ordering::Relaxed)
     }
 
     pub(crate) fn start(&self) {

@@ -39,13 +39,14 @@ use nautilus_common::{
         data::{
             BarsResponse, BookDeltasResponse, BookDepthResponse, DataRequestFailed,
             DataResponseEnvelope, InstrumentResponse, InstrumentsResponse, IntoInstrumentIds,
-            PARAMS_AVAILABLE_END, PARAMS_LAST_TRADE_EXCHANGE_TS, QuotesResponse, RequestBars,
-            RequestBookDeltas, RequestBookDepth, RequestInstrument, RequestInstruments,
-            RequestQuotes, RequestTrades, SubscribeBars, SubscribeBookDeltas, SubscribeBookDepth,
-            SubscribeCustomData, SubscribeInstrument, SubscribeInstrumentStatus, SubscribeQuotes,
-            SubscribeTrades, SubscriptionError, TradesResponse, UnsubscribeBars,
-            UnsubscribeBookDeltas, UnsubscribeBookDepth, UnsubscribeCustomData,
-            UnsubscribeInstrumentStatus, UnsubscribeQuotes, UnsubscribeTrades,
+            PARAMS_AVAILABLE_END, PARAMS_LAST_TRADE_EXCHANGE_TS, PARAMS_REPLAY_END, QuotesResponse,
+            RequestBars, RequestBookDeltas, RequestBookDepth, RequestInstrument,
+            RequestInstruments, RequestQuotes, RequestTrades, SubscribeBars, SubscribeBookDeltas,
+            SubscribeBookDepth, SubscribeCustomData, SubscribeInstrument,
+            SubscribeInstrumentStatus, SubscribeQuotes, SubscribeTrades, SubscriptionError,
+            TradesResponse, UnsubscribeBars, UnsubscribeBookDeltas, UnsubscribeBookDepth,
+            UnsubscribeCustomData, UnsubscribeInstrumentStatus, UnsubscribeQuotes,
+            UnsubscribeTrades,
         },
     },
 };
@@ -75,7 +76,7 @@ use crate::{
     },
     live::{DatabentoFeedHandler, DatabentoMessage, HandlerCommand},
     loader::DatabentoDataLoader,
-    replay::{RangeReplay, ReplayGateway, ReplayLimits},
+    replay::{RangeReplay, ReplayGateway, ReplayJoins, ReplayLimits},
     symbology::{
         check_consistent_symbology, infer_symbology_type, instrument_id_to_symbol_string,
         raw_symbol,
@@ -95,6 +96,10 @@ const TS_EVENT_SOURCE_PARAM: &str = "ts_event_source";
 const HOLD_LIVE_PARAM: &str = "hold_live";
 /// Params key of a `hold_live` request whose venue session is closed: its legs replay nothing.
 const HOLD_LIVE_CLOSE_PARAM: &str = "hold_live_close";
+/// Params key, `true`, of a `hold_live` leg whose replay does not stop at the leg's end: it keeps
+/// every record until the gateway's "replay completed" message, and the answer reports where they
+/// reach under [`PARAMS_REPLAY_END`].
+const HOLD_LIVE_TO_COMPLETION_PARAM: &str = "hold_live_to_completion";
 const MBP10_DEPTH: usize = 10;
 const QUOTE_SCHEMAS: &[dbn::Schema] = &[
     dbn::Schema::Mbp1,
@@ -221,6 +226,7 @@ pub struct DatabentoDataClient {
     data_sender: EventSender<DataEvent>,
     socket_controls: SocketControlFactory,
     replay_limits: ReplayLimits,
+    replay_joins: ReplayJoins,
 }
 
 impl DatabentoDataClient {
@@ -295,6 +301,7 @@ impl DatabentoDataClient {
             data_sender,
             socket_controls,
             replay_limits: ReplayLimits::default(),
+            replay_joins: ReplayJoins::default(),
         })
     }
 
@@ -465,6 +472,7 @@ impl DatabentoDataClient {
                 credential: self.config.credential.clone(),
                 addr: self.config.live_gateway_addr.clone(),
                 limits: self.replay_limits,
+                joins: self.replay_joins.clone(),
             },
             futures_year_digits: self.config.futures_year_digits,
             share_class_space: self.config.share_class_space,
@@ -472,6 +480,7 @@ impl DatabentoDataClient {
             decode_config: ts_event_decode_config(ts_event_source),
             start,
             end,
+            to_completion: params.get_bool(HOLD_LIVE_TO_COMPLETION_PARAM) == Some(true),
         })
     }
 
@@ -1085,6 +1094,7 @@ impl DataClient for DatabentoDataClient {
         self.spawn_task(async move {
             let mut data = Vec::new();
             let mut failures = Vec::new();
+            let mut replay_end: Option<UnixNanos> = None;
 
             for (dataset, ids) in groups {
                 for &id in &ids {
@@ -1119,13 +1129,17 @@ impl DataClient for DatabentoDataClient {
 
                 match fetch_range_with_retry(&label, fetch).await {
                     Ok(mut range) => {
-                        if let Some(held) = &held
-                            && let Err(e) = held
+                        if let Some(held) = &held {
+                            match held
                                 .complete_quotes(&historical_client, &dataset, &ids, &mut range)
                                 .await
-                        {
-                            failures.push(format!("Dataset {dataset}: {e}"));
-                            continue;
+                            {
+                                Ok(group_end) => replay_end = earliest(replay_end, group_end),
+                                Err(e) => {
+                                    failures.push(format!("Dataset {dataset}: {e}"));
+                                    continue;
+                                }
+                            }
                         }
                         data.extend(range.quotes);
                     }
@@ -1142,7 +1156,7 @@ impl DataClient for DatabentoDataClient {
                 start,
                 end,
                 get_atomic_clock_realtime().get_time_ns(),
-                request.params,
+                with_nanos_params(request.params, &[(PARAMS_REPLAY_END, replay_end)]),
             ));
             send_request_result(&data_sender, request.request_id, Some(response), &failures);
         });
@@ -1180,6 +1194,7 @@ impl DataClient for DatabentoDataClient {
             let mut failures = Vec::new();
             let mut available_end: Option<UnixNanos> = None;
             let mut last_trade_exchange_ts: Option<UnixNanos> = None;
+            let mut replay_end: Option<UnixNanos> = None;
 
             for (dataset, ids) in groups {
                 for &id in &ids {
@@ -1214,13 +1229,17 @@ impl DataClient for DatabentoDataClient {
 
                 match fetch_range_with_retry(&label, fetch).await {
                     Ok(mut range) => {
-                        if let Some(held) = &held
-                            && let Err(e) = held
+                        if let Some(held) = &held {
+                            match held
                                 .complete_trades(&historical_client, &dataset, &ids, &mut range)
                                 .await
-                        {
-                            failures.push(format!("Dataset {dataset}: {e}"));
-                            continue;
+                            {
+                                Ok(group_end) => replay_end = earliest(replay_end, group_end),
+                                Err(e) => {
+                                    failures.push(format!("Dataset {dataset}: {e}"));
+                                    continue;
+                                }
+                            }
                         }
                         data.extend(range.trades);
                         // The answer ends with the dataset whose data ends first
@@ -1238,6 +1257,7 @@ impl DataClient for DatabentoDataClient {
             data.sort_by_key(|row| (row.ts_init, row.instrument_id));
             let (end, params) =
                 real_end(end, request.params, available_end, last_trade_exchange_ts);
+            let params = with_nanos_params(params, &[(PARAMS_REPLAY_END, replay_end)]);
             let response = DataResponse::Trades(TradesResponse::new(
                 request.request_id,
                 client_id,
@@ -1801,27 +1821,47 @@ fn real_end(
     available_end: Option<UnixNanos>,
     last_trade_exchange_ts: Option<UnixNanos>,
 ) -> (Option<UnixNanos>, Option<Params>) {
-    let added: Vec<_> = [
-        (PARAMS_AVAILABLE_END, available_end),
-        (PARAMS_LAST_TRADE_EXCHANGE_TS, last_trade_exchange_ts),
-    ]
-    .into_iter()
-    .filter_map(|(key, value)| {
-        value.map(|value| (key.to_owned(), serde_json::Value::from(value.as_u64())))
-    })
-    .collect();
-
     let end = available_end.map_or(end, |available_end| {
         Some(available_end.saturating_sub(DurationNanos::new(1)))
     });
+    let params = with_nanos_params(
+        params,
+        &[
+            (PARAMS_AVAILABLE_END, available_end),
+            (PARAMS_LAST_TRADE_EXCHANGE_TS, last_trade_exchange_ts),
+        ],
+    );
+    (end, params)
+}
+
+/// Returns `params` with each of `added` that has a value, in UNIX nanoseconds; `params` as they
+/// are when none has.
+fn with_nanos_params(
+    params: Option<Params>,
+    added: &[(&str, Option<UnixNanos>)],
+) -> Option<Params> {
+    let added: Vec<_> = added
+        .iter()
+        .filter_map(|&(key, value)| {
+            value.map(|value| (key.to_owned(), serde_json::Value::from(value.as_u64())))
+        })
+        .collect();
 
     if added.is_empty() {
-        return (end, params);
+        return params;
     }
 
     let mut map = params.map_or_default(|params| IndexMap::clone(&params));
     map.extend(added);
-    (end, Some(Params::new(map)))
+    Some(Params::new(map))
+}
+
+/// The earlier of two optional instants, either when only one is.
+fn earliest(a: Option<UnixNanos>, b: Option<UnixNanos>) -> Option<UnixNanos> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        _ => a.or(b),
+    }
 }
 
 /// A trades or quotes leg of a `hold_live` request in an open venue session: complete only when
@@ -1838,33 +1878,34 @@ struct HeldLeg {
     start: UnixNanos,
     /// The leg's end, inclusive.
     end: UnixNanos,
+    /// Whether the leg's replay reads on past its end to the replay's completion
+    /// ([`HOLD_LIVE_TO_COMPLETION_PARAM`]).
+    to_completion: bool,
 }
 
 impl HeldLeg {
     /// Completes `range`, Historical's trades of `ids` in `dataset`, through the leg's end; a
-    /// range Historical served whole is left as it is.
+    /// range Historical served whole is left as it is. Returns where the replay reaches when it
+    /// was read on to its completion.
     async fn complete_trades(
         &self,
         historical: &DatabentoHistoricalClient,
         dataset: &str,
         ids: &[InstrumentId],
         range: &mut TradesRange,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Option<UnixNanos>> {
         let Some(stopped_at) = range.available_end.or(range.unavailable_from) else {
-            return Ok(());
+            return Ok(None);
         };
         let replay = self.replay(historical, dataset, ids, stopped_at)?;
-        let replayed = self
-            .gateway
-            .replay_trades(&replay, get_atomic_clock_realtime())
-            .await?;
+        let replayed = self.gateway.replay_trades(&replay).await?;
 
         range.trades.extend(replayed.trades);
         range.last_trade_exchange_ts = replayed
             .last_trade_exchange_ts
             .or(range.last_trade_exchange_ts);
         range.available_end = None;
-        Ok(())
+        Ok(replayed.replay_end)
     }
 
     /// Completes `range`, Historical's quotes of `ids` in `dataset`, as
@@ -1875,19 +1916,16 @@ impl HeldLeg {
         dataset: &str,
         ids: &[InstrumentId],
         range: &mut QuotesRange,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Option<UnixNanos>> {
         let Some(stopped_at) = range.available_end.or(range.unavailable_from) else {
-            return Ok(());
+            return Ok(None);
         };
         let replay = self.replay(historical, dataset, ids, stopped_at)?;
-        let quotes = self
-            .gateway
-            .replay_quotes(&replay, get_atomic_clock_realtime())
-            .await?;
+        let replayed = self.gateway.replay_quotes(&replay).await?;
 
-        range.quotes.extend(quotes);
+        range.quotes.extend(replayed.quotes);
         range.available_end = None;
-        Ok(())
+        Ok(replayed.replay_end)
     }
 
     /// The replay of the leg's one instrument from `stopped_at`, where Historical stopped (or
@@ -1925,6 +1963,7 @@ impl HeldLeg {
             decode_config: self.decode_config.clone(),
             from: stopped_at.max(self.start),
             end: self.end,
+            to_completion: self.to_completion,
         })
     }
 }
@@ -4193,34 +4232,114 @@ mod tests {
         );
     }
 
-    /// A replay that has no record past the leg's end stops once no record arrives for the
-    /// quiet time after the wall clock passed that end, and completes the leg with what it kept.
+    /// A held trades leg's replay ends at the gateway's "replay completed" message, with nothing
+    /// past the leg's end sent and the session left open. Without `hold_live_to_completion` the
+    /// answer is today's: the records through the leg's end, its end, and no replay end. With
+    /// it, the records past the leg's end are kept and the answer reports the completion's time,
+    /// later than the last record's `ts_recv`, as its replay end; its `end` stays the request's.
     #[rstest]
+    #[case::through_its_end(false, &[1, 5, 10, 15], None)]
+    #[case::to_completion(true, &[1, 5, 10, 15, 21, 23], Some(T0 + 24 * SECOND))]
     #[tokio::test]
-    async fn test_held_trades_leg_replay_stops_when_quiet_after_its_end() {
+    async fn test_held_trades_leg_replay_ends_at_its_completion(
+        #[case] to_completion: bool,
+        #[case] kept: &[u64],
+        #[case] replay_end: Option<u64>,
+    ) {
         let historical = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let gateway = MockLsgServer::new("GLBX.MDP3").await;
-        let limits = ReplayLimits {
-            quiet_after_end: Duration::from_millis(200),
-            ..ReplayLimits::default()
-        };
-        let (client, mut receiver) = held_client(&historical, gateway.addr(), limits);
+        let (client, mut receiver) =
+            held_client(&historical, gateway.addr(), ReplayLimits::default());
         let server = tokio::spawn(serve_responses(historical, clamped_historical()));
-        script_replay(&gateway, &[T0 + 10 * SECOND, T0 + 15 * SECOND]);
+        let seconds: &[u64] = if to_completion {
+            &[9, 10, 15, 21, 23]
+        } else {
+            &[9, 10, 15]
+        };
+        let ts_recvs: Vec<u64> = seconds.iter().map(|second| T0 + second * SECOND).collect();
+        script_replay(&gateway, &ts_recvs);
+        gateway.send_record(replay_completed(T0 + 24 * SECOND));
+        let extra: Vec<_> = to_completion
+            .then(|| (HOLD_LIVE_TO_COMPLETION_PARAM, json!(true)))
+            .into_iter()
+            .collect();
 
         client
-            .request_trades(held_trades_request(held_params(&[])))
+            .request_trades(held_trades_request(held_params(&extra)))
             .unwrap();
         let response = completed_trades(next_event(&mut receiver).await);
         server.await.unwrap();
         gateway.stop().await;
 
-        let expected: Vec<_> = [1, 5, 10, 15]
+        let expected: Vec<_> = kept
+            .iter()
             .map(|second| (T0 + second * SECOND, T0 + second * SECOND))
-            .to_vec();
+            .collect();
         assert_eq!(trade_stamps(&response), expected);
         assert_eq!(response.end, Some(UnixNanos::from(T0 + 20 * SECOND)));
-        assert_eq!(response.params.unwrap().get_u64(PARAMS_AVAILABLE_END), None);
+        let params = response.params.unwrap();
+        assert_eq!(params.get_u64(PARAMS_AVAILABLE_END), None);
+        assert_eq!(params.get_u64(PARAMS_REPLAY_END), replay_end);
+    }
+
+    /// A held quotes leg asked `hold_live_to_completion` keeps the quotes past its end and
+    /// reports as its replay end the last record's `ts_recv`, later than the completion's time.
+    #[rstest]
+    #[tokio::test]
+    async fn test_held_quotes_leg_to_completion_reports_its_replay_end() {
+        let historical = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway = MockLsgServer::new("GLBX.MDP3").await;
+        let (client, mut receiver) =
+            held_client(&historical, gateway.addr(), ReplayLimits::default());
+        let server = tokio::spawn(serve_responses(historical, clamped_historical()));
+        script_replay(&gateway, &[T0 + 12 * SECOND, T0 + 22 * SECOND]);
+        gateway.send_record(replay_completed(T0 + 21 * SECOND));
+
+        client
+            .request_quotes(RequestQuotes::new(
+                InstrumentId::from("ESM24.GLBX"),
+                Some(UnixNanos::from(T0).to_datetime_utc()),
+                Some(UnixNanos::from(T0 + 20 * SECOND).to_datetime_utc()),
+                None,
+                None,
+                UUID4::new(),
+                UnixNanos::from(37),
+                Some(held_params(&[(HOLD_LIVE_TO_COMPLETION_PARAM, json!(true))])),
+            ))
+            .unwrap();
+        let event = next_event(&mut receiver).await;
+        server.await.unwrap();
+        gateway.stop().await;
+
+        let DataEvent::ResponseEnvelope(envelope) = event else {
+            panic!("expected completed response, received {event:?}");
+        };
+        let Some(DataResponse::Quotes(response)) = envelope.response() else {
+            panic!("expected quotes, received {:?}", envelope.response());
+        };
+        let stamps: Vec<_> = response
+            .data
+            .iter()
+            .map(|quote| quote.ts_init.as_u64())
+            .collect();
+        assert_eq!(
+            stamps,
+            [1, 5, 12, 22].map(|second| T0 + second * SECOND).to_vec()
+        );
+        assert_eq!(response.end, Some(UnixNanos::from(T0 + 20 * SECOND)));
+        assert_eq!(
+            response.params.as_ref().unwrap().get_u64(PARAMS_REPLAY_END),
+            Some(T0 + 22 * SECOND),
+        );
+    }
+
+    fn replay_completed(ts_event: u64) -> dbn::SystemMsg {
+        dbn::SystemMsg::new(
+            ts_event,
+            Some(dbn::SystemCode::ReplayCompleted),
+            "Finished tbbo replay",
+        )
+        .unwrap()
     }
 
     /// A `hold_live` leg wholly after Historical's available end, which Historical answers with no
@@ -4320,7 +4439,10 @@ mod tests {
     /// time bound passed) fails the leg with the reason and returns no records: never
     /// Historical's shortened answer.
     #[rstest]
-    #[case::gateway_error(ReplayFailure::GatewayError, "gateway error: Failed to resolve symbol")]
+    #[case::gateway_error(
+        ReplayFailure::GatewayError,
+        "gateway error symbol_resolution_failed (4): Failed to resolve symbol"
+    )]
     #[case::disconnect(ReplayFailure::Disconnect, "Replay of ESM4 failed: ")]
     #[case::time_bound(ReplayFailure::TimeBound, "did not reach")]
     #[tokio::test]
@@ -4331,7 +4453,6 @@ mod tests {
         let historical = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let gateway = MockLsgServer::new("GLBX.MDP3").await;
         let limits = ReplayLimits {
-            quiet_after_end: Duration::from_secs(60),
             time_bound: Duration::from_millis(300),
         };
         let (client, mut receiver) = held_client(&historical, gateway.addr(), limits);

@@ -50,6 +50,15 @@ pub const PARAMS_IS_PARENT: &str = "is_parent";
 /// without it ends where its request did.
 pub const PARAMS_AVAILABLE_END: &str = "available_end";
 
+/// Params key of a trades or quotes response whose source read its records on to the source's
+/// own "caught up" event rather than stopping at the request's end.
+///
+/// Its value, in UNIX nanoseconds on the source's clock, is the instant its records reach,
+/// inclusive: it can be later than the request's end, whose `end` the response keeps. A Databento
+/// leg asked with `hold_live_to_completion` reports the later of its last record's `ts_recv` and
+/// its replay's completion time.
+pub const PARAMS_REPLAY_END: &str = "replay_end";
+
 /// Params key of a trades response carrying the exchange time, in UNIX nanoseconds, of the last
 /// trade its source decoded: the time the venue stamped, where the trades' own `ts_event` can be
 /// another (a Databento trade's is the capture server's receive time).
