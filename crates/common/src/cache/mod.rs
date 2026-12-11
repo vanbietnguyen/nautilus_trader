@@ -520,18 +520,14 @@ impl Cache {
     /// With a database, the instruments held in memory are kept: each is added again through
     /// [`Cache::add_instrument`] after the load (written to the database, its currencies added), so
     /// one held in memory and in the database keeps the copy in memory, and one held only in the
-    /// database is loaded. Without a database, the instrument map is replaced as before.
+    /// database is loaded. Without a database, the instrument map is replaced by the empty one loaded,
+    /// and the instruments held in memory are dropped.
     ///
     /// # Errors
     ///
     /// Returns an error if loading cache data fails, a loaded yield curve fails
     /// [`YieldCurve::validate`], or an instrument held in memory cannot be added again.
     pub async fn cache_all(&mut self) -> anyhow::Result<()> {
-        let held = if self.database.is_some() {
-            std::mem::take(&mut self.instruments)
-        } else {
-            AHashMap::new()
-        };
         let mut cache_map = match &self.database {
             Some(db) => db.load_all().await?,
             None => CacheMap::default(),
@@ -548,7 +544,7 @@ impl Cache {
         self.defi.restore_currencies(&cache_map.currencies);
 
         self.currencies = cache_map.currencies;
-        self.instruments = cache_map.instruments;
+        let held = std::mem::replace(&mut self.instruments, cache_map.instruments);
         self.instrument_closes = cache_map.instrument_closes;
         self.synthetics = cache_map.synthetics;
         self.greeks = cache_map.greeks;
@@ -569,8 +565,10 @@ impl Cache {
             .map(|(id, position)| (id, SharedCell::new(position)))
             .collect();
 
-        for instrument in held.into_values() {
-            self.add_instrument(instrument)?;
+        if self.database.is_some() {
+            for instrument in held.into_values() {
+                self.add_instrument(instrument)?;
+            }
         }
 
         if let Some(db) = &self.database {

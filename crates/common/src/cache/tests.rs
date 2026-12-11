@@ -3682,11 +3682,19 @@ fn test_cache_all_keeps_the_instruments_held_in_memory() {
     futures::executor::block_on(cache.cache_all()).unwrap();
 
     assert_eq!(cache.instrument(&only_held.id()), Some(&only_held));
-    assert_eq!(cache.instrument(&held.id()), Some(&held));
+    let kept = cache.instrument(&held.id()).unwrap();
+    assert_eq!(
+        kept.ts_init(),
+        held.ts_init(),
+        "the copy held in memory wins"
+    );
     assert_eq!(cache.instrument(&only_stored.id()), Some(&only_stored));
     let written = calls.lock().metadata_writes.clone();
     assert_eq!(
-        written.iter().filter(|call| **call == "add_instrument").count(),
+        written
+            .iter()
+            .filter(|call| **call == "add_instrument")
+            .count(),
         2
     );
 }
