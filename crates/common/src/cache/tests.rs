@@ -3656,6 +3656,42 @@ fn test_cache_all_overwrites_instrument_closes() {
 }
 
 #[rstest]
+fn test_cache_all_keeps_the_instruments_held_in_memory() {
+    let only_held = InstrumentAny::CurrencyPair(audusd_sim());
+    let only_stored = InstrumentAny::CurrencyPair(gbpusd_sim());
+    let held = usdjpy_idealpro();
+    let mut stored = held.clone();
+    stored.ts_init = UnixNanos::from(1);
+    let (held, stored) = (
+        InstrumentAny::CurrencyPair(held),
+        InstrumentAny::CurrencyPair(stored),
+    );
+    let database = SnapshotBlobTestDatabase {
+        instruments: AHashMap::from([
+            (only_stored.id(), only_stored.clone()),
+            (stored.id(), stored),
+        ]),
+        ..Default::default()
+    };
+    let calls = database.database_calls.clone();
+    let mut cache = Cache::default();
+    cache.add_instrument(only_held.clone()).unwrap();
+    cache.add_instrument(held.clone()).unwrap();
+    cache.set_database(Box::new(database));
+
+    futures::executor::block_on(cache.cache_all()).unwrap();
+
+    assert_eq!(cache.instrument(&only_held.id()), Some(&only_held));
+    assert_eq!(cache.instrument(&held.id()), Some(&held));
+    assert_eq!(cache.instrument(&only_stored.id()), Some(&only_stored));
+    let written = calls.lock().metadata_writes.clone();
+    assert_eq!(
+        written.iter().filter(|call| **call == "add_instrument").count(),
+        2
+    );
+}
+
+#[rstest]
 fn test_add_instrument_close_updates_memory_when_persistence_fails() {
     let close = instrument_close_with_ts(InstrumentId::from("BINARY-1.POLYMARKET"), 10);
     let database = SnapshotBlobTestDatabase::fail_add_instrument_close();
@@ -13739,6 +13775,7 @@ impl CacheDatabaseAdapter for SnapshotBlobTestDatabase {
     async fn load_all(&self) -> anyhow::Result<CacheMap> {
         Ok(CacheMap {
             currencies: self.currencies.clone(),
+            instruments: self.instruments.clone(),
             instrument_closes: self.instrument_closes.lock().clone(),
             greeks: self.greeks.lock().clone(),
             yield_curves: self.yield_curves.lock().clone(),

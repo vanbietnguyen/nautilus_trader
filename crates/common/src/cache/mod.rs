@@ -517,11 +517,21 @@ impl Cache {
     /// The loaded instrument closes, Greeks, and yield curves replace their corresponding maps in
     /// memory, including values added directly before the persistent cache is loaded.
     ///
+    /// With a database, the instruments held in memory are kept: each is added again through
+    /// [`Cache::add_instrument`] after the load (written to the database, its currencies added), so
+    /// one held in memory and in the database keeps the copy in memory, and one held only in the
+    /// database is loaded. Without a database, the instrument map is replaced as before.
+    ///
     /// # Errors
     ///
-    /// Returns an error if loading cache data fails or a loaded yield curve fails
-    /// [`YieldCurve::validate`].
+    /// Returns an error if loading cache data fails, a loaded yield curve fails
+    /// [`YieldCurve::validate`], or an instrument held in memory cannot be added again.
     pub async fn cache_all(&mut self) -> anyhow::Result<()> {
+        let held = if self.database.is_some() {
+            std::mem::take(&mut self.instruments)
+        } else {
+            AHashMap::new()
+        };
         let mut cache_map = match &self.database {
             Some(db) => db.load_all().await?,
             None => CacheMap::default(),
@@ -558,6 +568,10 @@ impl Cache {
             .into_iter()
             .map(|(id, position)| (id, SharedCell::new(position)))
             .collect();
+
+        for instrument in held.into_values() {
+            self.add_instrument(instrument)?;
+        }
 
         if let Some(db) = &self.database {
             let order_position = db.load_index_order_position()?;
