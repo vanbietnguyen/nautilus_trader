@@ -1045,6 +1045,17 @@ impl NautilusKernel {
 
     /// Disposes of the Nautilus system kernel, releasing resources.
     pub fn dispose(&mut self) {
+        if let Err(e) = self.try_dispose() {
+            log::error!("Failed to close database during dispose: {e:#}");
+        }
+    }
+
+    /// Disposes resources and reports a failed cache writer flush to the host.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database close error after completing the remaining cleanup.
+    pub fn try_dispose(&mut self) -> anyhow::Result<()> {
         disarm_shutdown_on_error();
         log::info!("Disposing");
 
@@ -1100,10 +1111,11 @@ impl NautilusKernel {
         self.exec_engine.borrow_mut().dispose();
         self.risk_engine.borrow_mut().dispose();
         self.order_emulator.dispose();
-        self.cache.borrow_mut().dispose();
+        let closed = self.cache.borrow_mut().try_dispose();
         get_message_bus().borrow_mut().dispose();
 
         log::info!("Disposed");
+        closed
     }
 
     /// Reopens the configured streaming writer after [`Self::close_streaming_writer`].

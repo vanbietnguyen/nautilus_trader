@@ -655,9 +655,20 @@ impl LiveNode {
     /// Discards any retained runner messages and attempts callback cleanup. Logs latched callback
     /// failures and cleanup rejection; externally retained work can prevent clearing.
     pub fn dispose(&mut self) {
+        if let Err(e) = self.try_dispose() {
+            log::error!("Failed to close database during dispose: {e:#}");
+        }
+    }
+
+    /// Disposes resources and reports a failed cache writer flush to the host.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database close error after completing the remaining cleanup.
+    pub fn try_dispose(&mut self) -> anyhow::Result<()> {
         self.close_external_ingress();
         self.handle.set_stopped();
-        self.kernel.dispose();
+        let closed = self.kernel.try_dispose();
         drop(self.runner.take());
         self.deferred_exec_events = VecDeque::new();
 
@@ -668,6 +679,7 @@ impl LiveNode {
         if let Err(e) = actor::clear_callbacks() {
             log::error!("Failed to clear callback dispatch during disposal: {e}");
         }
+        closed
     }
 
     async fn process_runner_until(&mut self, deadline: dst::time::Instant) -> usize {
@@ -1404,10 +1416,7 @@ impl LiveNode {
             .abort_reason()
             .or_else(|| self.startup_abort_reason())
         {
-            self.abort_startup(reason).await?;
-            Self::drain_channels(&mut receivers);
-            log::info!("Event loop stopped");
-            return Ok(());
+            return self.abort_run_startup(reason, &mut receivers).await;
         }
 
         debug_assert_eq!(engine_connection_status, EngineConnectionStatus::Connected);
@@ -2418,9 +2427,10 @@ impl LiveNode {
         receivers: &mut RunnerReceivers<'_>,
     ) -> anyhow::Result<()> {
         let result = self.abort_startup(reason).await;
-        Self::drain_channels(receivers);
+        let drained = Self::drain_final_channels(receivers);
         log::info!("Event loop stopped");
-        result
+        result?;
+        Ok(drained?)
     }
 
     /// Aborts a startup, then dispatches what the clients queued in the retained runner while they
@@ -14972,6 +14982,7 @@ mod tests {
                 inbound,
                 fail_disconnect,
                 send_on_disconnect,
+                false,
                 factory,
                 LoggerConfig::default(),
             );
@@ -14984,6 +14995,7 @@ mod tests {
             inbound: bool,
             fail_disconnect: bool,
             send_on_disconnect: bool,
+            stop_on_connect: bool,
             factory: StopRecordingBackingFactory,
             logging: LoggerConfig,
         ) -> LiveNode {
@@ -15008,6 +15020,7 @@ mod tests {
                 .build()
                 .unwrap();
             let client = StopRecordingClient {
+                stop_on_connect: stop_on_connect.then(|| node.handle()),
                 steps,
                 connected: true,
                 fail_disconnect,
@@ -15122,6 +15135,22 @@ mod tests {
             assert_eq!(seen, sent_stop_steps());
         }
 
+        #[tokio::test(flavor = "current_thread")]
+        async fn test_run_aborting_on_connect_drains_the_failing_disconnect() {
+            let steps = StopSteps::default();
+            let factory = StopRecordingBackingFactory {
+                steps: steps.clone(),
+                close_gate: Mutex::default(),
+                receiver: Mutex::default(),
+            };
+            let mut node =
+                recording_node(false, true, true, true, factory, LoggerConfig::default());
+            let result = node.run().await;
+            node.dispose();
+            assert_stop_result(result, true);
+            assert_eq!(*steps.lock(), sent_stop_steps());
+        }
+
         /// What ends a start after its client connected.
         #[derive(Clone, Copy, Debug)]
         enum StartFailure {
@@ -15182,7 +15211,8 @@ mod tests {
                 })),
                 receiver: Mutex::default(),
             };
-            let mut node = recording_node(false, false, true, factory, LoggerConfig::default());
+            let mut node =
+                recording_node(false, false, true, false, factory, LoggerConfig::default());
             // Another task on the node's one thread: it runs only while the node's thread is free
             let released = Arc::new(AtomicBool::new(false));
             tokio::spawn({
@@ -15370,6 +15400,7 @@ mod tests {
 
         #[derive(Debug)]
         struct StopRecordingClient {
+            stop_on_connect: Option<LiveNodeHandle>,
             steps: StopSteps,
             connected: bool,
             fail_disconnect: bool,
@@ -15413,6 +15444,9 @@ mod tests {
             }
 
             async fn connect(&mut self) -> anyhow::Result<()> {
+                if let Some(handle) = &self.stop_on_connect {
+                    handle.stop();
+                }
                 self.steps.lock().push("client connected".to_string());
                 self.connected = true;
                 Ok(())

@@ -3975,6 +3975,17 @@ fn test_flush_db_when_empty(mut cache: Cache) {
 }
 
 #[rstest]
+fn test_try_dispose_reports_failed_writer() {
+    let database = SnapshotBlobTestDatabase {
+        fail_close: true,
+        ..Default::default()
+    };
+    let mut cache = Cache::new(None, Some(Box::new(database)));
+    let error = cache.try_dispose().unwrap_err();
+    assert_eq!(error.to_string(), "cache writer failed");
+}
+
+#[rstest]
 fn test_flush_db_returns_database_error() {
     let mut cache = Cache::new(None, Some(Box::new(SnapshotBlobTestDatabase::fail_flush())));
 
@@ -15725,6 +15736,7 @@ struct SnapshotBlobTestDatabase {
     fail_add: bool,
     fail_add_currency: bool,
     fail_flush: bool,
+    fail_close: bool,
     fail_add_instrument_close: bool,
     fail_market_data: bool,
     fail_add_order: bool,
@@ -15857,6 +15869,7 @@ impl SnapshotBlobTestDatabase {
 #[async_trait::async_trait]
 impl CacheDatabaseAdapter for SnapshotBlobTestDatabase {
     fn close(&mut self) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.fail_close, "cache writer failed");
         Ok(())
     }
 

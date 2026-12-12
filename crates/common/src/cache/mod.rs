@@ -1940,13 +1940,22 @@ impl Cache {
     ///
     /// If closing the database connection fails, an error is logged.
     pub fn dispose(&mut self) {
-        self.reset();
-
-        if let Some(database) = &mut self.database
-            && let Err(e) = database.close()
-        {
-            log::error!("Failed to close database during dispose: {e}");
+        if let Err(e) = self.try_dispose() {
+            log::error!("Failed to close database during dispose: {e:#}");
         }
+    }
+
+    /// Disposes resources and reports a failed cache writer flush to the host.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database close error after completing the remaining cleanup.
+    pub fn try_dispose(&mut self) -> anyhow::Result<()> {
+        self.reset();
+        if let Some(database) = &mut self.database {
+            database.close()?;
+        }
+        Ok(())
     }
 
     /// Flushes the cache database, permanently removing the data the backing owns.
