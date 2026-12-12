@@ -22,13 +22,14 @@
 
 use std::{
     any::Any,
-    cell::Cell,
+    cell::{Cell, RefCell},
+    rc::Rc,
     sync::{Mutex, PoisonError},
 };
 
 use anyhow::Context;
 use nautilus_model::{
-    data::{CustomData, Data, deserialize_custom_from_json},
+    data::{Bar, CustomData, Data, deserialize_custom_from_json},
     instruments::Instrument,
     reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
 };
@@ -40,7 +41,7 @@ pub(crate) mod codec;
 use self::codec::{PayloadCodecError, deserialize_payload};
 use super::{
     BusMessage, BusMessageSource, BusPayloadType, HAS_EXTERNAL_DATA_INGRESS, HAS_EXTERNAL_EGRESS,
-    MessagingSwitchboard, SUPPRESS_EXTERNAL_DEPTH, SuppressExternalGuard,
+    MessageBusExternalEgress, MessagingSwitchboard, SUPPRESS_EXTERNAL_DEPTH, SuppressExternalGuard,
     api::{
         publish_any, publish_bar, publish_deltas, publish_depth, publish_funding_rate,
         publish_index_price, publish_instrument, publish_mark_price, publish_option_greeks,
@@ -188,6 +189,51 @@ where
         return;
     }
 
+    // A completed Bar seals its drawables on the wire. Admit that seal after the queued
+    // subscribers of this exact publication, before the next bar even at equal timestamps.
+    // Preserve the destination and encoding, and number it only when it is sent. Forming
+    // snapshots use a different topic and continue straight to Pub/Sub.
+    if payload_type == BusPayloadType::Bar
+        && crate::actor::callbacks_queued()
+        && let Some(bar) = (message as &dyn Any).downcast_ref::<Bar>()
+        && topic == get_bars_topic(bar.bar_type)
+    {
+        crate::actor::queue_fixed_delivery(
+            (
+                external_egress,
+                topic,
+                *bar,
+                encoding,
+                timestamps_as_iso8601,
+            ),
+            |(egress, topic, bar, encoding, iso)| {
+                if !egress.borrow().is_closed() {
+                    encode_and_publish(egress, *topic, BusPayloadType::Bar, bar, *encoding, *iso);
+                }
+                true
+            },
+        );
+        return;
+    }
+
+    encode_and_publish(
+        &external_egress,
+        topic,
+        payload_type,
+        message,
+        encoding,
+        timestamps_as_iso8601,
+    );
+}
+
+fn encode_and_publish<T: serde::Serialize + Any>(
+    external_egress: &Rc<RefCell<Box<dyn MessageBusExternalEgress>>>,
+    topic: MStr<Topic>,
+    payload_type: BusPayloadType,
+    message: &T,
+    encoding: SerializationEncoding,
+    timestamps_as_iso8601: bool,
+) {
     // Numbered before encoding, so a publication that cannot be encoded leaves a hole
     let reserved = external_egress.borrow().reserve_source(*topic);
     let source = match reserved {

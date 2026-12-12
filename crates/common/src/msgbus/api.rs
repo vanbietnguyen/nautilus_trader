@@ -1162,7 +1162,7 @@ pub fn publish_range_close(topic: MStr<Topic>, bar: &Bar) {
 
 fn publish_bar_in_scope(topic: MStr<Topic>, bar: &Bar, scope: PublicationScope) {
     publish_typed_in_scope(
-        scope,
+        &scope,
         topic,
         &BAR_HANDLERS,
         |bus, h| bus.router_bars.fill_matching_handlers(topic, h),
@@ -1386,12 +1386,12 @@ fn publish_typed<T: 'static>(
     fill_fn: impl FnOnce(&mut MessageBus, &mut SmallVec<[TypedHandler<T>; HANDLER_BUFFER_CAP]>),
     message: &T,
 ) {
-    publish_typed_in_scope(PublicationScope::enter(), topic, tls, fill_fn, message);
+    publish_typed_in_scope(&PublicationScope::enter(), topic, tls, fill_fn, message);
 }
 
 #[inline]
 fn publish_typed_in_scope<T: 'static>(
-    _publication: PublicationScope,
+    _publication: &PublicationScope,
     topic: MStr<Topic>,
     tls: &'static LocalKey<RefCell<SmallVec<[TypedHandler<T>; HANDLER_BUFFER_CAP]>>>,
     fill_fn: impl FnOnce(&mut MessageBus, &mut SmallVec<[TypedHandler<T>; HANDLER_BUFFER_CAP]>),
@@ -3743,6 +3743,39 @@ mod tests {
         publish_trade("data.trades.TEST".into(), &trade);
 
         assert_eq!(received.borrow().len(), 1);
+    }
+
+    #[rstest]
+    fn queued_bar_egress_seals_each_group_after_its_subscribers() {
+        use crate::actor::{QueuedCallbackScope, drain_callbacks, queue_fixed_delivery};
+
+        let sent = install_capturing_external_egress(SerializationEncoding::Json);
+        let _scope = QueuedCallbackScope::enter();
+        let bar = Bar::default();
+        let topic = crate::msgbus::switchboard::get_bars_topic(bar.bar_type);
+        subscribe_bars(
+            topic.into(),
+            TypedHandler::from(|_: &Bar| {
+                queue_fixed_delivery((), |()| {
+                    publish_trade("drawable".into(), &TradeTick::default());
+                    true
+                });
+            }),
+            None,
+        );
+        // Two closes can share both timestamps. Each seals only its own records.
+        publish_bar(topic, &bar);
+        publish_bar(topic, &bar);
+        assert!(sent.borrow().is_empty());
+        while drain_callbacks(1).unwrap() {}
+        let sent = sent.borrow();
+        assert_eq!(
+            sent.iter()
+                .map(|entry| entry.topic.as_str())
+                .collect::<Vec<_>>(),
+            ["drawable", topic.as_str(), "drawable", topic.as_str()]
+        );
+        reset_message_bus();
     }
 
     #[rstest]

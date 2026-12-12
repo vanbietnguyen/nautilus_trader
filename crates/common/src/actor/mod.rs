@@ -54,6 +54,14 @@ pub use storage::Payload as CallbackPayload;
 
 pub use crate::component::Component;
 
+/// Queues a fixed-size bus delivery in the current publication. The capture must own no
+/// variable-size allocations. A failed reservation latches the normal dispatch failure.
+pub(crate) fn queue_fixed_delivery<T: 'static>(value: T, run: fn(&mut T) -> bool) {
+    if let Some(admission) = dispatch::reserve::<T>(0) {
+        admission.commit(value, run);
+    }
+}
+
 /// Drains at most `budget` callback slots at a caller-established safe boundary.
 ///
 /// Returns whether queued slots remain after exhausting the budget. Retained roots alone do not
