@@ -486,7 +486,12 @@ impl MessageBusBacking for RedisMessageBusBacking {
     }
 
     /// Queues a serialized bus message for external publication.
-    fn publish(&self, message: BusMessage) {
+    fn publish(&self, mut message: BusMessage) {
+        // Capture the preceding stream number at publication, before batching or retries.
+        // This snapshot consumes no number and the depth envelope remains unchanged.
+        if let Some(bar_type) = message.topic.as_str().strip_prefix("data.bars.forming.") {
+            message.source = Some(self.sources.before_forming(bar_type));
+        }
         if let Err(e) = self.pub_tx.send(message) {
             log::error!("Failed to send message: {e}");
         }
@@ -640,6 +645,27 @@ impl StreamSources {
             stream_key: get_stream_key(trader_id, instance_id, config),
             stream_per_topic: config.stream_per_topic,
             last_sequences: Arc::new(Mutex::new(AHashMap::new())),
+        }
+    }
+
+    fn before_forming(&self, bar_type: &str) -> BusMessageSource {
+        let stream = if self.stream_per_topic {
+            Ustr::from(&format!("{}:data.bars.{bar_type}", self.stream_key))
+        } else {
+            Ustr::from(&self.stream_key)
+        };
+        let sequence = self
+            .last_sequences
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&stream)
+            .copied()
+            .unwrap_or(0);
+        BusMessageSource {
+            publisher_id: self.trader_id,
+            instance_id: self.instance_id,
+            stream,
+            sequence,
         }
     }
 
@@ -1602,6 +1628,8 @@ struct PubSubMessage<'a> {
     encoding: String,
     publisher_id: &'a str,
     instance_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    after_sequence: Option<String>,
     payload: PubSubPayload,
 }
 
@@ -1628,6 +1656,7 @@ fn encode_pubsub_payload(msg: &BusMessage, publisher_id: TraderId, instance_id: 
         encoding: msg.encoding.to_string(),
         publisher_id: publisher_id.as_str(),
         instance_id: instance_id.as_str(),
+        after_sequence: msg.source.map(|source| source.sequence.to_string()),
         payload,
     };
 
@@ -3669,6 +3698,12 @@ mod tests {
         assert_eq!(published[0].channel, "trader-TESTER-007:stream:forming");
         let envelope: serde_json::Value = serde_json::from_slice(&published[0].payload).unwrap();
         assert_eq!(envelope["topic"], forming_topic);
+        // The single stream already contains a quote. In per-topic mode the bar stream
+        // is empty. The later quote cannot affect the captured number in either case.
+        assert_eq!(
+            envelope["after_sequence"],
+            if stream_per_topic { "0" } else { "1" }
+        );
         assert_eq!(envelope["type"], "Bar");
         assert_eq!(envelope["encoding"], "Json");
         assert_eq!(envelope["publisher_id"], "TESTER-007");
