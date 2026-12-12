@@ -197,6 +197,7 @@ where
         && crate::actor::callbacks_queued()
         && let Some(bar) = (message as &dyn Any).downcast_ref::<Bar>()
         && topic == get_bars_topic(bar.bar_type)
+        && crate::actor::PublicationScope::has_queued_recipients()
     {
         crate::actor::queue_fixed_delivery(
             (

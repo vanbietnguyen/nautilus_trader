@@ -102,6 +102,17 @@ impl PublicationScope {
         Self::begin(true)
     }
 
+    /// An unsubscribed historical bar already follows its drawables. Only defer the
+    /// external copy when this publication (or a nested one) actually queued work.
+    pub(crate) fn has_queued_recipients() -> bool {
+        DISPATCH.with_borrow(|state| {
+            matches!(
+                (state.publication, state.pending.back()),
+                (Some(current), Some(((last, _), _))) if *last >= current
+            )
+        })
+    }
+
     fn begin(range_close: bool) -> Self {
         let previous = DISPATCH.try_with(|state| {
             let mut state = state.borrow_mut();

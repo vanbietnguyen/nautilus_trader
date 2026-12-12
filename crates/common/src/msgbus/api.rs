@@ -3753,6 +3753,21 @@ mod tests {
         let _scope = QueuedCallbackScope::enter();
         let bar = Bar::default();
         let topic = crate::msgbus::switchboard::get_bars_topic(bar.bar_type);
+        // History sends its own drawables before publishing each unsubscribed bar.
+        // A pending callback from a previous publication must not delay these bars.
+        queue_fixed_delivery((), |()| true);
+        for _ in 0..2 {
+            publish_trade("drawable".into(), &TradeTick::default());
+            publish_bar(topic, &bar);
+        }
+        assert_eq!(
+            sent.borrow()
+                .iter()
+                .map(|entry| entry.topic.as_str())
+                .collect::<Vec<_>>(),
+            ["drawable", topic.as_str(), "drawable", topic.as_str()]
+        );
+        sent.borrow_mut().clear();
         subscribe_bars(
             topic.into(),
             TypedHandler::from(|_: &Bar| {
