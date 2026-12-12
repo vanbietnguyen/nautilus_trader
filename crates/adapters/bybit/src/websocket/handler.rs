@@ -19,13 +19,13 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
 
 use dashmap::DashMap;
-use nautilus_core::string::secret::SecretString;
+use nautilus_core::string::secret::{REDACTED, SecretString};
 use nautilus_live::book::snapshot::SnapshotGate;
 use nautilus_network::{
     error::SendError,
@@ -134,10 +134,11 @@ pub enum HandlerCommand {
 }
 
 pub(super) struct BybitWsFeedHandler {
-    signal: Arc<AtomicBool>,
+    cancellation_token: CancellationToken,
     inner: Option<WebSocketClient>,
     cmd_rx: tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>,
     raw_rx: tokio::sync::mpsc::UnboundedReceiver<Message>,
+    out_tx: tokio::sync::mpsc::UnboundedSender<BybitWsMessage>,
     auth_tracker: AuthTracker,
     auth_timeout: Duration,
     auth_deadline: Option<tokio::time::Instant>,
@@ -156,9 +157,10 @@ impl BybitWsFeedHandler {
         reason = "handler owns the channels and shared session state"
     )]
     pub(super) fn new(
-        signal: Arc<AtomicBool>,
+        cancellation_token: CancellationToken,
         cmd_rx: tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>,
         raw_rx: tokio::sync::mpsc::UnboundedReceiver<Message>,
+        out_tx: tokio::sync::mpsc::UnboundedSender<BybitWsMessage>,
         auth_tracker: AuthTracker,
         auth_timeout: Duration,
         subscriptions: SubscriptionState,
@@ -166,10 +168,11 @@ impl BybitWsFeedHandler {
         recv_window_ms: Arc<AtomicU64>,
     ) -> Self {
         Self {
-            signal,
+            cancellation_token,
             inner: None,
             cmd_rx,
             raw_rx,
+            out_tx,
             auth_tracker,
             auth_timeout,
             auth_deadline: None,
@@ -183,7 +186,7 @@ impl BybitWsFeedHandler {
     }
 
     pub(super) fn is_stopped(&self) -> bool {
-        self.signal.load(Ordering::Relaxed)
+        self.cancellation_token.is_cancelled()
     }
 
     /// Sends a WebSocket message with retry logic.
@@ -280,10 +283,13 @@ impl BybitWsFeedHandler {
         })?;
         let (endpoint, _) = order_operation(command.op);
 
-        self.rate_limiter
-            .acquire_ws_order(endpoint, command.category, command.weight)
-            .await
-            .map_err(|e| OrderSendFailure::NotSent(BybitWsError::ClientError(e)))?;
+        tokio::select! {
+            biased;
+            () = self.cancellation_token.cancelled() => return Ok(false),
+            result = self.rate_limiter.acquire_ws_order(endpoint, command.category, command.weight) => {
+                result.map_err(|e| OrderSendFailure::NotSent(BybitWsError::ClientError(e)))?;
+            }
+        }
 
         if !self.auth_tracker.is_authenticated() {
             return Ok(false);
@@ -305,20 +311,45 @@ impl BybitWsFeedHandler {
         };
         let payload = serde_json::to_string(&request)
             .map_err(|e| OrderSendFailure::NotSent(BybitWsError::Json(e.to_string())))?;
-        self.pending_rates.insert(
-            command.req_id.clone(),
+
+        self.write_order(
+            &command.req_id,
             PendingRate {
                 endpoint,
                 category: command.category,
             },
-        );
+            client.send_text_on_connection(payload, None, connection_epoch),
+        )
+        .await
+    }
 
-        match client
-            .send_text_on_connection(payload, None, connection_epoch)
-            .await
-        {
+    async fn write_order(
+        &self,
+        req_id: &str,
+        rate: PendingRate,
+        write: impl Future<Output = Result<(), SendError>>,
+    ) -> Result<bool, OrderSendFailure> {
+        let result = tokio::select! {
+            biased;
+            () = self.cancellation_token.cancelled() => {
+                if self.pending_rates.contains_key(req_id) {
+                    return Err(OrderSendFailure::Ambiguous(BybitWsError::ClientError(
+                        "WebSocket handler stopped during write".to_string(),
+                    )));
+                }
+                return Err(OrderSendFailure::NotSent(BybitWsError::ClientError(
+                    "WebSocket handler stopped before write".to_string(),
+                )));
+            }
+            result = async {
+                self.pending_rates.insert(req_id.to_string(), rate);
+                write.await
+            } => result,
+        };
+
+        match result {
             Ok(()) => Ok(true),
-            Err(e) => self.classify_order_send_error(&command.req_id, e),
+            Err(e) => self.classify_order_send_error(req_id, e),
         }
     }
 
@@ -354,19 +385,29 @@ impl BybitWsFeedHandler {
 
     pub(super) async fn next(&mut self) -> Option<BybitWsMessage> {
         loop {
-            if self.auth_tracker.is_authenticated()
-                && let Some(command) = self.pending_orders.pop_front()
+            if !self.is_stopped()
+                && self.auth_tracker.is_authenticated()
+                && let Some(command) = self.pending_orders.front()
             {
-                let req_id = command.req_id.clone();
-                match self.send_order(&command).await {
-                    Ok(true) => {}
-                    Ok(false) => self.pending_orders.push_front(command),
+                let message = match self.send_order(command).await {
+                    Ok(true) => None,
+                    Ok(false) => continue,
                     Err(OrderSendFailure::NotSent(error)) => {
-                        return Some(order_not_sent_message(&command, &error));
+                        Some(order_not_sent_message(command, &error))
                     }
                     Err(OrderSendFailure::Ambiguous(error)) => {
-                        log::warn!("Ambiguous order send failure: req_id={req_id}, error={error}");
+                        log::warn!(
+                            "Ambiguous order send failure: req_id={}, error={error}",
+                            command.req_id
+                        );
+                        None
                     }
+                };
+
+                self.pending_orders.pop_front();
+
+                if message.is_some() {
+                    return message;
                 }
                 continue;
             }
@@ -431,19 +472,7 @@ impl BybitWsFeedHandler {
                             let _ = completion.send(result);
                         }
                         HandlerCommand::SendOrder { command } => {
-                            let req_id = command.req_id.clone();
-                            match self.send_order(&command).await {
-                                Ok(true) => {}
-                                Ok(false) => self.pending_orders.push_back(command),
-                                Err(OrderSendFailure::NotSent(error)) => {
-                                    return Some(order_not_sent_message(&command, &error));
-                                }
-                                Err(OrderSendFailure::Ambiguous(error)) => {
-                                    log::warn!(
-                                        "Ambiguous order send failure: req_id={req_id}, error={error}"
-                                    );
-                                }
-                            }
+                            self.pending_orders.push_back(command);
                         }
                         HandlerCommand::SendOrders { commands } => {
                             self.pending_orders.extend(commands);
@@ -464,7 +493,7 @@ impl BybitWsFeedHandler {
                 }
 
                 () = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
-                    if self.signal.load(Ordering::Relaxed) {
+                    if self.is_stopped() {
                         log::debug!("Stop signal received during idle period");
                         return None;
                     }
@@ -495,7 +524,7 @@ impl BybitWsFeedHandler {
                         None => continue,
                     };
 
-                    if self.signal.load(Ordering::Relaxed) {
+                    if self.is_stopped() {
                         log::debug!("Stop signal received");
                         return None;
                     }
@@ -513,11 +542,8 @@ impl BybitWsFeedHandler {
                                 self.auth_tracker.succeed();
                                 log::debug!("WebSocket authenticated");
                             } else {
-                                let error_msg = auth_response
-                                    .ret_msg
-                                    .as_deref()
-                                    .unwrap_or("Authentication rejected");
-                                self.auth_tracker.fail(error_msg);
+                                let error_msg = auth_failure_text(auth_response.ret_msg.as_deref());
+                                self.auth_tracker.fail(error_msg.as_str());
                                 log::error!("WebSocket authentication failed: error={error_msg}");
                             }
                             return Some(BybitWsMessage::Auth(auth_response));
@@ -530,12 +556,13 @@ impl BybitWsFeedHandler {
                             // A rejected authentication also arrives as ErrorResponse.
                             if resp.op == Some(BybitWsOperation::Auth) {
                                 self.auth_deadline = None;
-                                let error_msg = resp
-                                    .ret_msg
-                                    .as_deref()
-                                    .unwrap_or("Authentication rejected");
-                                self.auth_tracker.fail(error_msg);
+                                let error_msg = auth_failure_text(resp.ret_msg.as_deref());
+                                self.auth_tracker.fail(error_msg.as_str());
                                 log::error!("WebSocket authentication failed: error={error_msg}");
+                                let mut sanitized = resp.clone();
+                                sanitized.ret_msg = Some(error_msg);
+                                let error = BybitWebSocketError::from_response(&sanitized);
+                                return Some(BybitWsMessage::Error(error));
                             }
 
                             if let Some(op) = &resp.op {
@@ -595,7 +622,10 @@ impl BybitWsFeedHandler {
                             return Some(BybitWsMessage::Reconnected);
                         }
                         BybitWsFrame::Unknown(value) => {
-                            log::debug!("Unknown WebSocket frame: {value}");
+                            log::debug!(
+                                "Unknown WebSocket frame: {}",
+                                unknown_frame_summary(&value)
+                            );
                         }
                     }
                 }
@@ -738,12 +768,12 @@ impl BybitWsFeedHandler {
                     return None;
                 }
 
-                log::trace!("Raw websocket message: {text}");
+                log::trace!("Raw websocket message: {} bytes", text.len());
 
                 let value: serde_json::Value = match serde_json::from_str(&text) {
                     Ok(v) => v,
                     Err(e) => {
-                        log::error!("Failed to parse WebSocket message: {e}: {text}");
+                        log::error!("{}", malformed_frame_message(&e, &text));
                         return None;
                     }
                 };
@@ -760,7 +790,6 @@ impl BybitWsFeedHandler {
             }
             Message::Binary(msg) => {
                 log::debug!("Raw binary frame ({} bytes)", msg.len());
-                log::trace!("Raw binary: {msg:?}");
                 None
             }
             Message::Close(_) => {
@@ -768,6 +797,29 @@ impl BybitWsFeedHandler {
                 None
             }
             _ => None,
+        }
+    }
+}
+
+impl Drop for BybitWsFeedHandler {
+    fn drop(&mut self) {
+        self.cmd_rx.close();
+
+        while let Ok(command) = self.cmd_rx.try_recv() {
+            match command {
+                HandlerCommand::SendOrder { command } => self.pending_orders.push_back(command),
+                HandlerCommand::SendOrders { commands } => self.pending_orders.extend(commands),
+                _ => {}
+            }
+        }
+
+        let error = BybitWsError::ClientError("WebSocket handler stopped before write".to_string());
+
+        for command in &self.pending_orders {
+            // Cancellation during the transport write leaves the result ambiguous.
+            if !self.pending_rates.contains_key(&command.req_id) {
+                let _ = self.out_tx.send(order_not_sent_message(command, &error));
+            }
         }
     }
 }
@@ -796,6 +848,338 @@ fn is_already_subscribed_error(error_msg: &str) -> bool {
         .contains("already subscribed")
 }
 
+fn auth_failure_text(ret_msg: Option<&str>) -> String {
+    ret_msg
+        .map(sanitized_log_text)
+        .filter(|message| !message.is_empty())
+        .unwrap_or_else(|| "Authentication rejected".to_string())
+}
+
+fn malformed_frame_message(error: &serde_json::Error, text: &str) -> String {
+    let len = text.len();
+    if frame_carries_auth(text) {
+        return format!("Failed to parse WebSocket authentication message: {error} ({len} bytes)");
+    }
+
+    match sanitized_excerpt(text) {
+        Some(excerpt) => format!("Failed to parse WebSocket message: {error}: {excerpt}"),
+        None => format!("Failed to parse WebSocket message: {error} ({len} bytes)"),
+    }
+}
+
+fn unknown_frame_summary(value: &serde_json::Value) -> String {
+    let Some(object) = value.as_object() else {
+        return "non-object".to_string();
+    };
+
+    let mut keys = Vec::new();
+
+    for key in object.keys() {
+        if key.len() >= 16 {
+            keys.push(REDACTED.to_string());
+        } else {
+            keys.push(key.clone());
+        }
+    }
+
+    keys.sort();
+    format!("keys={keys:?}")
+}
+
+fn frame_carries_auth(text: &str) -> bool {
+    let mut scan = AuthScan::default();
+    for ch in text.chars() {
+        scan.push(ch);
+    }
+
+    scan.finish()
+}
+
+#[derive(Default)]
+struct AuthScan {
+    depth: i32,
+    in_string: bool,
+    escape: bool,
+    expect_key: bool,
+    collecting_key: bool,
+    collecting_op: bool,
+    last_key_is_op: bool,
+    buffer: String,
+    last_op: Option<String>,
+    incomplete_op: Option<String>,
+}
+
+impl AuthScan {
+    fn push(&mut self, ch: char) {
+        if self.in_string {
+            self.push_string(ch);
+            return;
+        }
+
+        self.push_structural(ch);
+    }
+
+    fn push_string(&mut self, ch: char) {
+        if self.escape {
+            self.escape = false;
+
+            if self.collecting_key || self.collecting_op {
+                self.buffer.push(ch);
+            }
+
+            return;
+        }
+
+        if ch == '\\' {
+            self.escape = true;
+            return;
+        }
+
+        if ch == '"' {
+            self.close_string();
+            return;
+        }
+
+        if self.collecting_key || self.collecting_op {
+            self.buffer.push(ch);
+        }
+    }
+
+    fn close_string(&mut self) {
+        self.in_string = false;
+
+        if self.collecting_op {
+            self.last_op = Some(std::mem::take(&mut self.buffer));
+            self.incomplete_op = None;
+            self.collecting_op = false;
+            return;
+        }
+
+        if self.collecting_key {
+            self.last_key_is_op = self.buffer.eq_ignore_ascii_case("op");
+            self.buffer.clear();
+            self.collecting_key = false;
+            return;
+        }
+
+        self.buffer.clear();
+    }
+
+    fn push_structural(&mut self, ch: char) {
+        match ch {
+            '"' => self.open_string(),
+            '{' => self.open_container(true),
+            '[' => self.open_container(false),
+            '}' | ']' => self.close_container(),
+            ',' if self.depth == 1 => {
+                self.expect_key = true;
+                self.last_key_is_op = false;
+            }
+            _ => {}
+        }
+    }
+
+    fn open_string(&mut self) {
+        self.in_string = true;
+        self.buffer.clear();
+
+        if self.depth == 1 && self.expect_key {
+            self.collecting_key = true;
+            self.expect_key = false;
+            return;
+        }
+
+        if self.depth == 1 && self.last_key_is_op {
+            self.collecting_op = true;
+            self.last_key_is_op = false;
+        }
+    }
+
+    fn open_container(&mut self, object: bool) {
+        self.depth += 1;
+
+        if object && self.depth == 1 {
+            self.expect_key = true;
+        }
+
+        self.last_key_is_op = false;
+    }
+
+    fn close_container(&mut self) {
+        self.depth -= 1;
+        self.expect_key = false;
+        self.last_key_is_op = false;
+    }
+
+    fn finish(mut self) -> bool {
+        if self.collecting_op {
+            self.incomplete_op = Some(self.buffer);
+        }
+
+        self.last_op
+            .is_some_and(|op| op.eq_ignore_ascii_case("auth"))
+            || self
+                .incomplete_op
+                .is_some_and(|op| "auth".starts_with(&op.to_ascii_lowercase()))
+    }
+}
+
+fn sanitized_excerpt(text: &str) -> Option<String> {
+    let mut excerpt = ExcerptScan::default();
+    for ch in text.chars() {
+        excerpt.push(ch);
+    }
+
+    excerpt.finish()
+}
+
+#[derive(Default)]
+struct ExcerptScan {
+    output: String,
+    unquoted: String,
+    in_string: bool,
+    escape: bool,
+    unsafe_unquoted: bool,
+}
+
+impl ExcerptScan {
+    fn push(&mut self, ch: char) {
+        if self.in_string {
+            self.push_string(ch);
+            return;
+        }
+
+        self.push_outside(ch);
+    }
+
+    fn push_string(&mut self, ch: char) {
+        if self.escape {
+            self.escape = false;
+            return;
+        }
+
+        if ch == '\\' {
+            self.escape = true;
+            return;
+        }
+
+        if ch == '"' {
+            self.in_string = false;
+            self.output.push('"');
+        }
+    }
+
+    fn push_outside(&mut self, ch: char) {
+        if ch == '"' {
+            self.flush_unquoted();
+            self.in_string = true;
+            self.output.push('"');
+            return;
+        }
+
+        if is_log_control(ch) {
+            self.flush_unquoted();
+            self.output.push('?');
+            return;
+        }
+
+        if ch.is_ascii_alphanumeric() {
+            self.unquoted.push(ch);
+            return;
+        }
+
+        self.flush_unquoted();
+        self.output.push(ch);
+    }
+
+    fn flush_unquoted(&mut self) {
+        flush_unquoted_token(
+            &mut self.output,
+            &mut self.unquoted,
+            &mut self.unsafe_unquoted,
+        );
+    }
+
+    fn finish(mut self) -> Option<String> {
+        if self.in_string {
+            self.output.push('"');
+        }
+
+        self.flush_unquoted();
+
+        if self.unsafe_unquoted {
+            return None;
+        }
+
+        let mut excerpt: String = self.output.chars().take(96).collect();
+        if self.output.chars().count() > 96 {
+            excerpt.push_str("...");
+        }
+
+        Some(excerpt)
+    }
+}
+
+fn flush_unquoted_token(output: &mut String, token: &mut String, unsafe_unquoted: &mut bool) {
+    if !token.is_empty() {
+        *unsafe_unquoted = true;
+    }
+
+    output.push_str(token);
+    token.clear();
+}
+
+fn sanitized_log_text(text: &str) -> String {
+    let mut output = String::new();
+    let mut token = String::new();
+
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() {
+            token.push(ch);
+            continue;
+        }
+
+        flush_redacted_token(&mut output, &mut token);
+        if is_log_control(ch) {
+            output.push('?');
+        } else {
+            output.push(ch);
+        }
+    }
+
+    flush_redacted_token(&mut output, &mut token);
+    let mut bounded: String = output.chars().take(80).collect();
+    if output.chars().count() > 80 {
+        bounded.push_str("...");
+    }
+
+    bounded
+}
+
+fn flush_redacted_token(output: &mut String, token: &mut String) {
+    if token.len() >= 12 {
+        output.push_str(REDACTED);
+    } else {
+        output.push_str(token);
+    }
+
+    token.clear();
+}
+
+fn is_log_control(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{200B}'..='\u{200D}'
+                | '\u{2060}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{FEFF}'
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use futures_util::{SinkExt, StreamExt};
@@ -807,20 +1191,24 @@ mod tests {
 
     use super::*;
     use crate::common::{
-        consts::BYBIT_WS_TOPIC_DELIMITER, rate_limit::BybitRateLimiter, testing::load_test_json,
+        consts::BYBIT_WS_TOPIC_DELIMITER,
+        enums::{BybitCancelType, BybitOrderStatus},
+        rate_limit::BybitRateLimiter,
+        testing::load_test_json,
     };
 
     fn create_test_handler() -> BybitWsFeedHandler {
-        let signal = Arc::new(AtomicBool::new(false));
+        let cancellation_token = CancellationToken::new();
         let (_cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let (_raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
         let auth_tracker = AuthTracker::new();
         let subscriptions = SubscriptionState::new(BYBIT_WS_TOPIC_DELIMITER);
 
         BybitWsFeedHandler::new(
-            signal,
+            cancellation_token,
             cmd_rx,
             raw_rx,
+            tokio::sync::mpsc::unbounded_channel().0,
             auth_tracker,
             Duration::from_secs(5),
             subscriptions,
@@ -1273,6 +1661,48 @@ mod tests {
     }
 
     #[rstest]
+    #[case(
+        r#"{"op":"auth","args":["SECRETKEY12345678","signature-secret"]}"#,
+        true
+    )]
+    #[case(
+        r#"{"note":"\"op\":\"subscribe\"","op":"auth","args":["SECRETKEY12345678"]}"#,
+        true
+    )]
+    #[case(r#"{"op":"subscribe","op":"AUTH","args":["SECRETKEY12345678"]}"#, true)]
+    #[case(r#"{"args":["SECRETKEY12345678"],"op":"au"#, true)]
+    #[case(r#"{"topic":"publicTrade.BTCUSDT","data":{"p":"1"}}"#, false)]
+    fn frame_auth_classification_uses_last_top_level_op(#[case] text: &str, #[case] auth: bool) {
+        assert_eq!(frame_carries_auth(text), auth, "{text}");
+    }
+
+    #[rstest]
+    fn malformed_auth_frame_log_omits_payload() {
+        let text = r#"{"args":["SECRETKEY12345678","signature-secret"],"op":"au"#;
+        let error = serde_json::from_str::<serde_json::Value>(text).unwrap_err();
+        let message = malformed_frame_message(&error, text);
+
+        assert!(message.contains("authentication message"), "{message}");
+        assert!(!message.contains("SECRETKEY12345678"), "{message}");
+        assert!(!message.contains("signature-secret"), "{message}");
+    }
+
+    #[rstest]
+    fn malformed_non_auth_frame_uses_bounded_excerpt_without_string_contents() {
+        let text = format!(
+            "{{\"topic\":\"publicTrade.BTCUSDT\",\"note\":\"{}\"}}",
+            "x".repeat(200)
+        );
+        let error =
+            serde_json::from_str::<serde_json::Value>(&format!("{text} trailing")).unwrap_err();
+        let message = malformed_frame_message(&error, &text);
+
+        assert!(message.contains('{'), "{message}");
+        assert!(!message.contains(&"x".repeat(12)), "{message}");
+        assert!(message.chars().count() < 220, "{message}");
+    }
+
+    #[rstest]
     fn test_authenticate_command_debug_redacts_payload() {
         let payload = "authentication-secret";
         let command = HandlerCommand::Authenticate {
@@ -1321,6 +1751,123 @@ mod tests {
 
         assert_eq!(request_id, "not-sent-request");
         assert_eq!(reason, "Client error: No active WebSocket client");
+    }
+
+    #[rstest]
+    #[case::during_write(false)]
+    #[case::waiting_for_quota(true)]
+    #[tokio::test]
+    async fn handler_exit_reports_only_unwritten_batch_requests(
+        #[case] consume_write: bool,
+        #[values(false, true)] shutdown: bool,
+    ) {
+        let (mut handler, cmd_tx, mut requests) = connect_book_handler().await;
+        let (out_tx, mut messages) = tokio::sync::mpsc::unbounded_channel();
+        handler.out_tx = out_tx;
+        handler.auth_tracker.succeed();
+        handler.rate_limiter = BybitRateLimiter::for_websocket(
+            "wss://bybit-interrupted-batch.invalid",
+            Some(&format!("batch-{consume_write}-{shutdown}")),
+            None,
+        );
+
+        let batch = |id: &str| BybitWsOrderCommand {
+            req_id: id.to_string(),
+            op: BybitWsOrderRequestOp::CreateBatch,
+            category: BybitProductType::Linear,
+            weight: 1,
+            referer: None,
+            args: vec![serde_json::json!({"category": "linear"})],
+        };
+
+        cmd_tx
+            .send(HandlerCommand::SendOrders {
+                commands: vec![
+                    batch("written"),
+                    batch("waiting-for-quota"),
+                    batch("queued"),
+                ],
+            })
+            .unwrap();
+
+        let limiter = handler.rate_limiter.clone();
+        let cancel = handler.cancellation_token.clone();
+        let mut next = Box::pin(handler.next());
+        assert!(futures_util::poll!(&mut next).is_pending());
+        assert_eq!(next_request(&mut requests).await["reqId"], "written");
+
+        if consume_write {
+            limiter.observe_account(
+                "/v5/order/create-batch",
+                Some(BybitProductType::Linear),
+                10,
+                0,
+                Some(jiff::Timestamp::now().as_millisecond() + 60_000),
+            );
+            assert!(futures_util::poll!(&mut next).is_pending());
+        }
+
+        cmd_tx
+            .send(HandlerCommand::SendOrder {
+                command: batch("in-channel"),
+            })
+            .unwrap();
+
+        if shutdown {
+            cancel.cancel();
+            assert!(
+                tokio::time::timeout(Duration::from_secs(5), &mut next)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        drop(next);
+        drop(handler);
+
+        let mut rejected = Vec::new();
+
+        while let Some(message) = messages.recv().await {
+            let BybitWsMessage::OrderNotSent { request_id, reason } = message else {
+                panic!("Unexpected message {message:?}");
+            };
+
+            assert_eq!(
+                reason,
+                "Client error: WebSocket handler stopped before write"
+            );
+            rejected.push(request_id);
+        }
+
+        assert_eq!(rejected, ["waiting-for-quota", "queued", "in-channel"]);
+    }
+
+    #[tokio::test]
+    async fn shutdown_before_first_write_poll_reports_not_sent() {
+        let handler = create_test_handler();
+        let req_id = "unwritten";
+
+        let write = handler.write_order(
+            req_id,
+            PendingRate {
+                endpoint: "/v5/order/create",
+                category: BybitProductType::Linear,
+            },
+            async { panic!("Polled transport after shutdown") },
+        );
+
+        handler.cancellation_token.cancel();
+
+        let Err(OrderSendFailure::NotSent(error)) = write.await else {
+            panic!("Expected a definitive unwritten result");
+        };
+
+        assert_eq!(
+            error.to_string(),
+            "Client error: WebSocket handler stopped before write"
+        );
+        assert!(!handler.pending_rates.contains_key(req_id));
     }
 
     #[rstest]
@@ -1564,6 +2111,28 @@ mod tests {
     }
 
     #[rstest]
+    fn test_parse_frame_account_order_option_without_tp_sl_limit_prices() {
+        let frame = parse_bybit_ws_frame(load_value("ws_account_order_option.json"));
+
+        let BybitWsFrame::AccountOrder(message) = frame else {
+            panic!("Expected AccountOrder, was {frame:?}");
+        };
+
+        let [order] = message.data.as_slice() else {
+            panic!("Expected one order, found {}", message.data.len());
+        };
+
+        assert_eq!(order.category, BybitProductType::Option);
+        assert_eq!(order.order_id, Ustr::from("option-order-1"));
+        assert_eq!(order.order_link_id, Ustr::from("client-1"));
+        assert_eq!(order.order_status, BybitOrderStatus::Canceled);
+        assert_eq!(order.cancel_type, BybitCancelType::CancelByUser);
+        assert_eq!(order.cum_exec_qty, "0");
+        assert_eq!(order.tp_limit_price, "");
+        assert_eq!(order.sl_limit_price, "");
+    }
+
+    #[rstest]
     fn test_parse_frame_account_execution() {
         let value = load_value("ws_account_execution.json");
         let frame = parse_bybit_ws_frame(value);
@@ -1682,13 +2251,15 @@ mod tests {
             handler
                 .subscriptions
                 .pending_subscribe_topics()
-                .contains(&"publicTrade.BTCUSDT".to_string())
+                .iter()
+                .any(|i| i == "publicTrade.BTCUSDT")
         );
         assert!(
             !handler
                 .subscriptions
                 .pending_subscribe_topics()
-                .contains(&"orderbook.50.BTCUSDT".to_string())
+                .iter()
+                .any(|i| i == "orderbook.50.BTCUSDT")
         );
     }
 
@@ -1711,8 +2282,8 @@ mod tests {
         // Orderbook should be marked as failed (back to pending for retry)
         // Trade should remain pending (unaffected)
         let pending = handler.subscriptions.pending_subscribe_topics();
-        assert!(pending.contains(&"orderbook.50.BTCUSDT".to_string()));
-        assert!(pending.contains(&"publicTrade.BTCUSDT".to_string()));
+        assert!(pending.iter().any(|i| i == "orderbook.50.BTCUSDT"));
+        assert!(pending.iter().any(|i| i == "publicTrade.BTCUSDT"));
     }
 
     #[rstest]
@@ -1736,7 +2307,7 @@ mod tests {
 
         // Topic should still be in pending (mark_failure moves confirmed -> pending)
         let pending = handler.subscriptions.pending_subscribe_topics();
-        assert!(pending.contains(&"invalid.topic.BTCUSDT".to_string()));
+        assert!(pending.iter().any(|i| i == "invalid.topic.BTCUSDT"));
     }
 
     #[rstest]
@@ -1757,7 +2328,7 @@ mod tests {
         handler.handle_subscription_error(&resp);
 
         let pending = handler.subscriptions.pending_subscribe_topics();
-        assert!(!pending.contains(&"tickers.ETHUSDT".to_string()));
+        assert!(!pending.iter().any(|i| i == "tickers.ETHUSDT"));
         let symbols = handler.subscriptions.confirmed();
         let entry = symbols
             .get(&Ustr::from("tickers"))

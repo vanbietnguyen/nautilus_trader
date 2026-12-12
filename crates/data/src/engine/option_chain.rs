@@ -15,6 +15,7 @@
 
 use indexmap::IndexMap;
 use nautilus_core::correctness::check_valid_string_utf8;
+use nautilus_model::enums::GreeksConvention;
 
 use super::{
     AHashSet, ClientId, DataEngine, Debug, DeferredCommand, DurationNanos, Instrument,
@@ -145,7 +146,7 @@ impl DataEngine {
         }
     }
 
-    pub(super) fn update_option_chains(&mut self, instrument: &InstrumentAny) {
+    pub(super) fn update_option_chains(&mut self, instrument: &InstrumentAny, is_live: bool) {
         if self
             .option_chain_instruments_expired
             .contains(&instrument.id())
@@ -172,13 +173,14 @@ impl DataEngine {
         let clock = Rc::clone(&self.clock);
 
         for manager in managers.into_values() {
-            let client_id = manager.borrow().client_id();
-            let client = client_id.and_then(|client_id| self.clients.get_mut(&client_id));
+            let mut manager = manager.borrow_mut();
+            if !is_live && manager.is_delta() {
+                continue;
+            }
 
-            if manager
-                .borrow_mut()
-                .add_instrument(instrument.id(), strike, kind, client, &clock)
-            {
+            let client_id = manager.client_id();
+            let client = client_id.and_then(|client_id| self.clients.get_mut(&client_id));
+            if manager.add_instrument(instrument.id(), strike, kind, client, &clock) {
                 self.option_chain_instrument_index
                     .insert(instrument.id(), series_id);
             }
@@ -286,8 +288,6 @@ impl DataEngine {
         {
             self.cancel_pending_option_chain_requests(Some(series_id), None);
         }
-
-        self.drain_deferred_commands();
     }
 
     /// Drains deferred subscribe/unsubscribe commands pushed by option chain
@@ -295,21 +295,24 @@ impl DataEngine {
     /// data client.
     pub(super) fn drain_deferred_commands(&mut self) {
         // Loop because expire_series pushes Unsubscribe commands; converges in <= 3 iterations
-        loop {
-            let commands: VecDeque<DeferredCommand> =
+        while !self.deferred_cmd_queue.borrow().is_empty() {
+            let mut commands: VecDeque<DeferredCommand> =
                 std::mem::take(&mut *self.deferred_cmd_queue.borrow_mut());
 
-            if commands.is_empty() {
-                break;
+            if commands
+                .iter()
+                .any(|command| matches!(command, DeferredCommand::ExpireSeries(_)))
+            {
+                // Series retirement supersedes contract refreshes queued by other handlers
+                commands
+                    .make_contiguous()
+                    .sort_by_key(|command| !matches!(command, DeferredCommand::ExpireSeries(_)));
             }
 
             for cmd in commands {
                 match cmd {
                     DeferredCommand::Subscribe(sub) => {
-                        let client = self.get_client(sub.client_id(), sub.venue());
-                        if let Some(client) = client {
-                            client.execute_subscribe_intent(sub);
-                        }
+                        self.subscribe_option_chain_feed(sub);
                     }
                     DeferredCommand::Unsubscribe(unsub) => {
                         self.unsubscribe_option_chain_feed(&unsub);
@@ -325,11 +328,25 @@ impl DataEngine {
         }
     }
 
+    fn subscribe_option_chain_feed(&mut self, command: SubscribeCommand) {
+        let retired = command.instrument_ids().is_some_and(|ids| {
+            ids.iter()
+                .any(|id| self.option_chain_instruments_expired.contains(id))
+        });
+
+        let Some(client) = self.get_client(command.client_id(), command.venue()) else {
+            return;
+        };
+
+        if retired {
+            // Match the release already queued by teardown without subscribing on the wire
+            client.retain_intent(&command);
+        } else {
+            client.execute_subscribe_intent(command);
+        }
+    }
+
     /// Proactively expires all instruments for a series and tears down the manager.
-    ///
-    /// `handle_instrument_expired` removes each instrument from the aggregator and pushes
-    /// deferred unsubscribe commands. `teardown` then cancels the snapshot timer and clears
-    /// the handler lists (the aggregator is already empty at that point).
     fn expire_series(&mut self, series_id: OptionSeriesId) {
         self.cancel_pending_option_chain_requests(Some(series_id), None);
         let mut owners: Vec<_> = self
@@ -351,20 +368,25 @@ impl DataEngine {
             .retain(|_, series| *series != series_id);
 
         for manager in managers.into_values() {
-            let instrument_ids = manager.borrow().all_instrument_ids();
+            let mut manager = manager.borrow_mut();
             self.option_chain_instruments_expired
-                .extend(instrument_ids.iter().copied());
-            for id in instrument_ids {
-                manager.borrow_mut().handle_instrument_expired(&id);
-            }
+                .extend(manager.all_instrument_ids());
 
-            manager.borrow_mut().teardown(&self.clock);
+            let commands = manager.unsubscribe_commands();
+            manager.teardown(&self.clock);
+            self.deferred_cmd_queue
+                .borrow_mut()
+                .extend(commands.into_iter().map(DeferredCommand::Unsubscribe));
         }
 
         log::info!("Proactively torn down expired option chain {series_id}");
     }
 
-    pub(super) fn subscribe_option_chain(&mut self, cmd: &SubscribeOptionChain) {
+    pub(super) fn subscribe_option_chain(
+        &mut self,
+        cmd: &SubscribeOptionChain,
+        greeks_convention: GreeksConvention,
+    ) {
         if !cmd.series_id.is_derived() {
             log::error!(
                 "Cannot subscribe option chain {}: explicit reference instruments are unsupported",
@@ -436,6 +458,7 @@ impl DataEngine {
                 PendingOptionChainRequest {
                     command,
                     deadline_ns,
+                    greeks_convention,
                 },
             );
 
@@ -459,7 +482,7 @@ impl DataEngine {
             return;
         }
 
-        let _ = self.create_option_chain_manager(cmd, None);
+        let _ = self.create_option_chain_manager(cmd, None, greeks_convention);
     }
 
     fn option_chain_expired(&self, series_id: OptionSeriesId) -> bool {
@@ -598,6 +621,7 @@ impl DataEngine {
         &mut self,
         cmd: &SubscribeOptionChain,
         initial_atm_price: Option<Price>,
+        greeks_convention: GreeksConvention,
     ) -> Option<Rc<RefCell<OptionChainManager>>> {
         let series_id = cmd.series_id;
         if self.option_chain_expired(series_id) {
@@ -640,6 +664,7 @@ impl DataEngine {
                 priority,
                 client,
                 initial_atm_price,
+                greeks_convention,
                 deferred_cmd_queue,
                 slot,
             )
@@ -665,7 +690,8 @@ impl DataEngine {
         let series_id = cmd.series_id;
         let owner_id = cmd.owner_id();
 
-        let Some(manager) = self.create_option_chain_manager(&cmd, None) else {
+        let Some(manager) = self.create_option_chain_manager(&cmd, None, pending.greeks_convention)
+        else {
             return;
         };
 
@@ -678,6 +704,7 @@ impl DataEngine {
         };
 
         let slot = manager.borrow().slot();
+        let greeks_feed_params = manager.borrow().greeks_feed_params().cloned();
         let ownership_handler = TypedHandler::from_with_id(
             format!("OptionChainBootstrap({series_id},{slot})"),
             |_: &OptionGreeks| {},
@@ -695,7 +722,7 @@ impl DataEngine {
                 instrument_id,
                 client_id,
                 venue: series_id.venue,
-                params: cmd.params.clone(),
+                params: greeks_feed_params.clone(),
                 ownership_handler,
             },
         );
@@ -714,7 +741,7 @@ impl DataEngine {
             UUID4::new(),
             ts_init,
             None,
-            cmd.params.clone(),
+            greeks_feed_params,
         ));
 
         if let Some(client) = self.get_client(Some(&client_id), Some(&series_id.venue)) {
@@ -993,7 +1020,11 @@ impl DataEngine {
         }
 
         if resp.price.is_some() {
-            let _ = self.create_option_chain_manager(&pending.command, resp.price);
+            let _ = self.create_option_chain_manager(
+                &pending.command,
+                resp.price,
+                pending.greeks_convention,
+            );
         } else {
             self.create_option_chain_manager_with_greeks_bootstrap(pending);
         }
@@ -1025,6 +1056,7 @@ impl OptionChainBootstrapper {
 pub(super) struct PendingOptionChainRequest {
     command: SubscribeOptionChain,
     deadline_ns: UnixNanos,
+    greeks_convention: GreeksConvention,
 }
 
 #[derive(Debug)]
@@ -1121,7 +1153,7 @@ mod tests {
             Venue::from("DERIBIT"),
             Ustr::from("BTC"),
             Ustr::from("BTC"),
-            UnixNanos::from(1_704_067_200_000_000_000u64),
+            UnixNanos::from(1_704_067_200_000_000_000_u64),
         );
         let instrument_id = InstrumentId::from("BTC-20240101-50000-C.DERIBIT");
         let request_id = UUID4::new();
@@ -1155,6 +1187,7 @@ mod tests {
             PendingOptionChainRequest {
                 command,
                 deadline_ns: UnixNanos::default(),
+                greeks_convention: GreeksConvention::BlackScholes,
             },
         );
 

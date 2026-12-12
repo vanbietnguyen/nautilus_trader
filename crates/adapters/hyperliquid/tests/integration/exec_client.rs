@@ -25,7 +25,7 @@ use std::{
     path::PathBuf,
     rc::Rc,
     sync::{
-        Arc,
+        Arc, Once,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -58,7 +58,7 @@ use nautilus_common::{
     },
     testing::wait_until_async,
 };
-use nautilus_core::{Params, UUID4, UnixNanos, time::get_atomic_clock_realtime};
+use nautilus_core::{DurationNanos, Params, UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_execution::engine::ExecutionEngine;
 use nautilus_hyperliquid::{
     HyperliquidHttpClient, HyperliquidWebSocketClient,
@@ -88,14 +88,16 @@ use nautilus_model::{
     },
     events::{
         AccountState, OrderAccepted, OrderEventAny, OrderEventType, OrderFilled, OrderInitialized,
-        OrderSubmitted, OrderUpdated,
+        OrderPendingCancel, OrderSubmitted, OrderUpdated,
     },
     identifiers::{
         AccountId, ClientOrderId, InstrumentId, OrderListId, StrategyId, Symbol, TradeId, TraderId,
         VenueOrderId,
     },
     instruments::{CryptoPerpetual, CurrencyPair, InstrumentAny},
-    orders::{LimitOrder, MarketOrder, Order, OrderAny, OrderList, StopMarketOrder},
+    orders::{
+        LimitOrder, MarketOrder, Order, OrderAny, OrderList, OrderTestBuilder, StopMarketOrder,
+    },
     reports::{FillReport, OrderStatusReport},
     types::{AccountBalance, Currency, MarginBalance, Money, Price, Quantity},
 };
@@ -103,6 +105,7 @@ use nautilus_network::{
     http::{HttpClient, Method},
     websocket::TransportBackend,
 };
+use parking_lot::Mutex;
 use rstest::rstest;
 use rust_decimal_macros::dec;
 use serde_json::{Value, json};
@@ -113,6 +116,7 @@ struct TestServerState {
     command_response_override: Arc<tokio::sync::Mutex<Option<Value>>>,
     exchange_request_count: Arc<tokio::sync::Mutex<usize>>,
     info_requests: Arc<tokio::sync::Mutex<Vec<Value>>>,
+    reject_info_requests: Arc<std::sync::atomic::AtomicBool>,
     ws_connections: Arc<AtomicUsize>,
     reject_ws_connections: Arc<std::sync::atomic::AtomicBool>,
     ws_subscriptions: Arc<tokio::sync::Mutex<Vec<Value>>>,
@@ -173,6 +177,7 @@ struct TestServerState {
     pause_next_exchange: Arc<std::sync::atomic::AtomicBool>,
     pause_release: Arc<tokio::sync::Notify>,
     pause_next_info: Arc<std::sync::atomic::AtomicBool>,
+    pause_next_order_status: Arc<std::sync::atomic::AtomicBool>,
     pause_next_user_fills: Arc<std::sync::atomic::AtomicBool>,
     info_started: Arc<tokio::sync::Notify>,
     info_release: Arc<tokio::sync::Notify>,
@@ -190,6 +195,7 @@ impl Default for TestServerState {
             command_response_override: Arc::new(tokio::sync::Mutex::new(None)),
             exchange_request_count: Arc::new(tokio::sync::Mutex::new(0)),
             info_requests: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            reject_info_requests: Arc::default(),
             ws_connections: Arc::new(AtomicUsize::new(0)),
             reject_ws_connections: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             ws_subscriptions: Arc::new(tokio::sync::Mutex::new(Vec::new())),
@@ -222,6 +228,7 @@ impl Default for TestServerState {
             pause_next_exchange: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pause_release: Arc::new(tokio::sync::Notify::new()),
             pause_next_info: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            pause_next_order_status: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pause_next_user_fills: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             info_started: Arc::new(tokio::sync::Notify::new()),
             info_release: Arc::new(tokio::sync::Notify::new()),
@@ -269,7 +276,7 @@ fn frontend_order(coin: &str, oid: u64) -> Value {
         "limitPx": "100.0",
         "sz": "0.10000",
         "oid": oid,
-        "timestamp": 1_700_000_000_000u64,
+        "timestamp": 1_700_000_000_000_u64,
         "origSz": "0.10000",
     })
 }
@@ -305,7 +312,7 @@ fn user_fill(coin: &str, oid: u64) -> Value {
         "px": "100.0",
         "sz": "0.10000",
         "side": "B",
-        "time": 1_700_000_000_000u64,
+        "time": 1_700_000_000_000_u64,
         "startPosition": "0",
         "dir": "Open Long",
         "closedPnl": "0",
@@ -326,7 +333,7 @@ fn historical_order(coin: &str, oid: u64) -> Value {
             "limitPx": "100.0",
             "sz": "0",
             "oid": oid,
-            "timestamp": 1_700_000_000_000u64,
+            "timestamp": 1_700_000_000_000_u64,
             "origSz": "0.10000",
             "reduceOnly": false,
             "orderType": "Limit",
@@ -334,7 +341,7 @@ fn historical_order(coin: &str, oid: u64) -> Value {
             "cloid": null,
         },
         "status": "filled",
-        "statusTimestamp": 1_700_000_000_001u64,
+        "statusTimestamp": 1_700_000_000_001_u64,
     })
 }
 
@@ -366,6 +373,10 @@ async fn handle_info(State(state): State<TestServerState>, body: axum::body::Byt
         .and_then(|t| t.as_str())
         .unwrap_or("");
     state.info_requests.lock().await.push(request_body.clone());
+    if state.reject_info_requests.load(Ordering::Relaxed) {
+        return axum::http::StatusCode::BAD_REQUEST.into_response();
+    }
+
     if state.pause_next_info.swap(false, Ordering::AcqRel) {
         state.info_started.notify_one();
         state.info_release.notified().await;
@@ -459,6 +470,11 @@ async fn handle_info(State(state): State<TestServerState>, body: axum::body::Byt
             }
         }
         "orderStatus" => {
+            if state.pause_next_order_status.swap(false, Ordering::AcqRel) {
+                state.info_started.notify_one();
+                state.info_release.notified().await;
+            }
+
             if let Some(body) = state.order_status_response.lock().await.clone() {
                 Json(body).into_response()
             } else {
@@ -1127,7 +1143,7 @@ impl TestExchangeClient {
 
         let request = json!({
             "action": action,
-            "nonce": 1234567890000u64,
+            "nonce": 1_234_567_890_000_u64,
             "signature": {
                 "r": "0x1234567890abcdef",
                 "s": "0xfedcba0987654321",
@@ -1530,7 +1546,7 @@ async fn test_http_modify_order_uses_numeric_venue_order_id_without_cached_cloid
     );
     assert_eq!(
         modify_action.get("oid").and_then(|v| v.as_u64()),
-        Some(876543),
+        Some(876_543),
     );
     assert_eq!(
         modify_action["order"].get("c").and_then(|v| v.as_str()),
@@ -2510,20 +2526,80 @@ async fn test_execution_info_retry_configuration(
     assert_eq!(attempts, expected_attempts);
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_exec_client_fetches_instruments_once_across_reconnect() {
+async fn test_exec_client_retries_connect_after_metadata_outage() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, _rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    state.reject_info_requests.store(true, Ordering::Relaxed);
+
+    let error = client.connect().await.unwrap_err();
+    assert!(format!("{error:#}").contains("no usable metadata"));
+    assert!(!client.is_connected());
+    assert_eq!(state.ws_connections.load(Ordering::Relaxed), 0);
+
+    state.reject_info_requests.store(false, Ordering::Relaxed);
+    client.connect().await.unwrap();
+    assert!(client.is_connected());
+    assert_eq!(state.ws_connections.load(Ordering::Relaxed), 1);
+    client.disconnect().await.unwrap();
+    let requests = state.info_requests.lock().await;
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r["type"] == "allPerpMetas")
+            .count(),
+        2,
+    );
+}
+
+#[rstest]
+#[case::disconnect(false, 1, 1, 5)]
+#[case::stop(true, 2, 2, 4)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_exec_client_instruments_across_reconnect(
+    #[case] stop: bool,
+    #[case] requests_per_product: usize,
+    #[case] price_precision: u8,
+    #[case] size_precision: u8,
+) {
     let state = TestServerState::default();
     let addr = start_mock_server(state.clone()).await;
     let (mut client, mut rx, cache) = create_test_execution_client(addr);
     add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
 
-    client.start().unwrap();
+    if !stop {
+        client.start().unwrap();
+    }
+
     client.connect().await.unwrap();
-    client.disconnect().await.unwrap();
+
+    if stop {
+        wait_until_async(
+            || async { state.ws_subscriptions.lock().await.len() == 4 },
+            Duration::from_secs(5),
+        )
+        .await;
+        client.stop().unwrap();
+        assert!(!client.is_connected());
+    } else {
+        client.disconnect().await.unwrap();
+    }
+
+    let mut meta = load_json("http_meta_perp_sample.json");
+    meta["universe"][0]["szDecimals"] = json!(4);
+    *state.all_perp_metas_response.lock().await = Some(json!([meta]));
     *state.frame_after_user_events_ack.lock().await = Some(json!({
         "channel": "user",
         "data": {"fills": [user_fill("BTC", 101)]},
     }));
+
+    if stop {
+        client.start().unwrap();
+    }
+
     client.connect().await.unwrap();
 
     let fill = tokio::time::timeout(Duration::from_secs(5), async {
@@ -2534,7 +2610,7 @@ async fn test_exec_client_fetches_instruments_once_across_reconnect() {
         }
     })
     .await
-    .expect("reconnected WebSocket must resolve fills from its retained instruments");
+    .expect("reconnected WebSocket must resolve fills with the current instrument precision");
 
     client.disconnect().await.unwrap();
     let requests = state.info_requests.lock().await;
@@ -2545,14 +2621,14 @@ async fn test_exec_client_fetches_instruments_once_across_reconnect() {
     );
     assert_eq!(fill.venue_order_id, VenueOrderId::from("101"));
     assert_eq!(fill.last_px, Price::from("100.0"));
-    assert_eq!(fill.last_px.precision, 1);
+    assert_eq!(fill.last_px.precision, price_precision);
     assert_eq!(fill.last_qty, Quantity::from("0.10000"));
-    assert_eq!(fill.last_qty.precision, 5);
+    assert_eq!(fill.last_qty.precision, size_precision);
 
     for kind in ["allPerpMetas", "spotMeta", "outcomeMeta"] {
         assert_eq!(
             requests.iter().filter(|r| r["type"] == kind).count(),
-            1,
+            requests_per_product,
             "{kind}"
         );
     }
@@ -2671,7 +2747,7 @@ async fn test_scheduled_cancel_startup_request_timeout() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_scheduled_cancel_pauses_during_websocket_outage() {
+async fn test_scheduled_cancel_stays_armed_after_websocket_disconnect() {
     let state = TestServerState::default();
     let addr = start_mock_server(state.clone()).await;
     let (system_tx, mut system_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -2707,26 +2783,18 @@ async fn test_scheduled_cancel_pauses_during_websocket_outage() {
     let SystemEvent::SocketState(disconnected) = disconnected;
     assert_eq!(disconnected.state, SocketState::Disconnected);
 
-    tokio::time::sleep(Duration::from_millis(5_200)).await;
-    assert_eq!(*state.exchange_request_count.lock().await, 1);
-    state.reject_ws_connections.store(false, Ordering::Relaxed);
-    wait_until_async(
-        || async { state.scheduled_cancel_requests.lock().await.len() >= 2 },
-        Duration::from_secs(20),
-    )
-    .await;
     client.disconnect().await.unwrap();
 
-    assert_eq!(state.ws_connections.load(Ordering::Relaxed), 2);
-    assert_eq!(state.scheduled_cancel_requests.lock().await.len(), 2);
-    assert_eq!(*state.exchange_request_count.lock().await, 2);
+    assert_eq!(state.ws_connections.load(Ordering::Relaxed), 1);
+    assert_eq!(state.scheduled_cancel_requests.lock().await.len(), 1);
+    assert_eq!(*state.exchange_request_count.lock().await, 1);
 }
 
 #[rstest]
 #[case::disconnect(false)]
 #[case::stop(true)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_scheduled_cancel_refresh_retry_and_shutdown(#[case] stop: bool) {
+async fn test_scheduled_cancel_arms_once_and_preserves_deadline_on_shutdown(#[case] stop: bool) {
     let state = TestServerState::default();
     let addr = start_mock_server(state.clone()).await;
     let mut config = create_test_exec_config(addr);
@@ -2742,12 +2810,6 @@ async fn test_scheduled_cancel_refresh_retry_and_shutdown(#[case] stop: bool) {
     let after = get_atomic_clock_realtime().get_time_ms();
     client.connect().await.unwrap();
     assert_eq!(*state.exchange_request_count.lock().await, 1);
-    state.fail_next_exchange.store(true, Ordering::Relaxed);
-    wait_until_async(
-        || async { state.scheduled_cancel_requests.lock().await.len() == 3 },
-        Duration::from_secs(13),
-    )
-    .await;
 
     if stop {
         client.stop().unwrap();
@@ -2755,31 +2817,19 @@ async fn test_scheduled_cancel_refresh_retry_and_shutdown(#[case] stop: bool) {
         client.disconnect().await.unwrap();
     }
 
-    tokio::time::sleep(Duration::from_millis(5_200)).await;
-
     let requests = state.scheduled_cancel_requests.lock().await.clone();
     assert!(!client.is_connected());
-    assert_eq!(requests.len(), 3);
-    assert_eq!(*state.exchange_request_count.lock().await, 3);
-    let first_deadline = requests[0]["action"]["time"].as_u64().unwrap();
-    assert!((before + 15_000..=after + 15_000).contains(&first_deadline));
-
-    for request in &requests {
-        let deadline = request["action"]["time"].as_u64().unwrap();
-        assert_eq!(
-            request["action"],
-            json!({"type": "scheduleCancel", "time": deadline})
-        );
-        assert_eq!(request["vaultAddress"], vault);
-    }
-
-    for pair in requests.windows(2) {
-        assert!(
-            pair[1]["action"]["time"].as_u64().unwrap()
-                > pair[0]["action"]["time"].as_u64().unwrap()
-        );
-        assert!(pair[1]["nonce"].as_u64().unwrap() > pair[0]["nonce"].as_u64().unwrap());
-    }
+    assert_eq!(requests.len(), 1);
+    assert_eq!(*state.exchange_request_count.lock().await, 1);
+    let request = &requests[0];
+    let deadline = request["action"]["time"].as_u64().unwrap();
+    assert!((before + 15_000..=after + 15_000).contains(&deadline));
+    assert_eq!(
+        request["action"],
+        json!({"type": "scheduleCancel", "time": deadline})
+    );
+    assert_eq!(request["vaultAddress"], vault);
+    assert!(request["nonce"].is_u64());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2788,6 +2838,8 @@ async fn test_scheduled_cancel_reconnect_rearms_once() {
     let addr = start_mock_server(state.clone()).await;
     let mut config = create_test_exec_config(addr);
     config.scheduled_cancel_timeout_secs = Some(15);
+    let vault = "0x1111111111111111111111111111111111111111";
+    config.vault_address = Some(vault.to_string());
     let (mut client, _rx, cache) = create_test_execution_client_from_config(config);
     add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
 
@@ -2805,8 +2857,24 @@ async fn test_scheduled_cancel_reconnect_rearms_once() {
     client.disconnect().await.unwrap();
 
     assert_eq!(state.ws_connections.load(Ordering::Relaxed), 2);
-    assert_eq!(state.scheduled_cancel_requests.lock().await.len(), 3);
+    let requests = state.scheduled_cancel_requests.lock().await;
+    assert_eq!(requests.len(), 3);
     assert_eq!(*state.exchange_request_count.lock().await, 3);
+
+    for request in requests.iter() {
+        let deadline = request["action"]["time"].as_u64().unwrap();
+        assert_eq!(
+            request["action"],
+            json!({"type": "scheduleCancel", "time": deadline})
+        );
+        assert_eq!(request["vaultAddress"], vault);
+    }
+
+    assert!(
+        requests[2]["action"]["time"].as_u64().unwrap()
+            > requests[1]["action"]["time"].as_u64().unwrap()
+    );
+    assert!(requests[2]["nonce"].as_u64().unwrap() > requests[1]["nonce"].as_u64().unwrap());
 }
 
 #[rstest]
@@ -5737,7 +5805,7 @@ async fn test_modify_order_falls_back_to_cached_oid_without_cached_cloid() {
         .expect("modify action should have been sent");
 
     assert_eq!(action.get("type").and_then(|v| v.as_str()), Some("modify"));
-    assert_eq!(action.get("oid").and_then(|v| v.as_u64()), Some(765432));
+    assert_eq!(action.get("oid").and_then(|v| v.as_u64()), Some(765_432));
 
     client.disconnect().await.unwrap();
 }
@@ -6090,8 +6158,8 @@ async fn test_generate_order_status_report_returns_open_order_by_cloid(
         "side": "B",
         "limitPx": "95000.0",
         "sz": "0.1",
-        "oid": 111111,
-        "timestamp": 1700000000000u64,
+        "oid": 111_111,
+        "timestamp": 1_700_000_000_000_u64,
         "origSz": "0.1",
         "cloid": cloid_hex,
     }]));
@@ -6135,13 +6203,13 @@ async fn test_generate_order_status_report_terminal_oid_fallback_returns_report(
                 "side": "B",
                 "limitPx": "95000.0",
                 "sz": "0.0",
-                "oid": 222222,
-                "timestamp": 1700000000000u64,
+                "oid": 222_222,
+                "timestamp": 1_700_000_000_000_u64,
                 "origSz": "0.1",
                 "cloid": cloid_hex,
             },
             "status": "canceled",
-            "statusTimestamp": 1700001000000u64,
+            "statusTimestamp": 1_700_001_000_000_u64,
         }
     }));
 
@@ -6180,7 +6248,7 @@ async fn test_generate_order_status_report_without_oid_returns_closed_order_by_c
 
     let state = TestServerState::default();
     *state.frontend_open_orders_response.lock().await = Some(json!([]));
-    let mut closed = historical_order("BTC", 222227);
+    let mut closed = historical_order("BTC", 222_227);
     closed["order"]["cloid"] = json!(cloid);
     closed["order"]["tif"] = json!("Ioc");
     *state.order_status_response.lock().await = Some(json!({"status": "order", "order": closed}));
@@ -6291,13 +6359,13 @@ async fn test_generate_order_status_report_terminal_mismatched_cloid_still_retur
                 "side": "B",
                 "limitPx": "95000.0",
                 "sz": "0.0",
-                "oid": 333333,
-                "timestamp": 1700000000000u64,
+                "oid": 333_333,
+                "timestamp": 1_700_000_000_000_u64,
                 "origSz": "0.1",
                 "cloid": other_coid_hex,
             },
             "status": "canceled",
-            "statusTimestamp": 1700001000000u64,
+            "statusTimestamp": 1_700_001_000_000_u64,
         }
     }));
 
@@ -6338,12 +6406,12 @@ async fn test_generate_order_status_report_terminal_missing_cloid_trusts_oid(
                 "side": "B",
                 "limitPx": "95000.0",
                 "sz": "0.0",
-                "oid": 444444,
-                "timestamp": 1700000000000u64,
+                "oid": 444_444,
+                "timestamp": 1_700_000_000_000_u64,
                 "origSz": "0.1",
             },
             "status": "filled",
-            "statusTimestamp": 1700001000000u64,
+            "statusTimestamp": 1_700_001_000_000_u64,
         }
     }));
 
@@ -6379,12 +6447,12 @@ async fn test_generate_order_status_report_oid_only_returns_terminal(
                 "side": "B",
                 "limitPx": "95000.0",
                 "sz": "0.0",
-                "oid": 555555,
-                "timestamp": 1700000000000u64,
+                "oid": 555_555,
+                "timestamp": 1_700_000_000_000_u64,
                 "origSz": "0.1",
             },
             "status": "canceled",
-            "statusTimestamp": 1700001000000u64,
+            "statusTimestamp": 1_700_001_000_000_u64,
         }
     }));
 
@@ -6421,12 +6489,12 @@ async fn test_generate_order_status_report_suppresses_old_leg_cancel_during_modi
                 "side": "B",
                 "limitPx": "95000.0",
                 "sz": "0.0",
-                "oid": 770001,
-                "timestamp": 1700000000000u64,
+                "oid": 770_001,
+                "timestamp": 1_700_000_000_000_u64,
                 "origSz": "0.001",
             },
             "status": "canceled",
-            "statusTimestamp": 1700001000000u64,
+            "statusTimestamp": 1_700_001_000_000_u64,
         }
     }));
 
@@ -6500,12 +6568,12 @@ async fn test_generate_order_status_report_forwards_old_leg_fill_during_modify(
                 "side": "B",
                 "limitPx": "95000.0",
                 "sz": "0.0",
-                "oid": 770002,
-                "timestamp": 1700000000000u64,
+                "oid": 770_002,
+                "timestamp": 1_700_000_000_000_u64,
                 "origSz": "0.001",
             },
             "status": "filled",
-            "statusTimestamp": 1700001000000u64,
+            "statusTimestamp": 1_700_001_000_000_u64,
         }
     }));
 
@@ -7568,8 +7636,8 @@ async fn query_recovery_state() -> TestServerState {
     *state.order_status_response.lock().await = Some(json!({
         "status": "order", "order": {
             "order": {"coin": "BTC", "side": "B", "limitPx": "92000", "sz": "0",
-                "origSz": "0.001", "oid": 900029, "timestamp": 1700000000000u64},
-            "status": "filled", "statusTimestamp": 1700000002000u64
+                "origSz": "0.001", "oid": 900_029, "timestamp": 1_700_000_000_000_u64},
+            "status": "filled", "statusTimestamp": 1_700_000_002_000_u64
         }
     }));
     *state.user_fills_response.lock().await = Some(query_recovery_fills());
@@ -7891,43 +7959,10 @@ async fn test_query_order_fill_during_history_collection_books_once(#[case] trac
 
     let (mut client, mut rx, cache, mut engine) =
         query_recovery_client(state.clone(), order.clone()).await;
+
     if tracked {
-        let init = order.events()[0].clone();
-        let initialized = OrderAny::from_events(vec![init]).unwrap();
-        cache
-            .borrow_mut()
-            .add_order(initialized.clone(), None, None, true)
-            .unwrap();
-        client.ws_dispatch_state().cleanup_terminal(&coid);
-        *state.order_response_override.lock().await = Some(json!({
-            "status": "ok", "response": {"type": "order", "data": {"statuses": [{"resting": {"oid": 900029}}]}}
-        }));
-        client.submit_order(make_submit_cmd(&initialized)).unwrap();
-        wait_until_async(
-            || async { client.pending_tasks_all_finished() },
-            Duration::from_secs(5),
-        )
-        .await;
-        apply_query_events(&mut engine, &mut rx);
-        let mut accepted = historical_order("BTC", 900029);
-        accepted["status"] = json!("open");
-        accepted["order"]["cloid"] = json!(Cloid::from_client_order_id(coid).to_hex());
-        accepted["order"]["origSz"] = json!("0.001");
-        accepted["order"]["sz"] = json!("0.001");
-        accepted["order"]["limitPx"] = json!("92000");
-        state
-            .stream_frames
-            .send(order_updates_frame(&[accepted]))
-            .unwrap();
-        let accepted = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-
-        let ExecutionEvent::Order(OrderEventAny::Accepted(accepted)) = accepted else {
-            panic!("expected streamed acceptance");
-        };
-
+        let accepted =
+            queue_query_recovery_acceptance(&state, &client, &cache, &mut engine, &mut rx).await;
         engine.process(&OrderEventAny::Accepted(accepted));
         assert_eq!(
             cache.borrow().order(&coid).unwrap().status(),
@@ -8007,6 +8042,180 @@ async fn test_query_order_fill_during_history_collection_books_once(#[case] trac
     client.disconnect().await.unwrap();
 }
 
+async fn queue_query_recovery_acceptance(
+    state: &TestServerState,
+    client: &HyperliquidExecutionClient,
+    cache: &Rc<RefCell<Cache>>,
+    engine: &mut ExecutionEngine,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+) -> OrderAccepted {
+    let init = query_recovery_submitted_order().events()[0].clone();
+    let initialized = OrderAny::from_events(vec![init]).unwrap();
+    let coid = initialized.client_order_id();
+    cache
+        .borrow_mut()
+        .add_order(
+            initialized.clone(),
+            None,
+            Some(*HYPERLIQUID_CLIENT_ID),
+            true,
+        )
+        .unwrap();
+    client.ws_dispatch_state().cleanup_terminal(&coid);
+    *state.order_response_override.lock().await = Some(json!({
+        "status": "ok", "response": {"type": "order", "data": {"statuses": [{"resting": {"oid": 900_029}}]}}
+    }));
+    client.submit_order(make_submit_cmd(&initialized)).unwrap();
+    wait_until_async(
+        || async { client.pending_tasks_all_finished() },
+        Duration::from_secs(5),
+    )
+    .await;
+    apply_query_events(engine, rx);
+
+    let mut accepted = historical_order("BTC", 900_029);
+    accepted["status"] = json!("open");
+    accepted["order"]["cloid"] = json!(Cloid::from_client_order_id(coid).to_hex());
+    accepted["order"]["origSz"] = json!("0.001");
+    accepted["order"]["sz"] = json!("0.001");
+    accepted["order"]["limitPx"] = json!("92000");
+    state
+        .stream_frames
+        .send(order_updates_frame(&[accepted]))
+        .unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let ExecutionEvent::Order(OrderEventAny::Accepted(accepted)) = event else {
+        panic!("Expected streamed acceptance, received {event:?}");
+    };
+
+    accepted
+}
+
+struct QueryOrderWarnings(Mutex<Vec<String>>);
+
+impl log::Log for QueryOrderWarnings {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() == log::Level::Warn
+            && metadata.target() == "nautilus_hyperliquid::execution"
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            self.0.lock().push(record.args().to_string());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+#[rstest]
+#[case::complete_history(None, false)]
+#[case::invalid_unrelated_timestamp(Some("time"), false)]
+#[case::missing_unrelated_fee(Some("fee"), false)]
+#[case::invalid_matching_timestamp(Some("time"), true)]
+#[case::missing_matching_closed_pnl(Some("closedPnl"), true)]
+#[case::invalid_matching_price(Some("px"), true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_query_order_defers_unrepresentable_commission(
+    #[case] invalid_field: Option<&str>,
+    #[case] invalid_matching_row: bool,
+) {
+    static WARNINGS: QueryOrderWarnings = QueryOrderWarnings(Mutex::new(Vec::new()));
+    static INSTALL: Once = Once::new();
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    let _capture_guard = LOCK.lock().await;
+    INSTALL.call_once(|| {
+        log::set_logger(&WARNINGS).unwrap();
+        log::set_max_level(log::LevelFilter::Warn);
+    });
+
+    WARNINGS.0.lock().clear();
+    let state = query_recovery_state().await;
+    let mut fills = query_recovery_fills();
+    fills[1]["fee"] = json!("100000000000000");
+
+    if let Some(field) = invalid_field {
+        let invalid = if invalid_matching_row {
+            &mut fills[1]
+        } else {
+            let unrelated = user_fill("ETH", 123);
+            fills.as_array_mut().unwrap().insert(0, unrelated);
+            &mut fills[0]
+        };
+
+        match field {
+            "time" => invalid[field] = json!(u64::MAX),
+            "px" => invalid[field] = json!("1000000000000000000"),
+            _ => {
+                invalid.as_object_mut().unwrap().remove(field).unwrap();
+            }
+        }
+    }
+
+    *state.user_fills_response.lock().await = Some(fills);
+    let order = query_recovery_order();
+    let coid = order.client_order_id();
+    let (mut client, mut rx, cache, mut engine) =
+        query_recovery_client(state.clone(), order.clone()).await;
+    let query = make_query_order_cmd(coid, order.venue_order_id());
+
+    client.query_order(query.clone()).unwrap();
+    wait_until_async(
+        || async { client.pending_tasks_all_finished() },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    assert!(apply_query_events(&mut engine, &mut rx).is_empty());
+    assert!(WARNINGS.0.lock().iter().any(|message| {
+        message.starts_with("query_order failed: failed to recover fills for O-QUERY-RECOVER")
+            && message.contains("venue order 900029")
+            && message.contains("Failed to create commission from fee")
+    }));
+
+    {
+        let cache = cache.borrow();
+        let current = cache.order(&coid).unwrap();
+        assert_eq!(current.status(), OrderStatus::Accepted);
+        assert_eq!(current.filled_qty(), Quantity::from("0.00000"));
+        assert_eq!(current.events_ref(), order.events_ref());
+        assert!(current.trade_ids().is_empty());
+        assert!(current.commissions().is_empty());
+        assert!(
+            cache
+                .positions_open(None, None, None, None, None)
+                .is_empty()
+        );
+    }
+
+    *state.user_fills_response.lock().await = Some(query_recovery_fills());
+
+    let fees = [
+        (Money::from("0.010 USDC"), Currency::USD()),
+        (Money::from("-0.002 USDC"), Currency::USD()),
+    ];
+
+    for expected_reports in [2, 0] {
+        client.query_order(query.clone()).unwrap();
+        wait_until_async(
+            || async { client.pending_tasks_all_finished() },
+            Duration::from_secs(5),
+        )
+        .await;
+
+        let reports = apply_query_events(&mut engine, &mut rx);
+        assert_eq!(reports.len(), expected_reports);
+        assert_query_recovery_cache(&cache.borrow(), coid, &[Money::from("0.008 USDC")], fees);
+    }
+
+    client.disconnect().await.unwrap();
+}
+
 #[rstest]
 #[case::missing("missing")]
 #[case::empty("empty")]
@@ -8026,6 +8235,10 @@ async fn test_query_order_fill_during_history_collection_books_once(#[case] trac
 #[case::quantity_precision("quantity_precision")]
 #[case::price_precision("price_precision")]
 #[case::fee_precision("fee_precision")]
+#[case::unrelated_fee_out_of_range("unrelated_fee_out_of_range")]
+#[case::wrong_instrument_fee_out_of_range("wrong_instrument_fee_out_of_range")]
+#[case::wrong_side_fee_out_of_range("wrong_side_fee_out_of_range")]
+#[case::wrong_cloid_fee_out_of_range("wrong_cloid_fee_out_of_range")]
 #[case::capped_missing("capped_missing")]
 #[case::http_failure("http_failure")]
 #[case::fill_cloid("fill_cloid")]
@@ -8114,7 +8327,7 @@ fn change_query_recovery_evidence(fills: &mut Value, failure: &str) {
         "unresolved" => fills[1]["coin"] = json!("UNKNOWN"),
         "instrument" => fills[1]["coin"] = json!("ETH"),
         "side" => fills[1]["side"] = json!("A"),
-        "venue" => fills[1]["oid"] = json!(900030),
+        "venue" => fills[1]["oid"] = json!(900_030),
         "zero_qty" => fills[1]["sz"] = json!("0"),
         "negative_qty" => fills[1]["sz"] = json!("-0.0006"),
         "zero_price" => fills[1]["px"] = json!("0"),
@@ -8122,6 +8335,24 @@ fn change_query_recovery_evidence(fills: &mut Value, failure: &str) {
         "quantity_precision" => fills[1]["sz"] = json!("0.0006001"),
         "price_precision" => fills[1]["px"] = json!("91000.123456789"),
         "fee_precision" => fills[1]["fee"] = json!("-0.002000001"),
+        "unrelated_fee_out_of_range" => {
+            let mut unrelated = user_fill("ETH", 123);
+            unrelated["fee"] = json!("100000000000000");
+            fills.as_array_mut().unwrap().push(unrelated);
+        }
+        "wrong_instrument_fee_out_of_range" => {
+            fills[1]["coin"] = json!("ETH");
+            fills[1]["fee"] = json!("100000000000000");
+        }
+        "wrong_side_fee_out_of_range" => {
+            fills[1]["side"] = json!("A");
+            fills[1]["fee"] = json!("100000000000000");
+        }
+        "wrong_cloid_fee_out_of_range" => {
+            fills[1]["cloid"] =
+                json!(Cloid::from_client_order_id(ClientOrderId::from("OTHER-ORDER")).to_hex());
+            fills[1]["fee"] = json!("100000000000000");
+        }
         "capped_missing" => {
             let rows = fills.as_array_mut().unwrap();
             rows.pop();
@@ -8220,7 +8451,7 @@ async fn test_query_order_recovery_discards_changed_binding(#[case] transition: 
             coid,
             Quantity::from("0.00200"),
             UUID4::new(),
-            UnixNanos::from(1700000003000000000u64),
+            UnixNanos::from(1_700_000_003_000_000_000_u64),
             UnixNanos::default(),
             false,
             Some(VenueOrderId::from("900030")),
@@ -8373,7 +8604,7 @@ async fn test_query_order_without_oid_recovers_filled_order_by_cloid_in_engine()
         .collect();
     assert_eq!(status_requests.len(), 2);
     assert_eq!(status_requests[0]["oid"], json!(cloid));
-    assert_eq!(status_requests[1]["oid"], json!(900029));
+    assert_eq!(status_requests[1]["oid"], json!(900_029));
     assert_eq!(
         requests.iter().filter(|r| r["type"] == "userFills").count(),
         1
@@ -8431,7 +8662,7 @@ async fn test_query_order_without_oid_stream_events_during_history_collection_bo
     tokio::time::timeout(Duration::from_secs(5), state.info_started.notified())
         .await
         .unwrap();
-    let mut accepted = historical_order("BTC", 900029);
+    let mut accepted = historical_order("BTC", 900_029);
     accepted["status"] = json!("open");
     accepted["order"]["cloid"] = json!(cloid);
     accepted["order"]["origSz"] = json!("0.001");
@@ -8485,7 +8716,7 @@ async fn test_query_order_without_oid_queries_status_by_cloid(
     let state = TestServerState::default();
     *state.frontend_open_orders_response.lock().await = Some(json!([]));
     *state.order_status_response.lock().await = Some(if expected.is_some() {
-        let mut closed = historical_order("BTC", 900006);
+        let mut closed = historical_order("BTC", 900_006);
         closed["order"]["cloid"] = json!(cloid);
         closed["order"]["tif"] = json!("Ioc");
         closed["status"] = json!(status);
@@ -8540,32 +8771,387 @@ async fn test_query_order_without_oid_queries_status_by_cloid(
 }
 
 #[rstest]
+#[case::accepted(false)]
+#[case::acceptance_queued(true)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_generated_filled_report_does_not_recover_executions() {
+async fn test_generated_filled_report_defers_unrepresentable_commission(#[case] queued: bool) {
+    let state = query_recovery_state().await;
+    let mut fills = query_recovery_fills();
+    fills[1]["fee"] = json!("100000000000000");
+    *state.user_fills_response.lock().await = Some(fills);
+
+    let order = if queued {
+        query_recovery_submitted_order()
+    } else {
+        query_recovery_order()
+    };
+
+    let coid = order.client_order_id();
+    let cmd = make_status_report_cmd(Some(coid), order.venue_order_id());
+    let (mut client, mut rx, cache, mut engine) =
+        query_recovery_client(state.clone(), order.clone()).await;
+
+    let acceptance = if queued {
+        let cloid = Cloid::from_client_order_id(coid).to_hex();
+        state.order_status_response.lock().await.as_mut().unwrap()["order"]["order"]["cloid"] =
+            json!(cloid);
+        let accepted =
+            queue_query_recovery_acceptance(&state, &client, &cache, &mut engine, &mut rx).await;
+        assert_eq!(accepted.venue_order_id, VenueOrderId::from("900029"));
+        Some(accepted)
+    } else {
+        None
+    };
+
+    let order = cache.borrow().order(&coid).unwrap().clone();
+
+    let error = run_report_task(client.generate_order_status_report_task(&cmd).unwrap())
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("matching venue fill commission cannot be represented as Money")
+    );
+    assert!(rx.try_recv().is_err());
+    assert_eq!(
+        cache.borrow().order(&coid).unwrap().events_ref(),
+        order.events_ref()
+    );
+
+    *state.user_fills_response.lock().await = Some(query_recovery_fills());
+    let task = client.generate_order_status_report_task(&cmd).unwrap();
+    task.collection.await;
+    assert!(rx.try_recv().is_err());
+
+    let error = (task.finish)().unwrap_err();
+    assert!(error.to_string().contains("waiting for recovered fills"));
+
+    if let Some(accepted) = acceptance {
+        engine.process(&OrderEventAny::Accepted(accepted));
+    }
+
+    assert_eq!(apply_query_events(&mut engine, &mut rx).len(), 2);
+    assert_query_recovery_cache(
+        &cache.borrow(),
+        coid,
+        &[Money::from("0.008 USDC")],
+        [
+            (Money::from("0.010 USDC"), Currency::USD()),
+            (Money::from("-0.002 USDC"), Currency::USD()),
+        ],
+    );
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::same_trade(true, false)]
+#[case::different_trade(false, false)]
+#[case::preexisting_trade(false, true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_generated_filled_report_checks_overlapping_fill(
+    #[case] matching: bool,
+    #[case] preexisting: bool,
+) {
     let state = query_recovery_state().await;
     let order = query_recovery_order();
     let coid = order.client_order_id();
-    let (mut client, mut rx, cache, _) = query_recovery_client(state.clone(), order).await;
-    let cmd = make_status_report_cmd(Some(coid), Some(VenueOrderId::from("900029")));
-    let report = run_report_task(client.generate_order_status_report_task(&cmd).unwrap())
+    let cmd = make_status_report_cmd(Some(coid), order.venue_order_id());
+    let (mut client, mut rx, cache, mut engine) = query_recovery_client(state, order).await;
+
+    let finish = if preexisting {
+        None
+    } else {
+        let task = client.generate_order_status_report_task(&cmd).unwrap();
+        task.collection.await;
+        Some(task.finish)
+    };
+
+    let mut fills = client
+        .generate_fill_reports(GenerateFillReports::new(
+            UUID4::new(),
+            UnixNanos::default(),
+            cmd.instrument_id,
+            cmd.venue_order_id,
+            None,
+            None,
+            None,
+            None,
+        ))
         .await
-        .unwrap()
         .unwrap();
-    assert_eq!(report.order_status, OrderStatus::Filled);
-    assert!(rx.try_recv().is_err());
-    assert_eq!(
-        cache.borrow().order(&coid).unwrap().status(),
-        OrderStatus::Accepted
-    );
-    assert!(
-        state
-            .info_requests
-            .lock()
+    fills.sort_by_key(|fill| fill.ts_event);
+    let first = &mut fills[0];
+    if !matching {
+        first.trade_id = TradeId::from("T-INFERRED");
+    }
+
+    engine.reconcile_fill_report(first);
+    let cached = cache.borrow().order(&coid).unwrap().clone();
+    assert_eq!(cached.filled_qty(), Quantity::from("0.00040"));
+
+    let result = match finish {
+        Some(finish) => finish(),
+        None => client.generate_order_status_report(&cmd).await,
+    };
+
+    let handled = apply_query_events(&mut engine, &mut rx);
+
+    if matching {
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("waiting for recovered fills"));
+        assert_eq!(handled.len(), 1);
+        assert_query_recovery_cache(
+            &cache.borrow(),
+            coid,
+            &[Money::from("0.008 USDC")],
+            [
+                (Money::from("0.010 USDC"), Currency::USD()),
+                (Money::from("-0.002 USDC"), Currency::USD()),
+            ],
+        );
+    } else if preexisting {
+        let report = result.unwrap().unwrap();
+        assert_eq!(report.order_status, OrderStatus::Filled);
+        assert!(handled.is_empty());
+        engine.reconcile_order_status_report(&report);
+        let closed = cache.borrow().order(&coid).unwrap().clone();
+        assert_eq!(closed.status(), OrderStatus::Filled);
+        assert_eq!(closed.filled_qty(), Quantity::from("0.00100"));
+    } else {
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("cached fills differ"));
+        assert!(handled.is_empty());
+        assert_eq!(
+            cache.borrow().order(&coid).unwrap().events_ref(),
+            cached.events_ref()
+        );
+    }
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::full_history_with_fills(false, true, "accepted")]
+#[case::full_history_without_fills(false, false, "accepted")]
+#[case::open_only_with_fills(true, true, "accepted")]
+#[case::open_only_without_fills(true, false, "accepted")]
+#[case::missed_acceptance(false, true, "submitted")]
+#[case::rest_acceptance(false, true, "rest_acceptance")]
+#[case::pending_cancel(false, true, "pending_cancel")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_periodic_order_reconciliation_handles_deferred_fill_evidence(
+    #[case] open_only: bool,
+    #[case] history_available: bool,
+    #[case] scenario: &str,
+) {
+    let state = query_recovery_state().await;
+    let mut fills = query_recovery_fills();
+    if history_available {
+        fills[1]["fee"] = json!("100000000000000");
+    } else {
+        change_query_recovery_evidence(&mut fills, "empty");
+    }
+
+    *state.user_fills_response.lock().await = Some(fills);
+
+    let order = if scenario == "accepted" {
+        query_recovery_order()
+    } else {
+        query_recovery_submitted_order()
+    };
+
+    let coid = order.client_order_id();
+    if scenario != "accepted" {
+        let cloid = Cloid::from_client_order_id(coid).to_hex();
+        state.order_status_response.lock().await.as_mut().unwrap()["order"]["order"]["cloid"] =
+            json!(cloid);
+    }
+
+    let (mut client, mut rx, cache, mut engine) =
+        query_recovery_client(state.clone(), order.clone()).await;
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, Some(*HYPERLIQUID_CLIENT_ID), true)
+        .unwrap();
+
+    let mut manager = query_recovery_manager(cache.clone(), open_only);
+
+    if scenario == "rest_acceptance" {
+        let filled = state.order_status_response.lock().await.clone().unwrap();
+        let mut open = filled.clone();
+        open["order"]["status"] = json!("open");
+        open["order"]["order"]["sz"] = open["order"]["order"]["origSz"].clone();
+        *state.order_status_response.lock().await = Some(open);
+
+        let events = manager.check_open_orders(&[&client]).await;
+
+        let [OrderEventAny::Accepted(accepted)] = events.as_slice() else {
+            panic!("Expected a REST acceptance, received {events:?}");
+        };
+
+        assert_eq!(accepted.venue_order_id, VenueOrderId::from("900029"));
+        engine.process(&events[0]);
+        *state.order_status_response.lock().await = Some(filled);
+    }
+
+    let before = cache.borrow().order(&coid).unwrap().clone();
+    let initial = manager.check_open_orders(&[&client]).await;
+
+    if history_available {
+        assert!(initial.is_empty());
+        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            cache.borrow().order(&coid).unwrap().events_ref(),
+            before.events_ref()
+        );
+
+        *state.user_fills_response.lock().await = Some(query_recovery_fills());
+        assert!(manager.check_open_orders(&[&client]).await.is_empty());
+
+        let Ok(ExecutionEvent::Report(ExecutionReport::Fill(first))) = rx.try_recv() else {
+            panic!("Expected the first recovered fill");
+        };
+
+        engine.reconcile_fill_report(&first);
+        assert_eq!(
+            cache.borrow().order(&coid).unwrap().filled_qty(),
+            Quantity::from("0.00040")
+        );
+
+        if scenario == "pending_cancel" {
+            engine.process(&OrderEventAny::PendingCancel(OrderPendingCancel::new(
+                order.trader_id(),
+                order.strategy_id(),
+                order.instrument_id(),
+                coid,
+                order.account_id(),
+                UUID4::new(),
+                first.ts_event,
+                first.ts_init,
+                false,
+                Some(first.venue_order_id),
+            )));
+            assert_eq!(
+                cache.borrow().order(&coid).unwrap().status(),
+                OrderStatus::PendingCancel
+            );
+        }
+
+        assert!(manager.check_open_orders(&[&client]).await.is_empty());
+        let remaining = apply_query_events(&mut engine, &mut rx);
+        assert_eq!(remaining.len(), 2);
+        assert_eq!(remaining[0].trade_id, remaining[1].trade_id);
+        assert!(manager.check_open_orders(&[&client]).await.is_empty());
+
+        engine.reconcile_fill_report(&first);
+        for fill in &remaining {
+            engine.reconcile_fill_report(fill);
+        }
+
+        assert_query_recovery_cache(
+            &cache.borrow(),
+            coid,
+            &[Money::from("0.008 USDC")],
+            [
+                (Money::from("0.010 USDC"), Currency::USD()),
+                (Money::from("-0.002 USDC"), Currency::USD()),
+            ],
+        );
+    } else {
+        let [OrderEventAny::Filled(fill)] = initial.as_slice() else {
+            panic!("Expected one inferred fill, received {initial:?}");
+        };
+
+        assert_eq!(fill.last_qty, Quantity::from("0.00100"));
+        assert_eq!(fill.last_px, Price::from("92000.00"));
+        assert_eq!(fill.commission, None);
+        assert!(rx.try_recv().is_err());
+        engine.process(&initial[0]);
+        assert_eq!(
+            cache.borrow().order(&coid).unwrap().status(),
+            OrderStatus::Filled
+        );
+    }
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_periodic_order_reconciliation_defers_queued_terminal_fills() {
+    let state = query_recovery_state().await;
+    let order = query_recovery_submitted_order();
+    let coid = order.client_order_id();
+    let (mut client, mut rx, cache, mut engine) = query_recovery_client(state.clone(), order).await;
+    let accepted =
+        queue_query_recovery_acceptance(&state, &client, &cache, &mut engine, &mut rx).await;
+    engine.process(&OrderEventAny::Accepted(accepted));
+    let order = cache.borrow().order(&coid).unwrap().clone();
+    assert_eq!(order.status(), OrderStatus::Accepted);
+
+    let mut manager = query_recovery_manager(cache.clone(), false);
+    let clients: [&dyn ExecutionClient; 1] = [&client];
+    state.pause_next_order_status.store(true, Ordering::Release);
+    let queue_fills = async {
+        tokio::time::timeout(Duration::from_secs(5), state.info_started.notified())
             .await
-            .iter()
-            .all(|r| r["type"] != "userFills")
+            .unwrap();
+        let cloid = Cloid::from_client_order_id(coid).to_hex();
+        let mut fills = query_recovery_fills();
+        for fill in fills.as_array_mut().unwrap() {
+            fill["cloid"] = json!(cloid);
+        }
+
+        state
+            .stream_frames
+            .send(json!({"channel": "user", "data": {"fills": fills}}))
+            .unwrap();
+        wait_until_async(
+            || async { client.ws_dispatch_state().lookup_context(&coid).is_none() },
+            Duration::from_secs(5),
+        )
+        .await;
+        state.info_release.notify_one();
+    };
+
+    let (events, ()) = tokio::join!(manager.check_open_orders(&clients), queue_fills);
+    assert!(
+        events.is_empty(),
+        "Unexpected reconciliation events: {events:?}"
+    );
+    assert_eq!(
+        cache.borrow().order(&coid).unwrap().events_ref(),
+        order.events_ref()
+    );
+    apply_query_stream_fills(&mut engine, &mut rx, 2).await;
+    assert_query_recovery_cache(
+        &cache.borrow(),
+        coid,
+        &[Money::from("0.008 USDC")],
+        [
+            (Money::from("0.010 USDC"), Currency::USDC()),
+            (Money::from("-0.002 USDC"), Currency::USDC()),
+        ],
     );
     client.disconnect().await.unwrap();
+}
+
+fn query_recovery_manager(cache: Rc<RefCell<Cache>>, open_only: bool) -> ExecutionManager {
+    ExecutionManager::new(
+        Rc::new(RefCell::new(VirtualClock::new())),
+        cache,
+        ExecutionManagerConfig {
+            open_check_open_only: open_only,
+            open_check_lookback_mins: None,
+            open_check_threshold_ns: DurationNanos::ZERO,
+            open_check_missing_retries: 1,
+            single_order_query_delay_ms: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap()
 }
 
 #[rstest]
@@ -8709,7 +9295,7 @@ fn query_recovery_update(order: &OrderAny, oid: &str) -> OrderUpdated {
         order.client_order_id(),
         order.quantity(),
         UUID4::new(),
-        UnixNanos::from(1700000003000000000u64),
+        UnixNanos::from(1_700_000_003_000_000_000_u64),
         UnixNanos::default(),
         false,
         Some(VenueOrderId::from(oid)),
@@ -8766,8 +9352,8 @@ async fn test_query_order_emits_report_from_cloid_open_match() {
         "side": "B",
         "limitPx": "95000.0",
         "sz": "0.001",
-        "oid": 900001,
-        "timestamp": 1700000000000u64,
+        "oid": 900_001,
+        "timestamp": 1_700_000_000_000_u64,
         "origSz": "0.001",
         "cloid": cloid_hex,
     }]));
@@ -8820,12 +9406,12 @@ async fn test_query_order_falls_back_to_oid_when_cloid_misses() {
                 "side": "B",
                 "limitPx": "95000.0",
                 "sz": "0.0",
-                "oid": 900002,
-                "timestamp": 1700000000000u64,
+                "oid": 900_002,
+                "timestamp": 1_700_000_000_000_u64,
                 "origSz": "0.001",
             },
             "status": "canceled",
-            "statusTimestamp": 1700001000000u64,
+            "statusTimestamp": 1_700_001_000_000_u64,
         }
     }));
 
@@ -8883,12 +9469,12 @@ async fn test_query_order_suppresses_old_leg_cancel_during_modify() {
                 "side": "B",
                 "limitPx": "95000.0",
                 "sz": "0.0",
-                "oid": 900002,
-                "timestamp": 1700000000000u64,
+                "oid": 900_002,
+                "timestamp": 1_700_000_000_000_u64,
                 "origSz": "0.001",
             },
             "status": "canceled",
-            "statusTimestamp": 1700001000000u64,
+            "statusTimestamp": 1_700_001_000_000_u64,
         }
     }));
 
@@ -8978,12 +9564,12 @@ async fn test_query_order_forwards_old_leg_fill_during_modify() {
                 "side": "B",
                 "limitPx": "95000.0",
                 "sz": "0.0",
-                "oid": 900002,
-                "timestamp": 1700000000000u64,
+                "oid": 900_002,
+                "timestamp": 1_700_000_000_000_u64,
                 "origSz": "0.001",
             },
             "status": "filled",
-            "statusTimestamp": 1700001000000u64,
+            "statusTimestamp": 1_700_001_000_000_u64,
         }
     }));
 
@@ -9072,12 +9658,12 @@ async fn test_query_order_oid_fallback_runs_when_cloid_request_errors() {
                 "side": "B",
                 "limitPx": "95000.0",
                 "sz": "0.0",
-                "oid": 900003,
-                "timestamp": 1700000000000u64,
+                "oid": 900_003,
+                "timestamp": 1_700_000_000_000_u64,
                 "origSz": "0.001",
             },
             "status": "filled",
-            "statusTimestamp": 1700001000000u64,
+            "statusTimestamp": 1_700_001_000_000_u64,
         }
     }));
 
@@ -9125,8 +9711,8 @@ async fn test_query_order_cloid_only_without_cached_voi() {
         "side": "B",
         "limitPx": "95000.0",
         "sz": "0.001",
-        "oid": 900004,
-        "timestamp": 1700000000000u64,
+        "oid": 900_004,
+        "timestamp": 1_700_000_000_000_u64,
         "origSz": "0.001",
         "cloid": cloid_hex,
     }]));
@@ -9776,6 +10362,81 @@ fn make_outcome_limit_order(id: &str, reduce_only: bool) -> OrderAny {
 }
 
 #[rstest]
+#[case::single(false)]
+#[case::list(true)]
+#[tokio::test]
+async fn test_submit_denies_unsupported_outcome_order_type(#[case] batch: bool) {
+    let state = TestServerState::default();
+    let exchange_count = state.exchange_request_count.clone();
+    let addr = start_mock_server(state).await;
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    client.start().unwrap();
+    let instrument_id = InstrumentId::from("+50.HYPERLIQUID");
+    let order = OrderTestBuilder::new(OrderType::StopMarket)
+        .instrument_id(instrument_id)
+        .client_order_id(ClientOrderId::from("O-OUTCOME-STOP"))
+        .quantity(Quantity::from("1"))
+        .trigger_price(Price::from("0.5"))
+        .trigger_type(TriggerType::LastPrice)
+        .build();
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, None, false)
+        .unwrap();
+
+    if batch {
+        let list = OrderList::new(
+            OrderListId::from("OL-OUTCOME-STOP"),
+            instrument_id,
+            order.strategy_id(),
+            vec![order.client_order_id()],
+            UnixNanos::default(),
+        );
+
+        client
+            .submit_order_list(SubmitOrderList::new(
+                order.trader_id(),
+                Some(*HYPERLIQUID_CLIENT_ID),
+                order.strategy_id(),
+                list,
+                vec![order.init_event().clone()],
+                None,
+                None,
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+            ))
+            .unwrap();
+    } else {
+        client
+            .submit_order(SubmitOrder::from_order(
+                &order,
+                order.trader_id(),
+                Some(*HYPERLIQUID_CLIENT_ID),
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+            ))
+            .unwrap();
+    }
+
+    let event = rx.try_recv().unwrap();
+
+    let ExecutionEvent::Order(OrderEventAny::Denied(denied)) = event else {
+        panic!("Expected OrderDenied, was {event:?}");
+    };
+
+    assert_eq!(denied.client_order_id, order.client_order_id());
+    assert_eq!(denied.reason, "UNSUPPORTED_ORDER_TYPE: STOP_MARKET");
+    assert_eq!(
+        rx.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty
+    );
+    assert_eq!(*exchange_count.lock().await, 0);
+}
+
+#[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_submit_order_list_denies_outcome_reduce_only() {
     // submit_order_list runs validate_order_for_hyperliquid before asset
@@ -10410,7 +11071,7 @@ async fn test_submit_market_order_uses_resolved_slippage_from_params() {
         .add_order(order.clone(), None, None, false)
         .unwrap();
 
-    let params = Params::new([("market_order_slippage_bps".to_string(), json!(2000u64))].into());
+    let params = Params::new([("market_order_slippage_bps".to_string(), json!(2000_u64))].into());
     client
         .submit_order(make_submit_cmd_with_params(&order, params))
         .unwrap();
@@ -10664,7 +11325,7 @@ async fn test_submit_order_list_per_order_inner_error_rejects_only_failing() {
             "type": "order",
             "data": {
                 "statuses": [
-                    {"resting": {"oid": 70001u64}},
+                    {"resting": {"oid": 70001_u64}},
                     {"error": "Order rejected: insufficient margin"},
                 ]
             }
@@ -11606,15 +12267,15 @@ async fn test_generate_order_status_reports_retains_open_reports_outside_time_ra
     *state.frontend_open_orders_response.lock().await = Some(json!([
         {
             "coin": "BTC", "side": "B", "limitPx": "95000.0", "sz": "0.001",
-            "oid": 100001u64, "timestamp": 1700000000000u64, "origSz": "0.001",
+            "oid": 100_001_u64, "timestamp": 1_700_000_000_000_u64, "origSz": "0.001",
         },
         {
             "coin": "BTC", "side": "B", "limitPx": "95100.0", "sz": "0.002",
-            "oid": 100002u64, "timestamp": 1700000010000u64, "origSz": "0.002",
+            "oid": 100_002_u64, "timestamp": 1_700_000_010_000_u64, "origSz": "0.002",
         },
         {
             "coin": "BTC", "side": "B", "limitPx": "95200.0", "sz": "0.003",
-            "oid": 100003u64, "timestamp": 1700000020000u64, "origSz": "0.003",
+            "oid": 100_003_u64, "timestamp": 1_700_000_020_000_u64, "origSz": "0.003",
         },
     ]));
 
@@ -11639,7 +12300,8 @@ async fn test_generate_order_status_reports_retains_open_reports_outside_time_ra
     assert_eq!(reports.len(), 3);
 
     // Set the cutoff between the first and second order.
-    let cutoff = UnixNanos::from(1_700_000_005_000_000_000u64);
+    let cutoff = UnixNanos::from(1_700_000_005_000_000_000_u64);
+
     let cmd_start = GenerateOrderStatusReports::new(
         UUID4::new(),
         UnixNanos::default(),
@@ -11656,7 +12318,8 @@ async fn test_generate_order_status_reports_retains_open_reports_outside_time_ra
     assert_eq!(reports.len(), 3);
 
     // Set the end before the third order.
-    let end = UnixNanos::from(1_700_000_015_000_000_000u64);
+    let end = UnixNanos::from(1_700_000_015_000_000_000_u64);
+
     let cmd_end = GenerateOrderStatusReports::new(
         UUID4::new(),
         UnixNanos::default(),
@@ -11709,23 +12372,23 @@ async fn test_generate_fill_reports_filters_time_range(#[values(false, true)] wo
     *state.user_fills_response.lock().await = Some(json!([
         {
             "coin": "BTC", "px": "50000.0", "sz": "0.001", "side": "B",
-            "time": 1_700_000_000_000u64, "startPosition": "0",
+            "time": 1_700_000_000_000_u64, "startPosition": "0",
             "dir": "Open Long", "closedPnl": "0", "hash": "0xaaaa",
-            "oid": 1u64, "crossed": true, "fee": "0.01", "tid": 1u64,
+            "oid": 1_u64, "crossed": true, "fee": "0.01", "tid": 1_u64,
             "feeToken": "USDC",
         },
         {
             "coin": "BTC", "px": "50100.0", "sz": "0.002", "side": "B",
-            "time": 1_700_000_010_000u64, "startPosition": "0",
+            "time": 1_700_000_010_000_u64, "startPosition": "0",
             "dir": "Open Long", "closedPnl": "0", "hash": "0xbbbb",
-            "oid": 2u64, "crossed": true, "fee": "0.02", "tid": 2u64,
+            "oid": 2_u64, "crossed": true, "fee": "0.02", "tid": 2_u64,
             "feeToken": "USDC",
         },
         {
             "coin": "BTC", "px": "50200.0", "sz": "0.003", "side": "B",
-            "time": 1_700_000_020_000u64, "startPosition": "0",
+            "time": 1_700_000_020_000_u64, "startPosition": "0",
             "dir": "Open Long", "closedPnl": "0", "hash": "0xcccc",
-            "oid": 3u64, "crossed": true, "fee": "0.03", "tid": 3u64,
+            "oid": 3_u64, "crossed": true, "fee": "0.03", "tid": 3_u64,
             "feeToken": "USDC",
         },
     ]));
@@ -11735,8 +12398,8 @@ async fn test_generate_fill_reports_filters_time_range(#[values(false, true)] wo
     add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
     client.connect().await.unwrap();
 
-    let cutoff = UnixNanos::from(1_700_000_005_000_000_000u64);
-    let end = UnixNanos::from(1_700_000_015_000_000_000u64);
+    let cutoff = UnixNanos::from(1_700_000_005_000_000_000_u64);
+    let end = UnixNanos::from(1_700_000_015_000_000_000_u64);
 
     let cmd_none = GenerateFillReports::new(
         UUID4::new(),
@@ -11959,15 +12622,15 @@ async fn test_generate_mass_status_reconciles_fill_cloid(
     }
 
     *state.user_fills_response.lock().await = Some(fills);
-    let mut historical = historical_order("BTC", 900029);
+    let mut historical = historical_order("BTC", 900_029);
     historical["order"]["cloid"] = json!(cloid);
     historical["order"]["limitPx"] = json!("92000");
     historical["order"]["origSz"] = json!("0.001");
-    historical["statusTimestamp"] = json!(1_700_000_002_000u64);
+    historical["statusTimestamp"] = json!(1_700_000_002_000_u64);
     let mut accepted = historical.clone();
     accepted["order"]["sz"] = json!("0.001");
     accepted["status"] = json!("open");
-    accepted["statusTimestamp"] = json!(1_700_000_000_000u64);
+    accepted["statusTimestamp"] = json!(1_700_000_000_000_u64);
     *state.historical_orders_response.lock().await = Some(if with_order_report {
         json!([historical, accepted])
     } else {
@@ -12334,7 +12997,7 @@ async fn test_generate_mass_status_declares_capped_history_window(
     #[values(false, true)] usable_edge: bool,
 ) {
     let state = TestServerState::default();
-    let edge_ms = 1_754_000_000_001u64;
+    let edge_ms = 1_754_000_000_001_u64;
 
     let fill_count = if saturate_historical_orders {
         4
@@ -12446,21 +13109,21 @@ async fn test_generate_mass_status_capped_history_projects_fills_order_only(
 
     let mut closing_fill = user_fill("BTC", 2);
     closing_fill["side"] = json!("A");
-    closing_fill["time"] = json!(1_700_000_001_000u64);
+    closing_fill["time"] = json!(1_700_000_001_000_u64);
     closing_fill["startPosition"] = json!("0.10000");
     closing_fill["dir"] = json!("Close Long");
     let mut closing_order = historical_order("BTC", 2);
     closing_order["order"]["side"] = json!("A");
     closing_order["order"]["orderType"] = json!("Market");
     closing_order["order"]["tif"] = json!("Ioc");
-    closing_order["statusTimestamp"] = json!(1_700_000_001_001u64);
+    closing_order["statusTimestamp"] = json!(1_700_000_001_001_u64);
     let mut fills = vec![closing_fill];
     let mut orders = vec![closing_order];
 
     if capped {
         fills.extend((3..2_002).map(|oid| {
             let mut fill = user_fill("ETH", oid);
-            fill["time"] = json!(1_700_000_002_000u64);
+            fill["time"] = json!(1_700_000_002_000_u64);
             fill
         }));
     } else {
@@ -12576,15 +13239,15 @@ async fn test_generate_mass_status_lookback_filters_only_fills(
     *state.frontend_open_orders_response.lock().await = Some(json!([
         {
             "coin": "BTC", "side": "B", "limitPx": "95000.0", "sz": "0.001",
-            "oid": 200001u64, "timestamp": 1u64, "origSz": "0.001",
+            "oid": 200_001_u64, "timestamp": 1_u64, "origSz": "0.001",
         },
     ]));
     let fills = json!([
         {
             "coin": "BTC", "px": "50000.0", "sz": "0.001", "side": "B",
-            "time": 1u64, "startPosition": "0",
+            "time": 1_u64, "startPosition": "0",
             "dir": "Open Long", "closedPnl": "0", "hash": "0xaaaa",
-            "oid": 200001u64, "crossed": true, "fee": "0.01", "tid": 1u64,
+            "oid": 200_001_u64, "crossed": true, "fee": "0.01", "tid": 1_u64,
             "feeToken": "USDC",
         },
     ]);
@@ -12631,16 +13294,16 @@ async fn test_generate_mass_status_reconstructs_filled_order_for_retained_fill()
     *state.user_fills_response.lock().await = Some(json!([
         {
             "coin": "BTC", "px": "50000.0", "sz": "0.001", "side": "B",
-            "time": 1_754_000_000_000u64, "startPosition": "0",
+            "time": 1_754_000_000_000_u64, "startPosition": "0",
             "dir": "Open Long", "closedPnl": "0", "hash": "0xbbbb",
-            "oid": 200002u64, "crossed": true, "fee": "0.01", "tid": 2u64,
+            "oid": 200_002_u64, "crossed": true, "fee": "0.01", "tid": 2_u64,
             "feeToken": "USDC",
         },
         {
             "coin": "BTC", "px": "49940.0", "sz": "0.001", "side": "A",
-            "time": 1_754_000_001_000u64, "startPosition": "0.001",
+            "time": 1_754_000_001_000_u64, "startPosition": "0.001",
             "dir": "Close Long", "closedPnl": "-0.06", "hash": "0xcccc",
-            "oid": 200003u64, "crossed": true, "fee": "0.01", "tid": 3u64,
+            "oid": 200_003_u64, "crossed": true, "fee": "0.01", "tid": 3_u64,
             "feeToken": "USDC",
         }
     ]));
@@ -12648,44 +13311,44 @@ async fn test_generate_mass_status_reconstructs_filled_order_for_retained_fill()
         {
             "order": {
                 "coin": "BTC", "side": "B", "limitPx": "50000.0", "sz": "0",
-                "oid": 200002u64, "timestamp": 1_754_000_000_000u64,
+                "oid": 200_002_u64, "timestamp": 1_754_000_000_000_u64,
                 "origSz": "0.001", "reduceOnly": false, "orderType": "Limit",
                 "tif": "Ioc", "cloid": "0x00000000000000000000000000000002"
             },
             "status": "filled",
-            "statusTimestamp": 1_754_000_000_001u64
+            "statusTimestamp": 1_754_000_000_001_u64
         },
         {
             "order": {
                 "coin": "BTC", "side": "B", "limitPx": "50000.0", "sz": "0.001",
-                "oid": 200002u64, "timestamp": 1_754_000_000_000u64,
+                "oid": 200_002_u64, "timestamp": 1_754_000_000_000_u64,
                 "origSz": "0.001", "reduceOnly": false, "orderType": "Limit",
                 "tif": "Ioc", "cloid": "0x00000000000000000000000000000002"
             },
             "status": "open",
-            "statusTimestamp": 1_754_000_000_000u64
+            "statusTimestamp": 1_754_000_000_000_u64
         },
         {
             "order": {
                 "coin": "BTC", "side": "A", "limitPx": "49940.0", "sz": "0",
-                "oid": 200003u64, "timestamp": 1_754_000_001_000u64,
+                "oid": 200_003_u64, "timestamp": 1_754_000_001_000_u64,
                 "origSz": "0.001", "reduceOnly": true, "orderType": "Stop Market",
                 "triggerPx": "0.0", "isTrigger": false,
                 "tif": null, "cloid": "0x00000000000000000000000000000003"
             },
             "status": "filled",
-            "statusTimestamp": 1_754_000_001_001u64
+            "statusTimestamp": 1_754_000_001_001_u64
         },
         {
             "order": {
                 "coin": "BTC", "side": "A", "limitPx": "49940.0", "sz": "0.001",
-                "oid": 200003u64, "timestamp": 1_754_000_001_000u64,
+                "oid": 200_003_u64, "timestamp": 1_754_000_001_000_u64,
                 "origSz": "0.001", "reduceOnly": true, "orderType": "Stop Market",
                 "triggerPx": "49950.0", "isTrigger": true,
                 "tif": null, "cloid": "0x00000000000000000000000000000003"
             },
             "status": "open",
-            "statusTimestamp": 1_754_000_001_000u64
+            "statusTimestamp": 1_754_000_001_000_u64
         }
     ]));
     let addr = start_mock_server(state).await;
@@ -12729,7 +13392,7 @@ fn capped_stop_fill(sz: &str, time_ms: u64, tid: u64) -> Value {
         "coin": "BTC", "px": "49900.0", "sz": sz, "side": "A",
         "time": time_ms, "startPosition": "0.0015",
         "dir": "Close Long", "closedPnl": "-0.05", "hash": "0xdddd",
-        "oid": 200004u64, "crossed": true, "fee": "0.01", "tid": tid,
+        "oid": 200_004_u64, "crossed": true, "fee": "0.01", "tid": tid,
         "feeToken": "USDC",
     })
 }
@@ -12739,25 +13402,25 @@ fn capped_stop_history(status: &str, sz: &str, reduce_only: bool) -> Value {
         {
             "order": {
                 "coin": "BTC", "side": "A", "limitPx": "49400.0", "sz": sz,
-                "oid": 200004u64, "timestamp": 1_754_000_001_000u64,
+                "oid": 200_004_u64, "timestamp": 1_754_000_001_000_u64,
                 "origSz": "0.002", "reduceOnly": reduce_only, "orderType": "Stop Market",
                 "triggerPx": "0.0", "isTrigger": false, "triggerCondition": "Triggered",
                 "tif": "Gtc", "cloid": "0x00000000000000000000000000000004"
             },
             "status": status,
-            "statusTimestamp": 1_754_000_001_000u64
+            "statusTimestamp": 1_754_000_001_000_u64
         },
         {
             "order": {
                 "coin": "BTC", "side": "A", "limitPx": "49500.0", "sz": "0.002",
-                "oid": 200004u64, "timestamp": 1_754_000_000_000u64,
+                "oid": 200_004_u64, "timestamp": 1_754_000_000_000_u64,
                 "origSz": "0.002", "reduceOnly": reduce_only, "orderType": "Stop Market",
                 "triggerPx": "49950.0", "isTrigger": true,
                 "triggerCondition": "Price below 49950",
                 "tif": null, "cloid": "0x00000000000000000000000000000004"
             },
             "status": "open",
-            "statusTimestamp": 1_754_000_000_000u64
+            "statusTimestamp": 1_754_000_000_000_u64
         }
     ])
 }
@@ -12771,7 +13434,8 @@ fn pad_to_venue_cap(rows: &mut Value, template: &Value, oid_key: &[&str]) {
         for key in &oid_key[..oid_key.len() - 1] {
             target = &mut target[*key];
         }
-        target[oid_key[oid_key.len() - 1]] = json!(300_000u64 + rows.len() as u64);
+
+        target[oid_key[oid_key.len() - 1]] = json!(300_000_u64 + rows.len() as u64);
         rows.push(row);
     }
 }
@@ -12914,7 +13578,7 @@ async fn test_generate_mass_status_uses_instruments_before_connect() {
 
 #[rstest]
 #[case::unbounded(None)]
-#[case::bounded(Some(60u64))]
+#[case::bounded(Some(60_u64))]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_generate_mass_status_clean_empty_snapshot_is_authoritative(
     #[case] lookback_mins: Option<u64>,
@@ -13193,8 +13857,8 @@ async fn test_generate_order_status_report_fails_closed_when_cloid_row_unusable(
         "side": "B",
         "limitPx": "100.0",
         "sz": "1.0",
-        "oid": 333333,
-        "timestamp": 1700000000000u64,
+        "oid": 333_333,
+        "timestamp": 1_700_000_000_000_u64,
         "origSz": "1.0",
         "cloid": cloid_hex,
     }]));
@@ -13954,8 +14618,8 @@ async fn test_report_tasks_match_inline_fields() {
         UnixNanos::default(),
         instrument,
         None,
-        Some(UnixNanos::from(1_700_000_000_000_000_000u64)),
-        Some(UnixNanos::from(1_700_000_000_000_000_000u64)),
+        Some(UnixNanos::from(1_700_000_000_000_000_000_u64)),
+        Some(UnixNanos::from(1_700_000_000_000_000_000_u64)),
         None,
         None,
     );
@@ -14329,12 +14993,20 @@ async fn test_report_task_observes_instrument_update_during_collection() {
         .await
         .unwrap();
     add_test_perp_instrument_to_cache(&cache);
-    let instrument = cache
+
+    let InstrumentAny::CryptoPerpetual(mut instrument) = cache
         .borrow()
         .instrument(&InstrumentId::from(HYPERLIQUID_TEST_INSTRUMENT))
         .unwrap()
-        .clone();
-    client.on_instrument(instrument);
+        .clone()
+    else {
+        unreachable!();
+    };
+
+    let ts = get_atomic_clock_realtime().get_time_ns();
+    instrument.ts_event = ts;
+    instrument.ts_init = ts;
+    client.on_instrument(InstrumentAny::CryptoPerpetual(instrument));
     state.info_release.notify_one();
     worker.await.unwrap();
     let report = (task.finish)().unwrap().unwrap();
@@ -14623,7 +15295,7 @@ async fn test_execution_product_scope_mass_status(
     *state.perp_clearinghouse_response.lock().await = Some(clearinghouse_position("BTC"));
     *state.spot_clearinghouse_response.lock().await = Some(json!({"balances": [
         {"coin": "vntls:TOKEN", "token": 1, "total": "2", "hold": "0", "entryNtl": "1"},
-        {"coin": "+200", "token": 100000200, "total": "2", "hold": "0", "entryNtl": "1"},
+        {"coin": "+200", "token": 100_000_200, "total": "2", "hold": "0", "entryNtl": "1"},
     ]}));
     let addr = start_mock_server(state.clone()).await;
     let mut config = create_test_exec_config(addr);
@@ -14885,7 +15557,7 @@ async fn test_execution_product_scope_preserves_cached_perp_order_across_checks(
             events.is_empty(),
             "targeted check emitted events in cycle {cycle}"
         );
-        assert_eq!(manager.recon_check_retry_count(&client_order_id), cycle);
+        assert_eq!(manager.recon_check_retry_count(&client_order_id), 0);
 
         let queries = manager.check_open_order_queries();
         let [TradingCommand::QueryOrder(query)] = queries.as_slice() else {
@@ -14904,6 +15576,10 @@ async fn test_execution_product_scope_preserves_cached_perp_order_across_checks(
         let cached = cache.order(&client_order_id).unwrap();
         assert_eq!(cached.status(), OrderStatus::Accepted, "cycle {cycle}");
         assert_eq!(cached.venue_order_id(), Some(venue_order_id));
+        assert_eq!(
+            cache.client_id(&client_order_id),
+            Some(&*HYPERLIQUID_CLIENT_ID)
+        );
     }
 
     let requests = state.info_requests.lock().await;
@@ -15142,7 +15818,7 @@ async fn test_execution_product_scope_batch_cancel_keeps_allowed_entries() {
     let action = state.last_exchange_action.lock().await.clone().unwrap();
     assert_eq!(action["type"], "cancel");
     assert_eq!(action["cancels"].as_array().unwrap().len(), 1);
-    assert_eq!(action["cancels"][0]["o"], 900029);
+    assert_eq!(action["cancels"][0]["o"], 900_029);
     client.disconnect().await.unwrap();
 }
 
@@ -15458,7 +16134,7 @@ async fn test_execution_product_scope_outcome_settlement_poll(
     }]);
     *state.outcome_meta_response.lock().await = Some(meta);
     *state.spot_clearinghouse_response.lock().await = Some(json!({"balances": [
-        {"coin": "+10", "token": 100000010, "total": "2", "hold": "0", "entryNtl": "1"},
+        {"coin": "+10", "token": 100_000_010, "total": "2", "hold": "0", "entryNtl": "1"},
     ]}));
     let addr = start_mock_server(state.clone()).await;
     let mut config = create_test_exec_config(addr);
@@ -15606,7 +16282,7 @@ async fn test_execution_product_scope_hip3_commands_and_reports(
 
     if allowed {
         let action = state.last_exchange_action.lock().await.clone().unwrap();
-        assert_eq!(action["orders"][0]["a"], 110000);
+        assert_eq!(action["orders"][0]["a"], 110_000);
     }
     let mut cmd = make_status_report_cmd(None, Some(VenueOrderId::from("8001")));
     cmd.instrument_id = None;

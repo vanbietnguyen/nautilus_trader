@@ -163,7 +163,6 @@ async fn handle_polybolt_socket(mut socket: WebSocket, state: TestServerState) {
 
         let Some(result) = result else { break };
         let Ok(message) = result else { break };
-
         match message {
             AxumWsMessage::Text(text) => {
                 let Ok(payload) = serde_json::from_str::<Value>(&text) else {
@@ -175,7 +174,6 @@ async fn handle_polybolt_socket(mut socket: WebSocket, state: TestServerState) {
                     .lock()
                     .await
                     .push(recorded_payload(&payload));
-
                 let replies = if payload["op"] == "auth" {
                     state.auth_counts.lock()[connection] += 1;
                     auth_replies(&state, &payload)
@@ -250,7 +248,6 @@ fn subscription_replies(
 
     for subscription in payload["subscriptions"].as_array().unwrap() {
         let channel = subscription["channel"].as_str().unwrap();
-
         let (channel, fixture) = if channel == "price.crypto" {
             ("price.crypto", CRYPTO_SNAPSHOT_FIXTURE)
         } else {
@@ -370,11 +367,12 @@ pub(crate) fn crypto_twap_data_type(symbol: &str, window_seconds: u64) -> DataTy
         ]
         .into(),
     );
+
     DataType::new("PolymarketCryptoTwap", Some(metadata), None)
 }
 
 pub(crate) fn price_timestamp_ms(sequence: u64, point: usize) -> u64 {
-    1791355667000 + sequence * 10 + point as u64
+    1_791_355_667_000 + sequence * 10 + point as u64
 }
 
 pub(crate) fn fixture_json(fixture: &str) -> Value {

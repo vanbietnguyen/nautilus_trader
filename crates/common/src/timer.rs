@@ -38,6 +38,8 @@ use nautilus_core::{
 use pyo3::{Py, PyAny, Python};
 use ustr::Ustr;
 
+use crate::actor::PublicationScope;
+
 /// Returns a positive nanosecond interval, coercing zero to one nanosecond.
 #[must_use]
 pub fn create_valid_interval(interval_ns: DurationNanos) -> NonZeroU64 {
@@ -61,7 +63,7 @@ pub trait TimerSchedule: Debug + Send + Sync {
 }
 
 /// The spacing or deadline source for consecutive events of a recurring timer.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum TimerInterval {
     /// A fixed interval in nanoseconds.
     Fixed(NonZeroU64),
@@ -399,10 +401,15 @@ impl TimeEventHandler {
 
     /// Dispatches the event to the installed message-bus tap, then invokes its callback.
     ///
+    /// The tap and the callback run in one publication scope. If called inside another publication,
+    /// callbacks queued in this scope run after that publication's pending callbacks.
+    ///
     /// # Panics
     ///
-    /// Panics if the message-bus tap or a Rust callback panics. The panic propagates to the caller.
+    /// Panics if the message-bus tap or a Rust callback panics. The panic propagates to the caller
+    /// and latches a fatal callback dispatch failure.
     pub fn run(self) {
+        let _publication = PublicationScope::enter();
         let Self { event, callback } = self;
         crate::msgbus::dispatch_tap_time_event(&event);
         callback.call(event);
@@ -439,6 +446,7 @@ fn cmp_time_events(left: &TimeEvent, right: &TimeEvent) -> Ordering {
 
 pub(crate) trait Timer {
     fn is_expired(&self) -> bool;
+
     fn cancel(&mut self);
 }
 
@@ -615,8 +623,8 @@ mod tests {
     };
     #[cfg(feature = "python")]
     use crate::logging::{
-        arm_shutdown_on_error, disarm_shutdown_on_error, init_logging,
-        take_shutdown_on_error_trigger,
+        arm_shutdown_on_error, disarm_shutdown_on_error, init_logging, logger::LoggerConfig,
+        take_shutdown_on_error_trigger, writer::FileWriterConfig,
     };
     use crate::{
         calendar::CalendarSchedule,
@@ -706,6 +714,7 @@ mod tests {
             None,
             false,
         );
+
         let _: Vec<TimeEvent> = timer.advance(UnixNanos::from(1)).collect();
         let _: Vec<TimeEvent> = timer.advance(UnixNanos::from(2)).collect();
         let _: Vec<TimeEvent> = timer.advance(UnixNanos::from(3)).collect();
@@ -723,6 +732,7 @@ mod tests {
             None,
             false,
         );
+
         assert_eq!(timer.advance(UnixNanos::from(1)).count(), 1);
         assert!(!timer.is_expired);
     }
@@ -736,6 +746,7 @@ mod tests {
             Some(UnixNanos::from(2)),
             false,
         );
+
         assert_eq!(timer.advance(UnixNanos::from(2)).count(), 2);
         assert!(timer.is_expired);
     }
@@ -749,6 +760,7 @@ mod tests {
             Some(UnixNanos::from(5)),
             false,
         );
+
         assert_eq!(timer.advance(UnixNanos::from(5)).count(), 5);
         assert!(timer.is_expired);
     }
@@ -762,6 +774,7 @@ mod tests {
             Some(UnixNanos::from(5)),
             false,
         );
+
         assert_eq!(timer.advance(UnixNanos::from(10)).count(), 5);
         assert!(timer.is_expired);
     }
@@ -775,6 +788,7 @@ mod tests {
             None,
             false,
         );
+
         assert_eq!(
             timer.advance(UnixNanos::from(5)).count(),
             1,
@@ -844,6 +858,7 @@ mod tests {
             ),
             callback.clone(),
         );
+
         let earlier_name = TimeEventHandler::new(
             TimeEvent::new(
                 Ustr::from("SPREAD_QUOTE_ESM4"),
@@ -853,6 +868,7 @@ mod tests {
             ),
             callback.clone(),
         );
+
         let later_init = TimeEventHandler::new(
             TimeEvent::new(
                 Ustr::from("SPREAD_QUOTE_ESM4"),
@@ -862,6 +878,7 @@ mod tests {
             ),
             callback.clone(),
         );
+
         let later_id = TimeEventHandler::new(
             TimeEvent::new(
                 Ustr::from("SPREAD_QUOTE_ESM4"),
@@ -886,6 +903,7 @@ mod tests {
             100.into(),
             10.into(),
         ));
+
         let variants = [
             base.clone(),
             ScheduledTimeEvent::new(TimeEvent::new(
@@ -957,9 +975,9 @@ mod tests {
                 10.into(),
             ),
         ];
+
         let insertion_order = [4, 1, 3, 0, 2];
         let mut heap = BinaryHeap::new();
-
         for index in insertion_order {
             heap.push(ScheduledTimeEvent::new(expected[index].clone()));
         }
@@ -978,8 +996,8 @@ mod tests {
         let _guard = init_logging(
             "TRADER-001".into(),
             UUID4::new(),
-            Default::default(),
-            Default::default(),
+            LoggerConfig::default(),
+            FileWriterConfig::default(),
         )
         .unwrap();
         Python::attach(|py| {
@@ -1007,6 +1025,7 @@ def callback(event):
                 UnixNanos::from(10),
                 UnixNanos::from(11),
             );
+
             arm_shutdown_on_error(shutdown);
             callback.call(event.clone());
             let trigger = take_shutdown_on_error_trigger();
@@ -1122,6 +1141,7 @@ def callback(event):
             UnixNanos::from(100),
             UnixNanos::from(99),
         );
+
         let tap = Rc::new(RecordingTimeEventTap::default());
         let callback_seen: Rc<RefCell<Vec<TimeEvent>>> = Rc::new(RefCell::new(Vec::new()));
         let expected_topic = MessagingSwitchboard::time_event_topic().to_string();
@@ -1156,16 +1176,16 @@ def callback(event):
 
     fn timer_operation_strategy() -> impl Strategy<Value = TimerOperation> {
         prop_oneof![
-            8 => (0u64..=1000).prop_map(TimerOperation::AdvanceTime),
+            8 => (0_u64..=1000).prop_map(TimerOperation::AdvanceTime),
             2 => Just(TimerOperation::Cancel),
         ]
     }
 
     fn timer_config_strategy() -> impl Strategy<Value = (u64, u64, Option<u64>, bool)> {
         (
-            1u64..=1000,
+            1_u64..=1000,
             timer_start_time_strategy(),
-            prop::option::of(0u64..=20_000),
+            prop::option::of(0_u64..=20_000),
             prop::bool::ANY,
         )
             .prop_map(
@@ -1182,8 +1202,8 @@ def callback(event):
 
     fn timer_start_time_strategy() -> impl Strategy<Value = u64> {
         prop_oneof![
-            6 => 0u64..=u64::MAX - TIMER_TIME_HEADROOM,
-            2 => 0u64..=1_000_000,
+            6 => 0_u64..=u64::MAX - TIMER_TIME_HEADROOM,
+            2 => 0_u64..=1_000_000,
             1 => Just(1_700_000_000_000_000_000),
             1 => Just(u64::MAX - TIMER_TIME_HEADROOM),
         ]
@@ -1210,7 +1230,6 @@ def callback(event):
         );
 
         let mut current_time = start_time_ns;
-
         let mut expected_next = if fire_immediately {
             start_time_ns
         } else {
@@ -1320,10 +1339,10 @@ def callback(event):
 
         #[rstest]
         fn prop_timer_advance_batching_is_consistent(
-            interval_ns in 1u64..=1000,
+            interval_ns in 1_u64..=1000,
             start_time_ns in timer_start_time_strategy(),
             fire_immediately in prop::bool::ANY,
-            advance_count in 1u64..=20,
+            advance_count in 1_u64..=20,
         ) {
             let mut timer = VirtualTimer::new(
                 Ustr::from("CONSISTENCY_TEST"),
@@ -1411,6 +1430,6 @@ def callback(event):
     }
 
     fn terminal_time_strategy() -> impl Strategy<Value = (u64, u64)> {
-        (1u64..=1000).prop_flat_map(|interval_ns| (Just(interval_ns), 0u64..interval_ns))
+        (1_u64..=1000).prop_flat_map(|interval_ns| (Just(interval_ns), 0_u64..interval_ns))
     }
 }

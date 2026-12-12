@@ -23,6 +23,9 @@
 //!
 //! Adding or subtracting two `Price` values requires matching effective fixed-point scales.
 //! These operations panic on a scale mismatch.
+//! An intermediate result can exceed the domain bounds if it fits the backing integer.
+//! Use [`Price::from_raw_checked`] to validate a completed result. The constructor also
+//! accepts price sentinels.
 //! Comparisons and hashes account for scale differences without rounding.
 //! Without the `defi` feature, constructors restrict values to a single storage scale.
 //!
@@ -80,10 +83,6 @@ use crate::deserialization::StringInput;
 #[cfg(feature = "defi")]
 use crate::types::fixed::MAX_FLOAT_PRECISION;
 
-// -----------------------------------------------------------------------------
-// PriceRaw
-// -----------------------------------------------------------------------------
-
 // Use 128-bit integers when either `high-precision` or `defi` features are enabled. This is
 // required for the extended 18-decimal wei precision used in DeFi contexts.
 
@@ -92,8 +91,6 @@ pub type PriceRaw = i128;
 
 #[cfg(not(feature = "high-precision"))]
 pub type PriceRaw = i64;
-
-// -----------------------------------------------------------------------------
 
 /// The maximum raw price integer value.
 ///
@@ -125,10 +122,6 @@ pub const PRICE_UNDEF: PriceRaw = PriceRaw::MAX;
 /// The sentinel value for an error or invalid price.
 pub const PRICE_ERROR: PriceRaw = PriceRaw::MIN;
 
-// -----------------------------------------------------------------------------
-// PRICE_MAX
-// -----------------------------------------------------------------------------
-
 /// The maximum valid price value that can be represented.
 #[cfg(feature = "high-precision")]
 pub const PRICE_MAX: f64 = 17_014_118_346_046.0;
@@ -137,10 +130,6 @@ pub const PRICE_MAX: f64 = 17_014_118_346_046.0;
 /// The maximum valid price value that can be represented.
 pub const PRICE_MAX: f64 = 9_223_372_036.0;
 
-// -----------------------------------------------------------------------------
-// PRICE_MIN
-// -----------------------------------------------------------------------------
-
 #[cfg(feature = "high-precision")]
 /// The minimum valid price value that can be represented.
 pub const PRICE_MIN: f64 = -17_014_118_346_046.0;
@@ -148,8 +137,6 @@ pub const PRICE_MIN: f64 = -17_014_118_346_046.0;
 #[cfg(not(feature = "high-precision"))]
 /// The minimum valid price value that can be represented.
 pub const PRICE_MIN: f64 = -9_223_372_036.0;
-
-// -----------------------------------------------------------------------------
 
 /// The sentinel `Price` representing an error, returned by C FFI functions that
 /// cannot signal errors through `Option` or `Result`.
@@ -298,6 +285,7 @@ impl Price {
     #[must_use]
     pub fn max(precision: u8) -> Self {
         check_fixed_precision(precision).expect_display(FAILED);
+
         Self {
             raw: PRICE_RAW_MAX,
             precision,
@@ -312,6 +300,7 @@ impl Price {
     #[must_use]
     pub fn min(precision: u8) -> Self {
         check_fixed_precision(precision).expect_display(FAILED);
+
         Self {
             raw: PRICE_RAW_MIN,
             precision,
@@ -374,8 +363,10 @@ impl Price {
         })
     }
 
+    /// Returns whether this price is an undefined or error sentinel.
+    #[must_use]
     #[inline]
-    fn is_sentinel(self) -> bool {
+    pub fn is_sentinel(self) -> bool {
         // ERROR_PRICE uses precision == u8::MAX as its sentinel marker, distinct from
         // valid high-precision values (e.g. defi `from_wei` uses precision 18 which is
         // > FIXED_PRECISION but is not a sentinel).
@@ -557,7 +548,6 @@ impl Price {
     #[must_use]
     pub fn from_mantissa_exponent(mantissa: i64, exponent: i8, precision: u8) -> Self {
         check_fixed_precision(precision).expect_display(FAILED);
-
         if mantissa == 0 {
             return Self { raw: 0, precision };
         }
@@ -717,11 +707,13 @@ impl Deref for Price {
 
 impl Neg for Price {
     type Output = Self;
+
     fn neg(self) -> Self::Output {
         // Preserve sentinel values (negating PRICE_ERROR would also overflow)
         if self.raw == PRICE_ERROR || self.raw == PRICE_UNDEF {
             return self;
         }
+
         Self {
             raw: -self.raw,
             precision: self.precision,
@@ -731,12 +723,14 @@ impl Neg for Price {
 
 impl Add for Price {
     type Output = Self;
+
     #[inline]
     fn add(self, rhs: Self) -> Self::Output {
         assert!(
             raw_scales_match(self.precision, rhs.precision),
             "Cannot add `Price` values with mismatched decimal scales"
         );
+
         Self {
             raw: self
                 .raw
@@ -749,12 +743,14 @@ impl Add for Price {
 
 impl Sub for Price {
     type Output = Self;
+
     #[inline]
     fn sub(self, rhs: Self) -> Self::Output {
         assert!(
             raw_scales_match(self.precision, rhs.precision),
             "Cannot subtract `Price` values with mismatched decimal scales"
         );
+
         Self {
             raw: self
                 .raw
@@ -767,6 +763,7 @@ impl Sub for Price {
 
 impl Add<Decimal> for Price {
     type Output = Decimal;
+
     fn add(self, rhs: Decimal) -> Self::Output {
         self.as_decimal() + rhs
     }
@@ -774,6 +771,7 @@ impl Add<Decimal> for Price {
 
 impl Sub<Decimal> for Price {
     type Output = Decimal;
+
     fn sub(self, rhs: Decimal) -> Self::Output {
         self.as_decimal() - rhs
     }
@@ -781,6 +779,7 @@ impl Sub<Decimal> for Price {
 
 impl Mul<Decimal> for Price {
     type Output = Decimal;
+
     fn mul(self, rhs: Decimal) -> Self::Output {
         self.as_decimal() * rhs
     }
@@ -788,6 +787,7 @@ impl Mul<Decimal> for Price {
 
 impl Div<Decimal> for Price {
     type Output = Decimal;
+
     fn div(self, rhs: Decimal) -> Self::Output {
         self.as_decimal() / rhs
     }
@@ -795,6 +795,7 @@ impl Div<Decimal> for Price {
 
 impl Add<f64> for Price {
     type Output = f64;
+
     fn add(self, rhs: f64) -> Self::Output {
         self.as_f64() + rhs
     }
@@ -802,6 +803,7 @@ impl Add<f64> for Price {
 
 impl Sub<f64> for Price {
     type Output = f64;
+
     fn sub(self, rhs: f64) -> Self::Output {
         self.as_f64() - rhs
     }
@@ -809,6 +811,7 @@ impl Sub<f64> for Price {
 
 impl Mul<f64> for Price {
     type Output = f64;
+
     fn mul(self, rhs: f64) -> Self::Output {
         self.as_f64() * rhs
     }
@@ -816,6 +819,7 @@ impl Mul<f64> for Price {
 
 impl Div<f64> for Price {
     type Output = f64;
+
     fn div(self, rhs: f64) -> Self::Output {
         self.as_f64() / rhs
     }
@@ -881,6 +885,7 @@ pub fn check_positive_price(value: Price, param: &str) -> CorrectnessResult<()> 
             type_name: "`Price`",
         });
     }
+
     Ok(())
 }
 
@@ -1705,6 +1710,20 @@ mod tests {
     }
 
     #[rstest]
+    fn test_arithmetic_allows_raw_intermediates() {
+        let one_unit = Price::from_raw(1, FIXED_PRECISION);
+        let max = Price::from_raw(PRICE_RAW_MAX, FIXED_PRECISION);
+        let min = Price::from_raw(PRICE_RAW_MIN, FIXED_PRECISION);
+        let above_max = max + one_unit;
+        let below_min = min - one_unit;
+
+        assert_eq!(above_max.raw(), PRICE_RAW_MAX + 1);
+        assert_eq!(below_min.raw(), PRICE_RAW_MIN - 1);
+        assert_eq!(above_max - one_unit, max);
+        assert_eq!(below_min + one_unit, min);
+    }
+
+    #[rstest]
     fn test_mixed_precision_add() {
         let p1 = Price::new(10.5, 1);
         let p2 = Price::new(5.25, 2);
@@ -1764,7 +1783,7 @@ mod tests {
 
     #[rstest]
     fn test_decode_raw_price_i64() {
-        let raw_scaled_by_1e9 = 42_000_000_000i64; // 42.0 * 10^9
+        let raw_scaled_by_1e9 = 42_000_000_000_i64; // 42.0 * 10^9
         let decoded = decode_raw_price_i64(raw_scaled_by_1e9);
         let price = Price::from_raw(decoded, FIXED_PRECISION);
         assert!(
@@ -2010,12 +2029,12 @@ mod property_tests {
     /// Strategy to exercise both typical and extreme precision values.
     fn precision_strategy() -> impl Strategy<Value = u8> {
         let upper = float_precision_upper_bound();
-        prop_oneof![Just(0u8), 0u8..=upper, Just(FIXED_PRECISION),]
+        prop_oneof![Just(0_u8), 0_u8..=upper, Just(FIXED_PRECISION),]
     }
 
     fn precision_strategy_non_zero() -> impl Strategy<Value = u8> {
         let upper = float_precision_upper_bound().max(1);
-        prop_oneof![Just(upper), Just(FIXED_PRECISION.max(1)), 1u8..=upper,]
+        prop_oneof![Just(upper), Just(FIXED_PRECISION.max(1)), 1_u8..=upper,]
     }
 
     /// Strategy to generate a valid (precision, raw) pair where raw is properly scaled.
@@ -2028,6 +2047,7 @@ mod property_tests {
             } else {
                 (10 as PriceRaw).pow(u32::from(FIXED_PRECISION - precision))
             };
+
             // Generate a base value, then multiply by scale to ensure valid raw
             let max_base = PRICE_RAW_MAX / scale;
             let min_base = PRICE_RAW_MIN / scale;
@@ -2050,6 +2070,7 @@ mod property_tests {
         if precision > crate::types::fixed::MAX_FLOAT_PRECISION {
             return false;
         }
+
         let precision_diff = u32::from(FIXED_PRECISION.saturating_sub(precision));
         let divisor = (10 as PriceRaw).pow(precision_diff);
         let rescaled_raw = raw / divisor;
@@ -2144,12 +2165,12 @@ mod property_tests {
         /// Property: String parsing should be consistent with precision inference
         #[rstest]
         fn prop_price_string_parsing_precision(
-            integral in 0u32..1_000_000,
-            fractional in 0u32..1_000_000,
+            integral in 0_u32..1_000_000,
+            fractional in 0_u32..1_000_000,
             precision in precision_strategy_non_zero()
         ) {
             // Create a decimal string with exactly 'precision' decimal places
-            let pow = 10u128.pow(u32::from(precision));
+            let pow = 10_u128.pow(u32::from(precision));
             let fractional_mod = u128::from(fractional) % pow;
             let fractional_str = format!("{:0width$}", fractional_mod, width = precision as usize);
             let price_str = format!("{integral}.{fractional_str}");
@@ -2190,8 +2211,8 @@ mod property_tests {
             }
         }
 
-        /// Property: checked_add agrees with Add when bounds and sentinel guards hold,
-        /// and returns None otherwise.
+        /// Property: `checked_add` agrees with `Add` when bounds and sentinel guards hold,
+        /// and returns `None` otherwise.
         #[rstest]
         fn prop_price_checked_add_matches_spec(
             a in price_value_strategy(),
@@ -2208,8 +2229,8 @@ mod property_tests {
             prop_assert_eq!(p_a.checked_add(p_b), expected);
         }
 
-        /// Property: checked_sub agrees with Sub when bounds and sentinel guards hold,
-        /// and returns None otherwise.
+        /// Property: `checked_sub` agrees with `Sub` when bounds and sentinel guards hold,
+        /// and returns `None` otherwise.
         #[rstest]
         fn prop_price_checked_sub_matches_spec(
             a in price_value_strategy(),
@@ -2228,7 +2249,7 @@ mod property_tests {
     }
 
     proptest! {
-        /// Property: as_decimal scale always matches precision
+        /// Property: `as_decimal` scale always matches precision
         #[rstest]
         fn prop_price_as_decimal_preserves_precision(
             (precision, raw) in valid_precision_raw_strategy()
@@ -2239,7 +2260,7 @@ mod property_tests {
             prop_assert_eq!(decimal.scale(), u32::from(precision));
         }
 
-        /// Property: as_decimal and Display produce the same string
+        /// Property: `as_decimal` and `Display` produce the same string
         #[rstest]
         fn prop_price_as_decimal_matches_display(
             value in price_value_strategy().prop_filter("Reasonable values", |&x| x.abs() < 1e6),
@@ -2252,7 +2273,7 @@ mod property_tests {
             prop_assert_eq!(display_str, decimal_str);
         }
 
-        /// Property: from_decimal roundtrip preserves exact value
+        /// Property: `from_decimal` roundtrip preserves exact value
         #[rstest]
         fn prop_price_from_decimal_roundtrip(
             (precision, raw) in valid_precision_raw_strategy()

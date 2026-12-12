@@ -38,7 +38,7 @@ use crate::collections::{MapLike, SetLike};
 pub const FAILED: &str = "Condition failed";
 
 /// Error type for correctness checks.
-#[derive(Clone, Debug, Error, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum CorrectnessError {
     /// A predicate or invariant check failed.
     #[error("{message}")]
@@ -547,7 +547,7 @@ pub fn check_positive_i128(value: i128, param: &str) -> Result<()> {
 /// Returns an error if the validation check fails.
 #[inline(always)]
 pub fn check_non_negative_f64(value: f64, param: &str) -> Result<()> {
-    if value.is_nan() || value.is_infinite() {
+    if !value.is_finite() {
         return Err(CorrectnessError::InvalidValue {
             param: param.to_string(),
             value: value.to_string(),
@@ -640,7 +640,7 @@ pub fn check_in_range_inclusive_f64(value: f64, l: f64, r: f64, param: &str) -> 
     // - Making it configurable would complicate the API for minimal benefit
     const EPSILON: f64 = 1e-15;
 
-    if value.is_nan() || value.is_infinite() {
+    if !value.is_finite() {
         return Err(CorrectnessError::InvalidValue {
             param: param.to_string(),
             value: value.to_string(),
@@ -1088,12 +1088,12 @@ mod tests {
     }
 
     #[rstest]
-    #[case(0u8, 0u8, "left", "right", true)]
-    #[case(1u8, 1u8, "left", "right", true)]
-    #[case(0u8, 1u8, "left", "right", false)]
-    #[case(1u8, 0u8, "left", "right", false)]
-    #[case(10i32, 10i32, "left", "right", true)]
-    #[case(10i32, 20i32, "left", "right", false)]
+    #[case(0_u8, 0_u8, "left", "right", true)]
+    #[case(1_u8, 1_u8, "left", "right", true)]
+    #[case(0_u8, 1_u8, "left", "right", false)]
+    #[case(1_u8, 0_u8, "left", "right", false)]
+    #[case(10_i32, 10_i32, "left", "right", true)]
+    #[case(10_i32, 20_i32, "left", "right", false)]
     #[case("hello", "hello", "left", "right", true)]
     #[case("hello", "world", "left", "right", false)]
     fn test_check_equal<T: PartialEq + Debug + Display>(

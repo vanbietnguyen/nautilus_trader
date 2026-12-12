@@ -34,7 +34,10 @@ use super::{
     parsing::{
         StrictResolvedMarket, build_resolved_market_from_clob_market, build_strict_resolved_market,
     },
-    watchlist::{ResolveWatchlist, TrackedInstrument},
+    watchlist::{
+        ResolveWatchlist, TrackedInstrument, pause_resolve_watch_entries,
+        upsert_data_resolve_watch_entry_from_instrument,
+    },
 };
 use crate::{
     common::consts::{
@@ -59,7 +62,7 @@ pub(crate) struct ResolveApplyBatchStats {
     pub(crate) error: Option<String>,
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ResolveBatchErrorMode {
     Continue,
     StopOnFirstError,
@@ -94,8 +97,8 @@ impl PendingResolutionGuard {
                 if !share_existing {
                     return None;
                 }
-                let current = entry.get_mut();
 
+                let current = entry.get_mut();
                 if current.winning_asset_id != winning_asset_id
                     || current.winning_outcome != winning_outcome
                 {
@@ -106,6 +109,7 @@ impl PendingResolutionGuard {
                     );
                     return None;
                 }
+
                 current.claims += 1;
                 current.claim_id.clone()
             }
@@ -117,6 +121,7 @@ impl PendingResolutionGuard {
                     claim_id: claim_id.clone(),
                     claims: 1,
                 });
+
                 claim_id
             }
         };
@@ -142,7 +147,6 @@ impl Drop for PendingResolutionGuard {
 
         let current = entry.get_mut();
         current.claims -= 1;
-
         if current.claims == 0 {
             entry.remove();
         }
@@ -177,10 +181,17 @@ impl ResolveContext {
 pub(crate) async fn pause_and_reconcile_resolve_watch_entries(
     ctx: &ResolveContext,
     condition_ids: &[String],
+    max_wait_secs: u64,
 ) {
     let mut targets = {
         let _guard = ctx.apply_mutex.lock();
-        super::watchlist::pause_resolve_watch_entries(&ctx.watchlist, condition_ids);
+        let max_wait = DurationNanos::try_from_secs(max_wait_secs).unwrap_or(DurationNanos::MAX);
+        pause_resolve_watch_entries(
+            &ctx.watchlist,
+            condition_ids,
+            ctx.clock.get_time_ns(),
+            max_wait,
+        );
 
         // Include already paused entries so interrupted cleanup converges after reconnect
         ctx.watchlist
@@ -192,8 +203,8 @@ pub(crate) async fn pause_and_reconcile_resolve_watch_entries(
             .map(|tracked| (tracked.instrument_id, tracked.token_id.clone()))
             .collect::<Vec<_>>()
     };
-    targets.sort_unstable_by(|left, right| left.1.cmp(&right.1));
 
+    targets.sort_unstable_by(|left, right| left.1.cmp(&right.1));
     for (instrument_id, token_id) in targets {
         ctx.sync_ws_subscription(instrument_id, token_id).await;
     }
@@ -212,7 +223,6 @@ pub(crate) async fn fetch_and_apply_resolutions_by_condition_ids(
     let mut unique_condition_ids = condition_ids.to_vec();
     unique_condition_ids.sort();
     unique_condition_ids.dedup();
-
     for chunk in unique_condition_ids.chunks(GAMMA_CONDITION_IDS_BATCH_SIZE) {
         let mut unresolved_in_chunk: Vec<String> = chunk.to_vec();
 
@@ -241,6 +251,7 @@ pub(crate) async fn fetch_and_apply_resolutions_by_condition_ids(
                     .collect();
                 unresolved_in_chunk.retain(|id| !no_ctf_fallback.contains(id));
                 let mut skipped_in_chunk = 0;
+
                 let resolved_by_condition = markets
                     .into_iter()
                     .filter_map(|market| match build_strict_resolved_market(&market) {
@@ -251,6 +262,7 @@ pub(crate) async fn fetch_and_apply_resolutions_by_condition_ids(
                         }
                     })
                     .collect::<ahash::AHashMap<String, StrictResolvedMarket>>();
+
                 stats.skipped_non_binary_markets += skipped_in_chunk;
 
                 for condition_id in chunk {
@@ -340,9 +352,11 @@ pub(crate) async fn fetch_and_apply_resolutions_by_condition_ids(
                             .map_or(DurationNanos::from_secs(60), |(delay, _)| {
                                 delay.saturating_mul(2).min(DurationNanos::from_secs(900))
                             });
+
                         entry.clob_retry =
                             Some((delay, ctx.clock.get_time_ns().saturating_add(delay)));
                     }
+
                     let message = format!(
                         "Resolve fallback via CLOB failed for condition_id={condition_id}: {e}"
                     );
@@ -561,12 +575,11 @@ enum ResolveOwnerSelection<'a> {
     AdmittedInstrument(&'a InstrumentAny),
 }
 
-// Called only after auto-load has parsed and filtered this instrument. A known
-// outcome is replayed without recreating live routing or a terminal position watch.
-pub(crate) async fn admit_data_resolution_instrument(
+// Admit the watch before auto-load releases the instrument update guard, then replay any deferred outcome
+pub(crate) fn admit_data_resolution_instrument(
     ctx: &ResolveContext,
-    instrument: &InstrumentAny,
-) {
+    instrument: InstrumentAny,
+) -> impl Future<Output = ()> + use<'_> {
     let resolution = {
         let _guard = ctx.apply_mutex.lock();
         if ctx.cancellation_token.is_cancelled()
@@ -579,29 +592,34 @@ pub(crate) async fn admit_data_resolution_instrument(
                     .close_subscriptions()
                     .contains(&instrument.id()))
         {
-            return;
+            None
+        } else {
+            let resolution = ctx.deferred_resolutions.get_cloned(&instrument.id());
+            if resolution.is_none() {
+                let cached = ctx.instruments.load();
+                upsert_data_resolve_watch_entry_from_instrument(
+                    &ctx.watchlist,
+                    cached.get(&instrument.id()).unwrap_or(&instrument),
+                );
+            }
+
+            resolution
         }
-        let resolution = ctx.deferred_resolutions.get_cloned(&instrument.id());
-        if resolution.is_none() {
-            super::watchlist::upsert_data_resolve_watch_entry_from_instrument(
-                &ctx.watchlist,
-                instrument,
-            );
-        }
-        resolution
     };
 
-    if let Some(resolution) = resolution {
-        apply_condition_resolution_with_owners(
-            ctx,
-            &resolution.condition_id,
-            &resolution.winning_asset_id,
-            &resolution.winning_outcome,
-            ResolveOwnerSelection::AdmittedInstrument(instrument),
-            &resolution.market_version,
-            Some(&resolution),
-        )
-        .await;
+    async move {
+        if let Some(resolution) = resolution {
+            apply_condition_resolution_with_owners(
+                ctx,
+                &resolution.condition_id,
+                &resolution.winning_asset_id,
+                &resolution.winning_outcome,
+                ResolveOwnerSelection::AdmittedInstrument(&instrument),
+                &resolution.market_version,
+                Some(&resolution),
+            )
+            .await;
+        }
     }
 }
 
@@ -654,6 +672,7 @@ async fn apply_condition_resolution_inner(
         () = ctx.cancellation_token.cancelled() => return ResolveApplyResult::Ignored,
         guard = ctx.subscriptions.lock_reconciliation() => guard,
     };
+
     let (reconciliation_targets, emitted_closes) = {
         let _guard = ctx.apply_mutex.lock();
         // Metadata writers hold this boundary through publication; keep the validated mapping
@@ -670,6 +689,7 @@ async fn apply_condition_resolution_inner(
         let matches_condition = |instrument_id: &InstrumentId| {
             extract_condition_id(instrument_id).is_ok_and(|candidate| candidate == condition_id)
         };
+
         let watched_instrument_ids: AHashSet<InstrumentId> = entry
             .iter()
             .flat_map(|entry| entry.tracked.values())
@@ -728,6 +748,7 @@ async fn apply_condition_resolution_inner(
                         if instrument.id() != instrument_id {
                             continue;
                         }
+
                         Some(instrument)
                     }
                     _ => None,
@@ -737,6 +758,7 @@ async fn apply_condition_resolution_inner(
                     .or_else(|| loaded.get(&instrument_id))
                     .map(|instrument| instrument.raw_symbol().as_str().to_string())
                     .or_else(|| crate::providers::extract_token_id(&instrument_id).ok());
+
                 let Some(token_id) = token_id else {
                     log::error!(
                         "Cannot apply resolution for {instrument_id}: token ID is unavailable"
@@ -749,6 +771,7 @@ async fn apply_condition_resolution_inner(
                     .map_or(POLYMARKET_PRICE_PRECISION, |instrument| {
                         instrument.price_precision()
                     });
+
                 tracked_instruments.insert(
                     instrument_id,
                     TrackedInstrument {
@@ -795,6 +818,7 @@ async fn apply_condition_resolution_inner(
                 {
                     continue;
                 }
+
                 deferred_ids.insert(instrument_id);
                 ctx.deferred_resolutions.rcu(|entries| {
                     entries
@@ -876,6 +900,7 @@ async fn apply_condition_resolution_inner(
                 Price::from_decimal_dp(rust_decimal::Decimal::ZERO, tracked.price_precision)
                     .expect("valid decimal close price")
             };
+
             let close = InstrumentClose::new(
                 tracked.instrument_id,
                 close_price,
@@ -894,6 +919,7 @@ async fn apply_condition_resolution_inner(
                 );
                 return ResolveApplyResult::Ignored;
             }
+
             emitted_closes += 1;
         }
 
@@ -924,6 +950,7 @@ async fn apply_condition_resolution_inner(
         if terminal_conditions.insert(condition_id_string.clone()) {
             log::info!("Market resolved for condition {condition_id}, reconciling live data state");
         }
+
         (reconciliation_targets, emitted_closes)
     };
 
@@ -932,7 +959,6 @@ async fn apply_condition_resolution_inner(
     let mut reconciliation_targets: Vec<(InstrumentId, String)> =
         reconciliation_targets.into_iter().collect();
     reconciliation_targets.sort_unstable_by(|left, right| left.1.cmp(&right.1));
-
     for (instrument_id, token_id) in reconciliation_targets {
         if !ctx.subscriptions.is_token_open(&token_id) {
             continue;
@@ -1268,7 +1294,7 @@ mod tests {
             .insert(instrument_id, InstrumentAny::BinaryOption(cached));
         let admitted = InstrumentAny::BinaryOption(binary);
 
-        admit_data_resolution_instrument(&ctx, &admitted).await;
+        admit_data_resolution_instrument(&ctx, admitted.clone()).await;
 
         if conflict == "none" {
             let DataEvent::Data(NautilusData::Instrument(updated)) = data_rx.try_recv().unwrap()
@@ -1309,6 +1335,32 @@ mod tests {
         }
 
         assert!(data_rx.try_recv().is_err());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn admission_uses_current_watch_expiry() {
+        let (ctx, _rx) = make_resolve_context();
+        let mut admitted = binary_option();
+        admitted.id = InstrumentId::from("0xCOND-101.POLYMARKET");
+        admitted.raw_symbol = Symbol::new("101");
+        admitted.expiration_ns = UnixNanos::from(200);
+        admitted.info = Some(Params::new(IndexMap::from([(
+            "market_version".into(),
+            serde_json::json!("v1"),
+        )])));
+        let mut current = admitted.clone();
+        let expiry = UnixNanos::from(100);
+        current.expiration_ns = expiry;
+        ctx.subscriptions.close_subscriptions().insert(admitted.id);
+        ctx.instruments
+            .insert(current.id, InstrumentAny::BinaryOption(current));
+
+        admit_data_resolution_instrument(&ctx, InstrumentAny::BinaryOption(admitted)).await;
+
+        let watches = ctx.watchlist.read();
+        assert_eq!(watches["0xCOND"].expiration_ns, expiry);
+        assert!(watches["0xCOND"].tracked["101"].has_data_subscription);
     }
 
     #[rstest]
@@ -1484,6 +1536,7 @@ mod tests {
         let apply_task = tokio::spawn(async move {
             apply_condition_resolution(&apply_ctx, "0xCOND", "0xYES", "Yes").await
         });
+
         tokio::task::yield_now().await;
 
         assert!(ctx.pending_resolutions.contains_key("0xCOND"));
@@ -1609,6 +1662,7 @@ mod tests {
                 clob_retry: None,
             },
         );
+
         let pending_guard = PendingResolutionGuard::try_claim(
             ctx.pending_resolutions.clone(),
             "0xCOND".to_string(),
@@ -1625,6 +1679,7 @@ mod tests {
             let _pending_guard = pending_guard;
             apply_condition_resolution(&apply_ctx, "0xCOND", "0xYES", "Yes").await
         });
+
         tokio::task::yield_now().await;
         ctx.watchlist.write().remove(&"0xCOND".to_string());
         drop(reconcile_guard);

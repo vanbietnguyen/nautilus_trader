@@ -46,7 +46,7 @@ type SharedBlock = Arc<Mutex<Option<HttpBlock>>>;
 static HTTP_BACKOFF: LazyLock<Mutex<AHashMap<HttpScope, SharedBlock>>> =
     LazyLock::new(|| Mutex::new(AHashMap::new()));
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct BinanceHttpBackoff {
     ip: SharedBlock,
     orders: Option<SharedBlock>,
@@ -236,7 +236,7 @@ impl BinanceHttpBackoff {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum BinanceHttpEndpointScope {
     Environment(BinanceEnvironment),
     Custom {
@@ -270,7 +270,7 @@ impl BinanceHttpEndpointScope {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct HttpScope {
     product: HttpScopeProduct,
     endpoint: BinanceHttpEndpointScope,
@@ -280,13 +280,13 @@ struct HttpScope {
 
 /// Distinguishes standard-product quota pools from the Portfolio Margin pool, whose IP weight
 /// budget is shared by every PAPI request and separate from each standard product host.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum HttpScopeProduct {
     Standard(BinanceProductType),
     Papi,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum HttpBlock {
     Until(Instant),
     Unknown,
@@ -488,8 +488,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_backoff_only_extends(#[case] status: u16) {
         let backoff = BinanceHttpBackoff {
-            ip: Default::default(),
-            orders: Some(Default::default()),
+            ip: Arc::default(),
+            orders: Some(Arc::default()),
         };
 
         backoff.observe(status, None, Some(Duration::from_secs(10)));
@@ -516,7 +516,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_command_does_not_wait_for_local_quota() {
         let backoff = BinanceHttpBackoff {
-            ip: Default::default(),
+            ip: Arc::default(),
             orders: None,
         };
 
@@ -548,8 +548,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_backoff_rechecks_after_quota_wait() {
         let backoff = BinanceHttpBackoff {
-            ip: Default::default(),
-            orders: Some(Default::default()),
+            ip: Arc::default(),
+            orders: Some(Arc::default()),
         };
 
         let client = HttpClient::builder()
@@ -585,7 +585,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_backoff_rechecks_extended_deadline() {
         let backoff = BinanceHttpBackoff {
-            ip: Default::default(),
+            ip: Arc::default(),
             orders: None,
         };
 
@@ -622,7 +622,7 @@ mod tests {
         #[case] expected: Result<Duration, ()>,
     ) {
         let backoff = BinanceHttpBackoff {
-            ip: Default::default(),
+            ip: Arc::default(),
             orders: None,
         };
 
@@ -742,8 +742,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_backoff_account_limit_preserves_ip_traffic() {
         let backoff = BinanceHttpBackoff {
-            ip: Default::default(),
-            orders: Some(Default::default()),
+            ip: Arc::default(),
+            orders: Some(Arc::default()),
         };
 
         backoff.observe(

@@ -65,7 +65,7 @@ use nautilus_model::{
     instruments::{Instrument, InstrumentAny},
     types::Price,
 };
-use nautilus_network::http::HttpClient;
+use nautilus_network::{http::HttpClient, websocket::TransportBackend};
 use parking_lot::Mutex;
 use rstest::rstest;
 use rust_decimal_macros::dec;
@@ -127,7 +127,7 @@ async fn subscription_event_trade_symbols(
     symbols
 }
 
-async fn collect_trade_ticks(
+async fn collect_trades(
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
     expected_count: usize,
 ) -> Vec<TradeTick> {
@@ -221,6 +221,10 @@ struct TestServerState {
     // When true, WebSocket upgrades are refused, holding the client in reconnect.
     reject_ws_upgrades: Arc<AtomicBool>,
     rejected_ws_upgrades: Arc<AtomicUsize>,
+    // When true, a started upgrade waits until the flag clears.
+    hold_ws_upgrades: Arc<AtomicBool>,
+    ws_upgrade_attempts: Arc<AtomicUsize>,
+    fail_auth: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -385,21 +389,21 @@ async fn handle_get_combo_instrument(id: u64) -> Response {
             "maker_commission": 0.0,
             "taker_commission": 0.0,
             "instrument_type": "reversed",
-            "creation_timestamp": 1719561600000_i64,
+            "creation_timestamp": 1_719_561_600_000_i64,
             "is_active": true,
             "tick_size": 0.01,
             "contract_size": 1.0,
-            "instrument_id": 456789,
+            "instrument_id": 456_789,
             "min_trade_amount": 1.0,
             "settlement_currency": "BTC",
             "base_currency": "BTC",
             "counter_currency": "USD",
             "quote_currency": "USD",
-            "expiration_timestamp": 1767225600000_i64,
+            "expiration_timestamp": 1_767_225_600_000_i64,
             "tick_size_steps": []
         },
-        "usIn": 1765308000000000_u64,
-        "usOut": 1765308000000500_u64,
+        "usIn": 1_765_308_000_000_000_u64,
+        "usOut": 1_765_308_000_000_500_u64,
         "usDiff": 500,
         "testnet": true
     }))
@@ -434,13 +438,13 @@ async fn handle_get_combos(state: &TestServerState, id: u64) -> Response {
                         "instrument_name": "BTC-27DEC24"
                     }
                 ],
-                "creation_timestamp": 1719561600000_i64,
-                "instrument_id": 456789,
-                "state_timestamp": 1719561600000_i64
+                "creation_timestamp": 1_719_561_600_000_i64,
+                "instrument_id": 456_789,
+                "state_timestamp": 1_719_561_600_000_i64
             }
         ],
-        "usIn": 1765308000000000_u64,
-        "usOut": 1765308000000500_u64,
+        "usIn": 1_765_308_000_000_000_u64,
+        "usOut": 1_765_308_000_000_500_u64,
         "usDiff": 500,
         "testnet": true
     }))
@@ -530,9 +534,20 @@ async fn handle_get_instruments(
 }
 
 async fn handle_ws_upgrade(ws: WebSocketUpgrade, State(state): State<TestServerState>) -> Response {
+    state.ws_upgrade_attempts.fetch_add(1, Ordering::SeqCst);
     if state.reject_ws_upgrades.load(Ordering::Relaxed) {
         state.rejected_ws_upgrades.fetch_add(1, Ordering::SeqCst);
         return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+
+    if state.hold_ws_upgrades.load(Ordering::SeqCst) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+
+        while state.hold_ws_upgrades.load(Ordering::SeqCst)
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     ws.on_upgrade(move |socket| handle_socket(socket, state))
@@ -549,8 +564,17 @@ async fn handle_socket(mut socket: WebSocket, state: TestServerState) {
     let quote_payload = load_json("ws_quote.json");
     let ticker_payload = load_json("ws_ticker.json");
 
-    while let Some(message) = socket.recv().await {
-        let Ok(message) = message else { break };
+    loop {
+        if state.disconnect_trigger.load(Ordering::Relaxed) {
+            let _ = socket.send(Message::Close(None)).await;
+            break;
+        }
+
+        let message = match tokio::time::timeout(Duration::from_millis(50), socket.recv()).await {
+            Ok(Some(Ok(message))) => message,
+            Ok(Some(Err(_)) | None) => break,
+            Err(_) => continue,
+        };
 
         if state.disconnect_trigger.load(Ordering::Relaxed) {
             let _ = socket.send(Message::Close(None)).await;
@@ -595,8 +619,8 @@ async fn handle_socket(mut socket: WebSocket, state: TestServerState) {
                                 "id": id,
                                 "result": subscribed_channels,
                                 "testnet": true,
-                                "usIn": 1699999999000000_u64,
-                                "usOut": 1699999999001000_u64,
+                                "usIn": 1_699_999_999_000_000_u64,
+                                "usOut": 1_699_999_999_001_000_u64,
                                 "usDiff": 1000
                             });
 
@@ -697,6 +721,27 @@ async fn handle_socket(mut socket: WebSocket, state: TestServerState) {
                     }
                     Some("public/auth") => {
                         state.auth_request_count.fetch_add(1, Ordering::Relaxed);
+                        if state.fail_auth.load(Ordering::SeqCst) {
+                            let auth_error = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {"code": 13004, "message": "invalid_credentials"},
+                                "usIn": 1_699_999_999_000_000_u64,
+                                "usOut": 1_699_999_999_001_000_u64,
+                                "usDiff": 1000,
+                                "testnet": true
+                            });
+
+                            if socket
+                                .send(Message::Text(auth_error.to_string().into()))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+
+                            continue;
+                        }
 
                         let scope = payload
                             .get("params")
@@ -717,8 +762,8 @@ async fn handle_socket(mut socket: WebSocket, state: TestServerState) {
                                 "enabled_features": []
                             },
                             "testnet": true,
-                            "usIn": 1699999999000000_u64,
-                            "usOut": 1699999999001000_u64,
+                            "usIn": 1_699_999_999_000_000_u64,
+                            "usOut": 1_699_999_999_001_000_u64,
                             "usDiff": 1000
                         });
 
@@ -813,7 +858,7 @@ fn create_test_config(addr: SocketAddr) -> DeribitDataClientConfig {
         update_instruments_interval_mins: 60,
         auto_load_missing_instruments: false,
         proxy_url: None,
-        transport_backend: Default::default(),
+        transport_backend: TransportBackend::default(),
         ..Default::default()
     }
 }
@@ -933,10 +978,23 @@ async fn test_data_client_request_instrument_refetches_when_cached() {
     .await;
 
     let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+
+    let [
+        DataEvent::Data(Data::Instrument(published)),
+        DataEvent::Response(_),
+    ] = events.as_slice()
+    else {
+        panic!("expected instrument update followed by the requested response, was {events:?}");
+    };
+
     let response = instrument_response(&events).expect("instrument response");
     assert_eq!(response.correlation_id, first_request_id);
     assert_eq!(response.client_id, *DERIBIT_CLIENT_ID);
     assert_eq!(response.instrument_id, instrument_id);
+    assert_eq!(published.id(), instrument_id);
+    assert_eq!(published.ts_init(), response.data.ts_init());
+    assert_eq!(published.price_increment(), response.data.price_increment());
+    assert_eq!(published.size_increment(), response.data.size_increment());
 
     state.fail_get_instrument.store(true, Ordering::Relaxed);
 
@@ -1020,6 +1078,139 @@ async fn test_data_client_connect_disconnect() {
     client.disconnect().await.unwrap();
     assert!(!client.is_connected());
     assert!(registry.handle(*DERIBIT_CLIENT_ID, endpoint).is_none());
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_data_connect_waits_for_replacement_socket() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+    replace_data_event_sender(tx);
+    let mut config = create_test_config(addr);
+    config.update_instruments_interval_mins = 0;
+    let mut client = DeribitDataClient::new(*DERIBIT_CLIENT_ID, config).unwrap();
+    client.connect().await.unwrap();
+    wait_until_async(
+        || async { *state.connection_count.lock().await == 1 },
+        TEST_TIMEOUT,
+    )
+    .await;
+    let attempts_after_connect = state.ws_upgrade_attempts.load(Ordering::SeqCst);
+
+    state.hold_ws_upgrades.store(true, Ordering::SeqCst);
+    state.disconnect_trigger.store(true, Ordering::SeqCst);
+    wait_until_async(
+        || async {
+            *state.connection_count.lock().await == 0
+                && state.ws_upgrade_attempts.load(Ordering::SeqCst) == attempts_after_connect + 1
+        },
+        TEST_TIMEOUT,
+    )
+    .await;
+
+    let attempts_while_down = state.ws_upgrade_attempts.load(Ordering::SeqCst);
+
+    {
+        let connect_again = client.connect();
+        let mut connect_again = std::pin::pin!(connect_again);
+        tokio::select! {
+            biased;
+            result = connect_again.as_mut() => {
+                panic!("connect returned while the socket was down: {result:?}");
+            }
+            () = tokio::time::sleep(Duration::from_millis(200)) => {}
+        }
+        assert_eq!(
+            state.ws_upgrade_attempts.load(Ordering::SeqCst),
+            attempts_while_down
+        );
+        assert_eq!(*state.connection_count.lock().await, 0);
+
+        state.disconnect_trigger.store(false, Ordering::SeqCst);
+        state.hold_ws_upgrades.store(false, Ordering::SeqCst);
+        let result = tokio::time::timeout(Duration::from_secs(12), connect_again).await;
+        assert!(
+            result.is_ok(),
+            "timed out waiting for the replacement socket, attempts={}, connections={}",
+            state.ws_upgrade_attempts.load(Ordering::SeqCst),
+            *state.connection_count.lock().await
+        );
+        let result = result.unwrap();
+        assert!(
+            result.is_ok(),
+            "replacement wait failed: {result:?}, attempts={}, connections={}",
+            state.ws_upgrade_attempts.load(Ordering::SeqCst),
+            *state.connection_count.lock().await
+        );
+    }
+
+    wait_until_async(
+        || async { *state.connection_count.lock().await == 1 },
+        TEST_TIMEOUT,
+    )
+    .await;
+    assert!(client.is_connected());
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_data_failed_auth_retry_reconnects() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+    replace_data_event_sender(tx);
+    let mut config = create_test_config(addr);
+    config.api_key = Some("test_api_key".into());
+    config.api_secret = Some("test_api_secret".into());
+    config.auth_timeout_secs = Some(3);
+    config.update_instruments_interval_mins = 0;
+    state.fail_auth.store(true, Ordering::SeqCst);
+    let mut client = DeribitDataClient::new(*DERIBIT_CLIENT_ID, config).unwrap();
+
+    let failed = client.connect().await;
+    assert!(failed.is_err(), "expected auth failure, was {failed:?}");
+    assert!(!client.is_connected());
+    wait_until_async(
+        || async { *state.connection_count.lock().await == 0 },
+        TEST_TIMEOUT,
+    )
+    .await;
+
+    state.fail_auth.store(false, Ordering::SeqCst);
+    client
+        .connect()
+        .await
+        .expect("retry after auth failure should connect");
+    assert!(client.is_connected());
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_data_repeated_shutdown_is_safe() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+    replace_data_event_sender(tx);
+    let mut config = create_test_config(addr);
+    config.update_instruments_interval_mins = 0;
+    let mut client = DeribitDataClient::new(*DERIBIT_CLIENT_ID, config).unwrap();
+
+    client.connect().await.unwrap();
+    client.disconnect().await.unwrap();
+    client.disconnect().await.unwrap();
+    client.stop().unwrap();
+    client.stop().unwrap();
+    client.reset().unwrap();
+    client.reset().unwrap();
+    client.dispose().unwrap();
+    client.dispose().unwrap();
+
+    assert!(!client.is_connected());
+    wait_until_async(
+        || async { *state.connection_count.lock().await == 0 },
+        TEST_TIMEOUT,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -1278,7 +1469,7 @@ async fn test_data_client_subscribe_combo_legs_delivers_parent_and_leg_trades() 
     )
     .await;
 
-    let trades = collect_trade_ticks(&mut rx, 3).await;
+    let trades = collect_trades(&mut rx, 3).await;
     let instrument_ids = trades
         .iter()
         .map(|trade| trade.instrument_id)
@@ -1560,9 +1751,9 @@ async fn test_data_client_subscribe_combo_legs_after_lazy_loading_combo() {
         || async {
             let subscribed = subscription_event_trade_symbols(&state, true).await;
 
-            subscribed.contains(&"BTC-COMBO-1".to_string())
-                && subscribed.contains(&"BTC-PERPETUAL".to_string())
-                && subscribed.contains(&"BTC-27DEC24".to_string())
+            subscribed.iter().any(|i: &String| i == "BTC-COMBO-1")
+                && subscribed.iter().any(|i: &String| i == "BTC-PERPETUAL")
+                && subscribed.iter().any(|i: &String| i == "BTC-27DEC24")
         },
         TEST_TIMEOUT,
     )
@@ -1862,14 +2053,19 @@ async fn test_subscribe_quotes_uncached_instrument_lazy_loads() {
         .subscribe_quotes(cmd)
         .expect("subscribe should accept uncached instrument when auto_load is enabled");
 
-    let quote = tokio::time::timeout(TEST_TIMEOUT, async {
+    let (quote, published) = tokio::time::timeout(TEST_TIMEOUT, async {
+        let mut published = false;
+
         loop {
             let event = rx.recv().await.expect("channel closed");
-
-            if let DataEvent::Data(Data::Quote(quote)) = event
-                && quote.instrument_id == option_id
-            {
-                break quote;
+            match event {
+                DataEvent::Data(Data::Instrument(instrument)) if instrument.id() == option_id => {
+                    published = true;
+                }
+                DataEvent::Data(Data::Quote(quote)) if quote.instrument_id == option_id => {
+                    break (quote, published);
+                }
+                _ => {}
             }
         }
     })
@@ -1877,6 +2073,7 @@ async fn test_subscribe_quotes_uncached_instrument_lazy_loads() {
     .expect("timeout waiting for lazy-loaded option quote");
 
     assert_eq!(quote.instrument_id, option_id);
+    assert!(published, "the definition must arrive before quote data");
 
     client.disconnect().await.unwrap();
 }
@@ -2667,8 +2864,9 @@ async fn test_scheduled_instrument_refresh_publishes_and_caches_definitions(
 
     advance_refresh_clock(Duration::from_secs(60)).await;
     let mut refreshed = AHashMap::new();
-    while refreshed.len() < 3 {
-        let instrument = recv_instrument(&mut rx, Duration::from_secs(15)).await;
+
+    for _ in 0..2 {
+        let instrument = recv_instrument(&mut rx, TEST_TIMEOUT).await;
         refreshed.insert(instrument.id(), instrument);
     }
 
@@ -2858,25 +3056,30 @@ async fn test_scheduled_instrument_refresh_preserves_combo_legs_when_combos_fail
 
     state.fail_get_combos.store(true, Ordering::Relaxed);
     let combo_id = InstrumentId::from("BTC-COMBO-1.DERIBIT");
+    let mut rows = instrument_rows();
+    instrument_row_mut(&mut rows, "BTC-COMBO-1")["tick_size"] = json!(0.02);
+    *state.instruments_response.lock().await = Some(instruments_body(&rows));
     advance_refresh_clock(Duration::from_secs(60)).await;
 
-    let refreshed = loop {
-        let instrument = recv_instrument(&mut rx, Duration::from_secs(15)).await;
-        if instrument.id() == combo_id {
-            break instrument;
-        }
-    };
+    let refreshed = recv_instrument(&mut rx, TEST_TIMEOUT).await;
+    assert_eq!(refreshed.id(), combo_id);
+    assert_eq!(refreshed.price_increment().as_decimal(), dec!(0.02));
 
     let InstrumentAny::CryptoFuturesSpread(spread) = refreshed else {
         panic!("expected futures spread, was {refreshed:?}");
     };
+
     let legs = spread
         .info
         .as_ref()
-        .and_then(|info| info.get("deribit_combo_legs"))
-        .and_then(Value::as_array)
-        .expect("combo legs missing after refresh");
-    assert_eq!(legs.len(), 2);
+        .and_then(|info| info.get("deribit_combo_legs"));
+    assert_eq!(
+        legs,
+        Some(&json!([
+            {"amount": "-1", "instrument_id": "BTC-PERPETUAL.DERIBIT", "instrument_name": "BTC-PERPETUAL"},
+            {"amount": "1", "instrument_id": "BTC-27DEC24.DERIBIT", "instrument_name": "BTC-27DEC24"},
+        ])),
+    );
 
     wait_until_async(
         || async { *state.connection_count.lock().await > 0 },

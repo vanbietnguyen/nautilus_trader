@@ -154,18 +154,19 @@ Sandbox is the default to prevent accidental live trading.
 
 ## Market data
 
-The adapter provides real-time market data via WebSocket subscriptions, with HTTP endpoints
-for historical data backfill.
+The adapter streams real-time market data over WebSocket and uses HTTP for polled data types and
+historical backfill.
 
 ### Data types
 
 | AX Data           | Nautilus Data Type  | Notes                                                          |
 | ----------------- | ------------------- | -------------------------------------------------------------- |
-| Order book (L1)   | `QuoteTick`         | Best bid/ask top-of-book from L1 book subscription.            |
+| Order book        | `QuoteTick`         | Best bid and ask from the active L1, L2, or L3 book stream.    |
 | Order book (L2)   | `OrderBookDelta`    | Aggregated price levels.                                       |
 | Order book (L3)   | `OrderBookDelta`    | Per-snapshot order quantities with synthetic IDs.              |
 | Trades            | `TradeTick`         | Real-time trade events from trade-only WebSocket subscription. |
 | Mark price        | `MarkPriceUpdate`   | Extracted from L1 ticker subscription.                         |
+| Underlying price  | `IndexPriceUpdate`  | Polled via HTTP.                                               |
 | Bars/candles      | `Bar`               | OHLCV data (total volume only, no buy/sell breakdown).         |
 | Funding rates     | `FundingRateUpdate` | Polled via HTTP; interval configurable.                        |
 | Instrument status | `InstrumentStatus`  | State changes from L1 ticker subscription.                     |
@@ -183,9 +184,11 @@ AX instrument states map to `MarketStatusAction` as follows:
 | Delisted, or any unrecognized state | `NOT_AVAILABLE_FOR_TRADING` |
 
 :::note
-Historical quote tick requests are not supported by AX Exchange. Only real-time quote
-data is available via WebSocket L1 book subscriptions. The adapter does not expose AX index prices
-or instrument close events, so those subscriptions log a warning and yield no data.
+AX Exchange provides real-time quotes through WebSocket book updates. The adapter suppresses
+consecutive quotes for the same instrument when the venue timestamp and the bid and ask prices and
+sizes match. The comparison resets on reconnect or when quotes are unsubscribed and subscribed
+again. The adapter does not expose historical quotes. Instrument close subscriptions log a warning
+and yield no data.
 :::
 
 :::note
@@ -486,8 +489,20 @@ identifies the active venue order. After replacement, queries, modifications, an
 venue order ID. Stale parent updates and malformed tracked updates wait for reconciliation without being
 routed as external orders.
 
-A cancel that already has a venue order ID is forwarded, including a second cancel of a
-terminal order. A strategy does not send that second cancel after the local order is already
+A `CancelOrder` command waits for a pending submission or replacement to resolve, then targets the
+confirmed working order. After an ambiguous replacement response, the adapter can cancel the parent
+if a status query confirms it is still working. A cancel receipt alone does not confirm cancellation.
+`disconnect` returns an error if a deferred cancel remains tracked. A definitive local send denial
+or terminal venue evidence can clear it. After an ambiguous replacement, HTTP recovery can clear
+a terminal parent when AX explicitly reports zero filled quantity. With executed or unknown filled
+quantity, the parent stays tracked if terminal evidence arrives only over HTTP.
+
+Batch and side-filtered cancels target the parent during replacement and can be rejected. A later
+stream confirmation, child fill, or order query can resolve the working ID. A batch cancel without
+a venue order ID emits `OrderCancelDenied`.
+
+The adapter forwards a second cancel of a terminal order when it has a venue order ID.
+A strategy does not send that second cancel after the local order is already
 closed or pending cancel. The adapter emits `OrderCancelRejected` only when AX sends
 `CancelRejected`. Sandbox answers a resend of an already canceled order with WebSocket error
 `404` (`order not found`). The adapter logs that error and does not turn it into
@@ -544,9 +559,12 @@ Historical reports keep `ts_accepted` at creation and raise a closed order's `ts
 matching fill. With no matching fill, `ts_last` stays at creation. The fill time is a lower bound for
 cancellation or expiry. Targeted probes use the latest seven days for this fill lookup.
 
-Replaced historical order IDs are terminal. Day-complete orders expire, and expired IOC orders cancel,
-matching the WebSocket event path. An unknown order state fails the reconciliation request instead of omitting
-an order from the snapshot. A fill with an unknown sibling order state still reaches execution.
+AX retains the client order ID when it replaces an order. Reconciliation uses the original venue order ID
+for replaced history so that the cancellation applies to the original order. During a live order check, a
+replaced row keeps the logical order pending while the core awaits confirmation of the amendment.
+Day-complete orders expire, and expired IOC orders cancel, matching the WebSocket event path. An unknown
+order state fails the reconciliation request instead of omitting an order from the snapshot. A fill with an
+unknown sibling order state still reaches execution.
 
 Startup mass-status reconciliation bounds its `/orders` and `/fills` requests by
 `reconciliation_lookback_mins`, and positions are always reported as a current snapshot. A lookback longer
@@ -563,11 +581,11 @@ instruments without a position report update orders without opening positions, s
 uncached flat instrument does not require a position correction. An invalid position row fails mass-status
 collection instead of implying that its instrument is flat.
 
-Position reports divide the signed fill-ledger cost basis by signed net quantity. The
-[AX gateway schema](https://docs.architect.exchange/openapi/api-gateway.json) defines `signed_notional`
-as a deprecated alias for `signed_cost_basis`; reports prefer `signed_cost_basis` when present. This
-ledger average can change on reductions and reversals independently of Nautilus's opening-fill average,
-and it can be zero or negative.
+Non-flat position reports divide the signed fill-ledger cost basis, `signed_cost_basis`, by signed net
+quantity; flat reports omit the average. The calculation ignores `signed_notional`, which the
+[AX gateway schema](https://docs.architect.exchange/openapi/api-gateway.json) marks as a deprecated
+alias. This ledger average can change on reductions and reversals independently of Nautilus's
+opening-fill average, and it can be zero or negative.
 
 Reports use [`AvgPxReconciliation::OpeningOnly`](../concepts/execution/reconciliation.md#reported-entry-averages),
 so reconciliation uses the value for synthetic openings and reversals without comparing it with the cached
@@ -575,7 +593,7 @@ average. Reports preserve the signed decimal quotient without rounding it to ins
 or declaring an average-price precision.
 :::
 
-:::warning[Position ownership during recovery]
+:::warning[Ownership during recovery]
 Closing fills linked to cached orders retain their strategy ownership. If closing order evidence is
 unavailable, a flat snapshot alone cannot identify which strategy owns a correction. Verify retained
 strategy positions against AX before resuming trading in that case.
@@ -585,15 +603,15 @@ leave offsetting strategy and external positions. Configure the strategy's `exte
 when it should own those external orders. See
 [External order creation](../concepts/execution/reconciliation.md#external-order-creation).
 
+If the cache still holds the original order as open, startup cancels it when AX reports it as replaced.
+Startup recovers any working replacement that it cannot match to a cached order as an external order.
+The replacement has its own client order ID, and the claim on its instrument determines strategy ownership. With
+`filter_unclaimed_external_orders` enabled, an unclaimed replacement can remain open at AX while absent
+from the local cache.
+
 Explicit flat reports enable position reconciliation. If history starts mid-lifecycle, reconciliation may
 need a synthetic correction. With `generate_missing_orders=False`, an unresolved discrepancy prevents
 startup.
-:::
-
-:::warning
-After a restart without cached replacement history, reconciliation can apply an older order's state or fields
-to its replacement. This can make a working order appear canceled locally. Recovery remains incomplete. Check
-replaced orders against AX before resuming trading.
 :::
 
 ### Account state
@@ -652,10 +670,10 @@ endpoints can use the custom API URL alone.
 | `max_retries`                      | `3`       | Maximum retry attempts for idempotent REST requests (`GET`, `HEAD`, `OPTIONS`). |
 | `retry_delay_initial_ms`           | `1,000`   | Initial delay (milliseconds) between retries.                                   |
 | `retry_delay_max_ms`               | `10,000`  | Maximum delay (milliseconds) between retries (exponential backoff).             |
-| `heartbeat_interval_secs`          | `20`      | Heartbeat interval (seconds) for WebSocket connections.                         |
+| `heartbeat_interval_secs`          | `20`      | Interval (seconds) between WebSocket heartbeats.                                |
 | `recv_window_ms`                   | `5,000`   | Reserved; AX uses bearer tokens and the adapter sends no window.                |
-| `update_instruments_interval_mins` | `60`      | Interval between catalog refreshes; `0` disables periodic refresh.              |
-| `funding_rate_poll_interval_mins`  | `15`      | Interval between funding rate polls; `0` selects one minute, not disabled.      |
+| `update_instruments_interval_mins` | `60`      | Interval (minutes) between catalog refreshes. `0` disables periodic refresh.    |
+| `funding_rate_poll_interval_mins`  | `15`      | Interval (minutes) between funding rate polls. `0` sets a one-minute interval.  |
 | `book_snapshot_timeout_secs`       | `10`      | Initial, reconnect, and recovery book snapshot wait; `0` disables.              |
 | `transport_backend`                | `Sockudo` | WebSocket transport backend.                                                    |
 
@@ -675,7 +693,7 @@ endpoints can use the custom API URL alone.
 | `max_retries`             | `3`       | Maximum retry attempts for idempotent REST requests (`GET`, `HEAD`, `OPTIONS`). |
 | `retry_delay_initial_ms`  | `1,000`   | Initial delay (milliseconds) between retries.                                   |
 | `retry_delay_max_ms`      | `10,000`  | Maximum delay (milliseconds) between retries (exponential backoff).             |
-| `heartbeat_interval_secs` | `30`      | Heartbeat interval (seconds) for WebSocket connections.                         |
+| `heartbeat_interval_secs` | `30`      | Interval (seconds) between WebSocket heartbeats.                                |
 | `recv_window_ms`          | `5,000`   | Reserved; AX uses bearer tokens and the adapter sends no window.                |
 | `cancel_on_disconnect`    | `False`   | Cancel this WebSocket session's open orders on disconnect.                      |
 | `transport_backend`       | `Sockudo` | WebSocket transport backend.                                                    |
@@ -726,15 +744,27 @@ credentials are valid and have trading permissions.
   requires a stop-limit order.
 - **Order modification**: AX supports atomic order replacement via `POST /replace-order`. The execution client
   maps `modify_order` to this endpoint. The HTTP response contains a proposed venue order ID; the orders
-  stream confirms whether replacement succeeds. Queries and cancels retain the working order ID until
+  stream confirms whether replacement succeeds. Queries retain the working order ID until
   the stream, a child fill, or a query confirms the replacement. A query of a replaced parent checks proposed IDs
   and returns the confirmed replacement's status, including fills or cancellation. It leaves the result
-  unresolved when no replacement is confirmed. A cancel before confirmation targets the parent and
-  can be rejected; recovery then needs a late stream confirmation, a child fill, or an explicit query.
+  unresolved when no replacement is confirmed.
   The adapter emits `OrderModifyDenied` if a modification carries a trigger price, because AX has no
   field for one, or if the order has no venue order ID yet. A crossing post-only replacement emits
   `OrderModifyRejected` with the venue reason and leaves the original order working.
-- **Funding rate polling**: The data client polls `GET /funding-rates` for each subscribed instrument at
+- **HTTP polling**: The data client runs one poller for index prices and one for funding rates. AX
+  accepts one symbol per request, so each poll cycle requests the subscribed instruments one at a
+  time, and slow requests delay later polls. The poller polls a new subscription as soon as it
+  finishes any cycle in progress, then once per cycle. A symbol that returns no data logs one warning
+  per subscription and emits nothing.
+- **Restarting HTTP polls**: An explicit disconnect stops index price and funding rate polls, and the
+  first connect stops polls subscribed before it. After the data client connects, unsubscribe and
+  resubscribe to restart them. WebSocket subscriptions resume on connect, and automatic WebSocket
+  reconnects leave HTTP polling running.
+- **Index price polling**: The data client polls `GET /underlying-prices` every 15 seconds. The first
+  poll that returns a price emits it as an `IndexPriceUpdate`; later polls emit only when the price or
+  its timestamp changes. AX publishes underlying prices at most once a minute and only while the
+  underlying trades, so the first update can be hours old; check `ts_event`.
+- **Funding rate polling**: The data client polls `GET /funding-rates` every
   `funding_rate_poll_interval_mins`. It requests a seven-day lookback to find a rate across weekends and
   holidays. It emits the latest rate only when it differs from the last one emitted.
 - **Cancel on disconnect**: Set `cancel_on_disconnect=True` to cancel orders placed through the current
@@ -746,6 +776,11 @@ credentials are valid and have trading permissions.
   if that lookup fails. The execution client caches rates per AX account, apart from
   instruments, and refreshes them each time it connects. Automatic WebSocket reconnects
   keep the cached rates.
+- **Instrument catalog**: The execution client reuses the catalog after it loads instruments.
+  If a load returns no instruments, it requests the catalog again on its next client connection.
+  The catalog excludes instruments that AX marks as delisted with `delisted_at`. When the client
+  restores an open or in-flight cached order whose instrument is not cached, it loads that instrument
+  with `GET /instrument`.
 - **Fill commissions**: Real-time fill events from the WebSocket do not include fee data. The adapter
   estimates commission for both tracked fill events and untracked fill reports using the fill quantity,
   absolute fill price, contract multiplier, and account's maker or taker rate. It uses the trade's account ID,

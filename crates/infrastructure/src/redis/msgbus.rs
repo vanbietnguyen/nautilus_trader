@@ -115,7 +115,7 @@ use streams::StreamReadOptions;
 use ustr::Ustr;
 
 use super::{
-    REDIS_MINID, REDIS_XTRIM, await_handle,
+    OwnedTask, REDIS_MINID, REDIS_XTRIM, await_handle,
     stream_fields::{
         INSTANCE_ID_FIELD, PAYLOAD_KIND_FIELD, PAYLOAD_KIND_TYPED, PUBLISHER_ID_FIELD,
         SEQUENCE_FIELD, bus_message_fields,
@@ -556,10 +556,11 @@ impl RedisMessageBusBacking {
     ///
     /// The close begins at this call: the signals and the close message are sent and the
     /// deadline taken before it returns. The returned future owns the tasks' handles and what the
-    /// count line reads, and borrows nothing of the backing.
+    /// count line reads, and borrows nothing of the backing. Dropping it before completion
+    /// aborts the workers, including when it has never been polled.
     pub fn close_async(&mut self) -> impl Future<Output = ()> + Send + 'static {
         let deadline = tokio::time::Instant::now() + CLOSE_DEADLINE;
-        let pub_handle = self.pub_handle.take();
+        let pub_handle = self.pub_handle.take().map(OwnedTask);
 
         if pub_handle.is_some() {
             self.stream_signal.store(true, Ordering::Relaxed);
@@ -572,8 +573,9 @@ impl RedisMessageBusBacking {
             }
         }
 
-        let (stream_handle, read_tasks) = (self.stream_handle.take(), self.read_tasks.take());
-        let heartbeat_handle = self.heartbeat_handle.take();
+        let stream_handle = self.stream_handle.take().map(OwnedTask);
+        let read_tasks = self.read_tasks.take();
+        let heartbeat_handle = self.heartbeat_handle.take().map(OwnedTask);
         let pub_tx = self.pub_tx.clone();
 
         async move {
@@ -1878,16 +1880,6 @@ where
     (task, read_tasks)
 }
 
-/// A read task [`read_streams_until_stopped`] started, aborted when it is dropped, so it ends with
-/// the task that started it.
-struct ReadTask(tokio::task::JoinHandle<()>);
-
-impl Drop for ReadTask {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 /// Reads `stream_keys` from the current time on, as the backing's stream task: starts a task with
 /// `read` ([`read_streams`]) and starts it again, on the same channel and after the last entries
 /// sent, whenever it ends without `stream_signal` set while the receiver of `tx` is held.
@@ -1922,7 +1914,7 @@ async fn read_streams_until_stopped<F, Fut>(
             Arc::clone(&positions),
             Arc::clone(&stream_signal),
         );
-        let mut read_task = ReadTask(tokio::spawn(task));
+        let mut read_task = OwnedTask(tokio::spawn(task));
         let ended = (&mut read_task.0).await;
 
         if stream_signal.load(Ordering::Relaxed) || tx.is_closed() {
@@ -2465,6 +2457,11 @@ fn decode_bus_message(stream_msg: &redis::Value) -> anyhow::Result<BusMessage> {
         None => BusPayloadType::Custom(Ustr::default()),
     };
 
+    anyhow::ensure!(
+        payload_type != BusPayloadType::AccountState,
+        "Redis ingress cannot authorize account state publishers"
+    );
+
     Ok(BusMessage::with_str_topic(
         topic,
         payload_type,
@@ -2698,6 +2695,25 @@ mod tests {
         assert_eq!(msg.payload_type, BusPayloadType::QuoteTick);
         assert_eq!(msg.encoding, SerializationEncoding::MsgPack);
         assert_eq!(msg.payload, Bytes::from("data1"));
+    }
+
+    #[rstest]
+    fn test_decode_bus_message_rejects_account_state() {
+        let stream_msg = Value::Array(vec![
+            Value::BulkString(b"topic".to_vec()),
+            Value::BulkString(b"topic1".to_vec()),
+            Value::BulkString(b"type".to_vec()),
+            Value::BulkString(b"AccountState".to_vec()),
+            Value::BulkString(b"payload".to_vec()),
+            Value::BulkString(b"data1".to_vec()),
+        ]);
+
+        let error = decode_bus_message(&stream_msg).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Redis ingress cannot authorize account state publishers"
+        );
     }
 
     #[rstest]
@@ -4310,6 +4326,27 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_dropping_unpolled_close_aborts_all_workers() {
+        let writer = FakeRedis::start("unused").await;
+        let keys = vec!["trader-PUBLISHER-007:stream".to_string()];
+        let reader = FakeRedisStreams::start(&keys, 0).await;
+        let config = MessageBusConfig {
+            stream_per_topic: true,
+            heartbeat_interval_secs: Some(60),
+            external_streams: Some(keys),
+            ..Default::default()
+        };
+        let (mut backing, reads) =
+            backing_on_this_runtime(writer.config(), reader.config(), config);
+        let tasks = backing_tasks(&backing);
+        assert_eq!(tasks.len(), 3);
+        drop(backing.begin_close());
+        tokio::task::yield_now().await;
+        assert!(tasks.iter().all(tokio::task::AbortHandle::is_finished));
+        assert_eq!(Arc::strong_count(&reads), 1);
+    }
+
     #[rstest]
     #[tokio::test(start_paused = true)]
     async fn test_backing_close_writes_what_is_pending_and_logs_its_counts_once() {
@@ -5674,16 +5711,13 @@ mod tests {
 #[cfg(target_os = "linux")] // Run Redis tests on Linux platforms only
 #[cfg(test)]
 mod serial_tests {
-    use std::{
-        sync::{atomic::AtomicUsize, mpsc},
-        thread,
-    };
+    use std::{cell::RefCell, rc::Rc, sync::atomic::AtomicUsize, thread};
 
     #[cfg(feature = "python")]
     use nautilus_common::python::msgbus::get_global_msgbus_factory_registry;
     use nautilus_common::{
         enums::Environment,
-        msgbus::{self, TypedHandler},
+        msgbus::{self, MessageBus, TypedHandler, external_egress_from_backing},
         testing::wait_until_async,
     };
     use nautilus_live::{
@@ -6358,103 +6392,61 @@ mod serial_tests {
     }
 
     #[rstest]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_two_live_nodes_publish_and_ingest_external_redis_stream(
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_live_node_ingests_external_redis_stream(
         #[future] redis_connection: ConnectionManager,
     ) {
         if skip_without_test_redis() {
             return;
         }
 
-        let _con = redis_connection.await;
+        let mut con = redis_connection.await;
         let redis_config = redis_config();
-        let trader_a = TraderId::from("NODEA-001");
-        let instance_a = UUID4::new();
-        let node_a_msgbus = MessageBusConfig {
+        let publisher_id = TraderId::from("PUBLISHER-001");
+        let publisher_instance = UUID4::new();
+
+        let publisher_config = MessageBusConfig {
             use_instance_id: true,
             stream_per_topic: false,
             ..Default::default()
         };
-        let stream_key = get_stream_key(trader_a, instance_a, &node_a_msgbus);
-        let node_b_msgbus = MessageBusConfig {
-            external_streams: Some(vec![stream_key]),
+
+        let stream_key = get_stream_key(publisher_id, publisher_instance, &publisher_config);
+
+        let node_msgbus = MessageBusConfig {
+            external_streams: Some(vec![stream_key.clone()]),
             stream_per_topic: false,
             ..Default::default()
         };
         let quote = QuoteTick::default();
         let trade = TradeTick::default();
         let ready_topic = "test.quotes.ready";
-        let (built_tx, built_rx) = mpsc::channel::<()>();
-        let (ready_tx, ready_rx) = mpsc::channel::<()>();
-        let (quote_tx, quote_rx) = mpsc::channel::<QuoteTick>();
-        let (trade_tx, trade_rx) = mpsc::channel::<TradeTick>();
+        let (built_tx, built_rx) = tokio::sync::oneshot::channel();
+        let (ready_tx, mut ready_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (quote_tx, mut quote_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (trade_tx, mut trade_rx) = tokio::sync::mpsc::unbounded_channel();
 
-        let node_b = thread::spawn({
-            let redis_config = redis_config.clone();
-            move || -> anyhow::Result<()> {
-                let runtime = tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(2)
-                    .enable_all()
-                    .build()?;
+        // Finish Python and shared runtime initialization before waiting on node readiness
+        let node_factory = redis_msgbus_factory(redis_config.clone());
 
-                runtime.block_on(async move {
-                    let config = LiveNodeConfig {
-                        environment: Environment::Sandbox,
-                        trader_id: TraderId::from("NODEB-001"),
-                        msgbus: Some(node_b_msgbus),
-                        exec_engine: LiveExecutionEngineConfig {
-                            reconciliation: false,
-                            ..Default::default()
-                        },
-                        delay_post_stop: Duration::ZERO,
-                        timeout_connection: Duration::from_millis(500),
-                        timeout_disconnection: Duration::from_millis(500),
-                        ..Default::default()
-                    };
-                    let mut node = LiveNodeBuilder::from_config(config)?
-                        .with_external_msgbus_factory(redis_msgbus_factory(redis_config))
-                        .build()?;
-                    let handle = node.handle();
-                    let quote_handler = TypedHandler::from({
-                        let quote_tx = quote_tx.clone();
-                        let handle = handle.clone();
-                        move |quote: &QuoteTick| {
-                            let _ = quote_tx.send(*quote);
-                            handle.stop();
-                        }
-                    });
-                    let trade_handler = TypedHandler::from(move |trade: &TradeTick| {
-                        let _ = trade_tx.send(*trade);
-                    });
+        let backing = redis_config
+            .create(publisher_id, publisher_instance, publisher_config.clone())
+            .unwrap();
 
-                    let ready_handler = TypedHandler::from(move |_: &QuoteTick| {
-                        let _ = ready_tx.send(());
-                    });
+        let publisher = Rc::new(RefCell::new(MessageBus::new(
+            publisher_id,
+            publisher_instance,
+            None,
+            None,
+        )));
 
-                    msgbus::subscribe_quotes(ready_topic.into(), ready_handler, None);
-                    msgbus::subscribe_quotes("data.quotes.*".into(), quote_handler, None);
-                    msgbus::subscribe_trades("data.trades.*".into(), trade_handler, None);
-                    msgbus::get_message_bus()
-                        .borrow_mut()
-                        .add_streaming_type(BusPayloadType::QuoteTick);
-                    built_tx.send(())?;
-                    let result = tokio::time::timeout(Duration::from_secs(10), node.run()).await;
-                    msgbus::get_message_bus().borrow_mut().dispose();
+        msgbus::set_message_bus(Rc::clone(&publisher));
+        publisher
+            .borrow_mut()
+            .set_external_egress_config(external_egress_from_backing(backing), &publisher_config)
+            .unwrap();
 
-                    match result {
-                        Ok(Ok(())) => Ok(()),
-                        Ok(Err(e)) => Err(e),
-                        Err(e) => anyhow::bail!("node B timed out: {e}"),
-                    }
-                })
-            }
-        });
-
-        built_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("node B should build and register subscriptions");
-
-        let node_a = thread::spawn(move || -> anyhow::Result<()> {
+        let node = thread::spawn(move || -> anyhow::Result<()> {
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
@@ -6463,9 +6455,8 @@ mod serial_tests {
             runtime.block_on(async move {
                 let config = LiveNodeConfig {
                     environment: Environment::Sandbox,
-                    trader_id: trader_a,
-                    instance_id: Some(instance_a),
-                    msgbus: Some(node_a_msgbus),
+                    trader_id: TraderId::from("NODEB-001"),
+                    msgbus: Some(node_msgbus),
                     exec_engine: LiveExecutionEngineConfig {
                         reconciliation: false,
                         ..Default::default()
@@ -6475,44 +6466,76 @@ mod serial_tests {
                     timeout_disconnection: Duration::from_millis(500),
                     ..Default::default()
                 };
-                let _node = LiveNodeBuilder::from_config(config)?
-                    .with_external_msgbus_factory(Box::new(redis_config))
+
+                let mut node = LiveNodeBuilder::from_config(config)?
+                    .with_external_msgbus_factory(node_factory)
                     .build()?;
+                let handle = node.handle();
 
-                // A running node does not guarantee its Redis reader has set its initial cursor
-                wait_until_async(
-                    || {
-                        let ready = ready_rx.try_recv().is_ok();
+                let quote_handler = TypedHandler::from(move |quote: &QuoteTick| {
+                    let _ = quote_tx.send(*quote);
+                    handle.stop();
+                });
 
-                        if !ready {
-                            msgbus::publish_quote(ready_topic.into(), &quote);
-                        }
+                let trade_handler = TypedHandler::from(move |trade: &TradeTick| {
+                    let _ = trade_tx.send(*trade);
+                });
 
-                        async move { ready }
-                    },
-                    Duration::from_secs(5),
-                )
-                .await;
+                let ready_handler = TypedHandler::from(move |_: &QuoteTick| {
+                    let _ = ready_tx.send(());
+                });
 
-                msgbus::publish_trade("data.trades.TEST".into(), &trade);
-                msgbus::publish_quote("data.quotes.TEST".into(), &quote);
+                msgbus::subscribe_quotes(ready_topic.into(), ready_handler, None);
+                msgbus::subscribe_quotes("data.quotes.*".into(), quote_handler, None);
+                msgbus::subscribe_trades("data.trades.*".into(), trade_handler, None);
+                msgbus::get_message_bus()
+                    .borrow_mut()
+                    .add_streaming_type(BusPayloadType::QuoteTick);
+                built_tx
+                    .send(())
+                    .expect("publisher should await subscriptions");
+                let result = tokio::time::timeout(Duration::from_secs(10), node.run()).await;
                 msgbus::get_message_bus().borrow_mut().dispose();
 
-                Ok(())
+                match result {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(e)) => Err(e),
+                    Err(e) => anyhow::bail!("node timed out: {e}"),
+                }
             })
         });
 
-        node_a
-            .join()
-            .expect("node A thread should not panic")
-            .expect("node A should publish externally");
-        let received_quote = quote_rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("node B should republish the registered quote type");
-        node_b
-            .join()
-            .expect("node B thread should not panic")
-            .expect("node B should ingest and stop cleanly");
+        tokio::time::timeout(Duration::from_secs(5), built_rx)
+            .await
+            .expect("node should build and register subscriptions")
+            .expect("node exited before registering subscriptions");
+
+        // A running node does not guarantee its Redis reader has set its initial cursor
+        wait_until_async(
+            || {
+                let ready = ready_rx.try_recv().is_ok();
+                if !ready {
+                    msgbus::publish_quote(ready_topic.into(), &quote);
+                }
+
+                async move { ready }
+            },
+            Duration::from_secs(5),
+        )
+        .await;
+
+        msgbus::publish_trade("data.trades.TEST".into(), &trade);
+        msgbus::publish_quote("data.quotes.TEST".into(), &quote);
+        publisher.borrow_mut().dispose();
+
+        let received_quote = tokio::time::timeout(Duration::from_secs(10), quote_rx.recv())
+            .await
+            .expect("node should republish the registered quote type")
+            .expect("node exited before republishing the quote");
+        node.join()
+            .expect("node thread should not panic")
+            .expect("node should ingest and stop cleanly");
+        let _: usize = con.del(&stream_key).await.unwrap();
 
         assert_eq!(received_quote, quote);
         assert!(
@@ -6658,24 +6681,68 @@ mod serial_tests {
     }
 
     #[rstest]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_close() {
+    #[case::synchronous(false)]
+    #[case::asynchronous(true)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_close_drains_and_stops_workers(
+        #[future] redis_connection: ConnectionManager,
+        #[case] asynchronous: bool,
+    ) {
         if skip_without_test_redis() {
             return;
         }
-
+        let mut con = redis_connection.await;
         let trader_id = TraderId::from("tester-001");
         let instance_id = UUID4::new();
         let config = MessageBusConfig {
             use_instance_id: true,
+            buffer_interval_ms: Some(60_000),
+            stream_per_topic: true,
+            external_streams: Some(vec![format!("external-{instance_id}")]),
+            heartbeat_interval_secs: Some(1),
             ..Default::default()
         };
 
+        let stream_key = get_stream_key(trader_id, instance_id, &config);
+
         let mut db =
             RedisMessageBusBacking::new(trader_id, instance_id, config, redis_config()).unwrap();
+        let mut stream_rx = db.get_stream_receiver().unwrap();
+        let heartbeat = db.heartbeat_handle.as_ref().unwrap().abort_handle();
+        db.publish(test_bus_message("first"));
+        db.publish(test_bus_message("second"));
+        if asynchronous {
+            db.close_async().await;
+        } else {
+            MessageBusBacking::close(&mut db);
+        }
 
-        // Close the message bus backing (test should not hang)
-        MessageBusBacking::close(&mut db);
+        let publisher_closed = db.is_closed();
+        let ingress = stream_rx.try_recv();
+        let heartbeat_stopped = heartbeat.is_finished();
+
+        if asynchronous {
+            db.close_async().await;
+        } else {
+            MessageBusBacking::close(&mut db);
+        }
+
+        for topic in ["first", "second"] {
+            let key = stream_entry_key(&stream_key, true, topic);
+            let topics = read_stream_topics(&mut con, &key).await;
+            let _: usize = con.del(key.as_ref()).await.unwrap();
+            assert_eq!(topics, [topic]);
+        }
+        let heartbeat_key = stream_entry_key(&stream_key, true, HEARTBEAT_TOPIC);
+        let _: usize = con.del(heartbeat_key.as_ref()).await.unwrap();
+        assert!(db.stream_signal.load(Ordering::Relaxed));
+        assert!(db.heartbeat_signal.load(Ordering::Relaxed));
+        assert!(publisher_closed);
+        assert!(matches!(
+            ingress,
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+        ));
+        assert!(heartbeat_stopped);
     }
 
     #[rstest]

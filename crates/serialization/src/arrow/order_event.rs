@@ -25,8 +25,7 @@ use nautilus_model::events::{
 
 use super::{
     ArrowSchemaProvider, DecodeTypedFromRecordBatch, EncodeToRecordBatch, EncodingError,
-    KEY_INSTRUMENT_ID,
-    json::{JsonFieldSpec, decode_batch, encode_batch, metadata_for_type, schema_for_type},
+    json::{JsonFieldSpec, decode_batch, encode_batch, instrument_metadata, schema_for_type},
 };
 
 const ORDER_INITIALIZED_FIELDS: &[JsonFieldSpec] = &[
@@ -318,12 +317,6 @@ const ORDER_FILL_VOIDED_FIELDS: &[JsonFieldSpec] = &[
     JsonFieldSpec::utf8("causation_id", true),
 ];
 
-fn instrument_metadata(type_name: &'static str, instrument_id: &str) -> HashMap<String, String> {
-    let mut metadata = metadata_for_type(type_name);
-    metadata.insert(KEY_INSTRUMENT_ID.to_string(), instrument_id.to_string());
-    metadata
-}
-
 macro_rules! impl_order_event_arrow {
     ($type:ty, $type_name:expr, $fields:expr) => {
         impl ArrowSchemaProvider for $type {
@@ -349,7 +342,7 @@ macro_rules! impl_order_event_arrow {
             }
 
             fn metadata(&self) -> HashMap<String, String> {
-                instrument_metadata($type_name, &self.instrument_id.to_string())
+                instrument_metadata($type_name, self.instrument_id)
             }
         }
 
@@ -457,7 +450,7 @@ mod tests {
         let batch =
             OrderInitialized::encode_batch(&metadata, std::slice::from_ref(&event)).unwrap();
         let decoded =
-            OrderInitialized::decode_typed_batch(batch.schema().metadata(), batch).unwrap();
+            OrderInitialized::decode_typed_batch(&batch.schema().metadata().into(), batch).unwrap();
 
         assert_eq!(decoded, vec![event]);
     }
@@ -467,7 +460,8 @@ mod tests {
         let event = order_filled;
         let metadata = event.metadata();
         let batch = OrderFilled::encode_batch(&metadata, std::slice::from_ref(&event)).unwrap();
-        let decoded = OrderFilled::decode_typed_batch(batch.schema().metadata(), batch).unwrap();
+        let decoded =
+            OrderFilled::decode_typed_batch(&batch.schema().metadata().into(), batch).unwrap();
 
         assert_eq!(decoded, vec![event]);
     }
@@ -478,7 +472,8 @@ mod tests {
         let metadata = order_filled.metadata();
         let batch =
             OrderFilled::encode_batch(&metadata, std::slice::from_ref(&order_filled)).unwrap();
-        let decoded = OrderFilled::decode_typed_batch(batch.schema().metadata(), batch).unwrap();
+        let decoded =
+            OrderFilled::decode_typed_batch(&batch.schema().metadata().into(), batch).unwrap();
 
         assert_eq!(decoded, vec![order_filled]);
     }
@@ -514,7 +509,7 @@ mod tests {
     {
         let metadata = event.metadata();
         let batch = T::encode_batch(&metadata, std::slice::from_ref(&event)).unwrap();
-        let decoded = T::decode_typed_batch(batch.schema().metadata(), batch).unwrap();
+        let decoded = T::decode_typed_batch(&batch.schema().metadata().into(), batch).unwrap();
         assert_eq!(decoded, vec![event]);
     }
 
@@ -561,7 +556,7 @@ mod tests {
             .filter_map(|(index, field)| (field.name() != "causation_id").then_some(index))
             .collect();
         let batch = batch.project(&columns).unwrap();
-        let decoded = T::decode_typed_batch(batch.schema().metadata(), batch).unwrap();
+        let decoded = T::decode_typed_batch(&batch.schema().metadata().into(), batch).unwrap();
         assert_eq!(decoded, vec![event]);
     }
 

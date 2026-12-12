@@ -48,7 +48,7 @@ pub(super) const QUOTES_AT_REFUSED: &str =
     "Cannot keep only the quotes a `quotes_at` request reads";
 pub(super) const INTERLEAVE_REFUSED: &str = "Cannot answer an `interleave` request in live order";
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(super) struct RequestBarAggregation {
     pub(super) bar_types: Vec<BarType>,
     pub(super) update_subscriptions: bool,
@@ -77,7 +77,7 @@ impl RequestBarAggregation {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(super) struct ContinuousFutureRequest {
     pub(super) primary_bar_type: BarType,
     pub(super) request_bar_aggregation: RequestBarAggregation,
@@ -87,7 +87,7 @@ pub(super) struct ContinuousFutureRequest {
     last_post_instrument_id: Option<InstrumentId>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(super) struct ContinuousFutureRequestState {
     pub(super) parent: RequestBars,
     pub(super) request: ContinuousFutureRequest,
@@ -235,7 +235,7 @@ impl ContinuousFutureRequest {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(super) struct ContinuousFutureTransition {
     pub(super) transition_time_ns: u64,
     pub(super) pre_instrument_id: InstrumentId,
@@ -244,14 +244,14 @@ pub(super) struct ContinuousFutureTransition {
     post_price: Decimal,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ContinuousFutureSource {
     Bars(BarType),
     Trades,
     Quotes,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ContinuousFutureSegment {
     pub(super) index: usize,
     pub(super) instrument_id: InstrumentId,

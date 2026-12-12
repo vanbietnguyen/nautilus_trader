@@ -55,7 +55,7 @@ const REBATE_STANDARD: Decimal = dec!(0.25);
 /// Normalized instrument definition for a single Polymarket outcome token.
 ///
 /// Each Polymarket market produces two of these (Yes and No).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PolymarketInstrumentDef {
     /// Nautilus symbol: `{conditionId}-{tokenId}`.
     pub symbol: Ustr,
@@ -319,7 +319,6 @@ fn classify_market(market: &GammaMarket) -> Option<FeeCategory> {
     }
 
     let mut candidates = Vec::new();
-
     if let Some(category) = market.category.as_deref()
         && let Some(matched) = classify_label(category)
     {
@@ -327,7 +326,6 @@ fn classify_market(market: &GammaMarket) -> Option<FeeCategory> {
     }
 
     candidates.extend(classify_tags(market.tags.as_deref()));
-
     if let Some(parent) = market.parent_event.as_ref() {
         if let Some(category) = parent.category.as_deref()
             && let Some(matched) = classify_label(category)
@@ -366,7 +364,6 @@ fn classify_market(market: &GammaMarket) -> Option<FeeCategory> {
 
 fn classify_fee_type(fee_type: &str) -> Option<FeeCategory> {
     let normalized = fee_type.trim().to_lowercase();
-
     if normalized.contains("crypto") {
         return Some(FeeCategory::Crypto);
     }
@@ -410,7 +407,6 @@ fn classify_tags(tags: Option<&[GammaTag]>) -> Vec<FeeCategory> {
 
 fn classify_label(value: &str) -> Option<FeeCategory> {
     let normalized = value.trim().to_lowercase();
-
     if normalized.contains("crypto") {
         return Some(FeeCategory::Crypto);
     }
@@ -698,6 +694,7 @@ fn get_currency(code: &str) -> Currency {
         if let Err(e) = Currency::register(currency, false) {
             log::error!("Failed to register currency '{code}': {e}");
         }
+
         currency
     })
 }
@@ -1045,10 +1042,9 @@ mod tests {
     fn test_create_instrument_from_def() {
         let market = load_gamma_market("gamma_market.json");
         let defs = parse_gamma_market(&market).unwrap();
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let instrument = create_instrument_from_def(&defs[0], ts_init).unwrap();
-
         let binary = match &instrument {
             InstrumentAny::BinaryOption(b) => b,
             other => panic!("Expected BinaryOption, was {other:?}"),
@@ -1071,10 +1067,9 @@ mod tests {
     fn test_create_instrument_info_params() {
         let market = load_gamma_market("gamma_market.json");
         let defs = parse_gamma_market(&market).unwrap();
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let instrument = create_instrument_from_def(&defs[0], ts_init).unwrap();
-
         let binary = match &instrument {
             InstrumentAny::BinaryOption(b) => b,
             other => panic!("Expected BinaryOption, was {other:?}"),
@@ -1124,10 +1119,12 @@ mod tests {
         let defs = parse_gamma_market(&market).unwrap();
 
         let instrument =
-            create_instrument_from_def(&defs[0], UnixNanos::from(1_000_000_000u64)).unwrap();
+            create_instrument_from_def(&defs[0], UnixNanos::from(1_000_000_000_u64)).unwrap();
+
         let InstrumentAny::BinaryOption(binary) = instrument else {
             panic!("Expected BinaryOption");
         };
+
         let info = binary.info.as_ref().expect("info should be Some");
 
         assert_eq!(info.get_str("description"), expected);
@@ -1193,10 +1190,12 @@ mod tests {
         let defs = parse_gamma_market(&market).unwrap();
         assert_eq!(defs[0].end_date.as_deref(), Some("2026-08-22T16:05:00Z"));
         let instrument =
-            create_instrument_from_def(&defs[0], UnixNanos::from(1_000_000_000u64)).unwrap();
+            create_instrument_from_def(&defs[0], UnixNanos::from(1_000_000_000_u64)).unwrap();
+
         let InstrumentAny::BinaryOption(binary) = instrument else {
             panic!("Expected BinaryOption");
         };
+
         let info = binary.info.as_ref().expect("info should be Some");
 
         assert_eq!(info.get_str("end_date"), Some("2026-08-22T16:05:00Z"));
@@ -1223,10 +1222,12 @@ mod tests {
         let defs = parse_gamma_market(&market).unwrap();
 
         let instrument =
-            create_instrument_from_def(&defs[0], UnixNanos::from(1_000_000_000u64)).unwrap();
+            create_instrument_from_def(&defs[0], UnixNanos::from(1_000_000_000_u64)).unwrap();
+
         let InstrumentAny::BinaryOption(binary) = instrument else {
             panic!("Expected BinaryOption");
         };
+
         let info = binary.info.as_ref().expect("info should be Some");
 
         assert_eq!(info.get_bool("neg_risk"), None);
@@ -1248,11 +1249,13 @@ mod tests {
         // state in `resolution_metadata`. Closure is stamped on the live Gamma path instead.
         for def in [&defs[0], &closed_defs[0]] {
             let instrument =
-                create_instrument_from_def(def, UnixNanos::from(1_000_000_000u64)).unwrap();
+                create_instrument_from_def(def, UnixNanos::from(1_000_000_000_u64)).unwrap();
+
             let binary = match &instrument {
                 InstrumentAny::BinaryOption(binary) => binary,
                 other => panic!("Expected BinaryOption, was {other:?}"),
             };
+
             let info = binary.info.as_ref().expect("info should be present");
 
             assert_eq!(info.get_bool("closed"), None);
@@ -1263,10 +1266,9 @@ mod tests {
     fn test_create_instrument_info_params_includes_game_id_and_fee_schedule() {
         let market = load_gamma_market("gamma_market_sports_market_money_line.json");
         let defs = parse_gamma_market(&market).unwrap();
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let instrument = create_instrument_from_def(&defs[0], ts_init).unwrap();
-
         let binary = match &instrument {
             InstrumentAny::BinaryOption(b) => b,
             other => panic!("Expected BinaryOption, was {other:?}"),
@@ -1287,7 +1289,7 @@ mod tests {
     fn test_instruments_from_defs_batch() {
         let market = load_gamma_market("gamma_market.json");
         let defs = parse_gamma_market(&market).unwrap();
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let instruments = instruments_from_defs(&defs, ts_init);
 
@@ -1300,7 +1302,7 @@ mod tests {
         let valid_defs = parse_gamma_market(&market).unwrap();
         market.order_price_min_tick_size = Some(UNSUPPORTED_TICK_SIZE.parse().unwrap());
         let invalid_defs = parse_gamma_market(&market).unwrap();
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
         let expected = create_instrument_from_def(&valid_defs[1], ts_init).unwrap();
         let defs = [invalid_defs[0].clone(), valid_defs[1].clone()];
 
@@ -1343,10 +1345,9 @@ mod tests {
         let mut market = load_gamma_market("gamma_market.json");
         market.order_price_min_tick_size = Some(tick_size.parse().unwrap());
         let defs = parse_gamma_market(&market).unwrap();
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let instrument = create_instrument_from_def(&defs[0], ts_init).unwrap();
-
         let binary = match &instrument {
             InstrumentAny::BinaryOption(b) => b,
             other => panic!("Expected BinaryOption, was {other:?}"),
@@ -1380,7 +1381,7 @@ mod tests {
         let mut market = load_gamma_market("gamma_market.json");
         market.order_price_min_tick_size = Some(dec!(0.01));
         let defs = parse_gamma_market(&market).unwrap();
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let instrument = create_instrument_from_def(&defs[0], ts_init).unwrap();
         let tick = instrument.price_increment();
@@ -1405,13 +1406,13 @@ mod tests {
     fn test_rebuild_instrument_with_tick_size() {
         let market = load_gamma_market("gamma_market.json");
         let defs = parse_gamma_market(&market).unwrap();
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         // The active tick changes independently of canonical price precision
         let instrument = create_instrument_from_def(&defs[0], ts_init).unwrap();
         assert_eq!(instrument.price_precision(), POLYMARKET_PRICE_PRECISION);
 
-        let ts_event = UnixNanos::from(2_000_000_000u64);
+        let ts_event = UnixNanos::from(2_000_000_000_u64);
         let rebuilt =
             rebuild_instrument_with_tick_size(&instrument, "0.001", ts_event, ts_event).unwrap();
 
@@ -1438,7 +1439,7 @@ mod tests {
     ) {
         let market = load_gamma_market("gamma_market.json");
         let defs = parse_gamma_market(&market).unwrap();
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
         let instrument = create_instrument_from_def(&defs[0], ts_init).unwrap();
         let instrument =
             rebuild_instrument_with_tick_size(&instrument, old_tick, ts_init, ts_init).unwrap();
@@ -1465,7 +1466,7 @@ mod tests {
     fn test_rebuild_instrument_with_tick_size_rejects_unsupported_tick_precision() {
         let market = load_gamma_market("gamma_market.json");
         let defs = parse_gamma_market(&market).unwrap();
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
         let instrument = create_instrument_from_def(&defs[0], ts_init).unwrap();
         let error =
             rebuild_instrument_with_tick_size(&instrument, UNSUPPORTED_TICK_SIZE, ts_init, ts_init)
@@ -1483,10 +1484,10 @@ mod tests {
     fn test_rebuild_instrument_preserves_fields() {
         let market = load_gamma_market("gamma_market.json");
         let defs = parse_gamma_market(&market).unwrap();
-        let ts_init = UnixNanos::from(1_000_000_000u64);
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
 
         let instrument = create_instrument_from_def(&defs[0], ts_init).unwrap();
-        let ts_event = UnixNanos::from(2_000_000_000u64);
+        let ts_event = UnixNanos::from(2_000_000_000_u64);
         let rebuilt =
             rebuild_instrument_with_tick_size(&instrument, "0.01", ts_event, ts_event).unwrap();
 
@@ -1498,10 +1499,12 @@ mod tests {
             InstrumentAny::BinaryOption(b) => b,
             _ => panic!(),
         };
+
         let new_bo = match &rebuilt {
             InstrumentAny::BinaryOption(b) => b,
             _ => panic!(),
         };
+
         assert_eq!(new_bo.outcome, orig_bo.outcome);
         assert_eq!(new_bo.currency, orig_bo.currency);
     }

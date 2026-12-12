@@ -30,7 +30,7 @@ use super::Venue;
 
 /// Represents a valid account ID.
 #[repr(C)]
-#[derive(Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", from_py_object)
@@ -63,7 +63,6 @@ impl AccountId {
         let value = value.as_ref();
         check_valid_string_ascii(value, stringify!(value))?;
         check_string_contains(value, "-", stringify!(value))?;
-
         if let Some((issuer, account)) = value.split_once('-') {
             check_predicate_false(
                 issuer.is_empty(),

@@ -70,13 +70,13 @@ use crate::datetime::{
 /// Represents an unsigned duration in nanoseconds.
 #[repr(transparent)]
 #[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
 #[serde(transparent)]
 pub struct DurationNanos(u64);
 
 /// Error returned when a duration cannot be represented as nanoseconds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 #[error("duration {value} {unit} exceeds the nanosecond range")]
 pub struct DurationNanosOutOfRangeError {
     value: u64,
@@ -581,7 +581,7 @@ impl UnixNanos {
         // it as seconds in floating-point form. This avoids the surprising
         // situation where a caller provides nanoseconds but gets an out-of-
         // range float interpretation instead.
-        if s.chars().all(|c| c.is_ascii_digit()) {
+        if !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()) {
             return Err("Unix timestamp is out of range".into());
         }
 
@@ -595,10 +595,7 @@ impl UnixNanos {
         let is_compatible_rfc3339 = matches!(s.as_bytes().get(10), Some(b'T' | b't' | b' '))
             && !s.as_bytes().contains(&b'[');
         if is_compatible_rfc3339 && let Ok(datetime) = s.parse::<Timestamp>() {
-            let nanos = datetime.as_nanosecond();
-            let nanos = u64::try_from(nanos)
-                .map_err(|_| "Unix timestamp cannot be negative".to_string())?;
-            return Ok(Self(nanos));
+            return timestamp_to_nanos(datetime).map(Self);
         }
 
         // The legacy `%Y-%m-%d` parser accepted one- or two-digit months and days.
@@ -607,10 +604,7 @@ impl UnixNanos {
                 .at(0, 0, 0, 0)
                 .to_zoned(jiff::tz::TimeZone::UTC)
                 .map_err(|e| e.to_string())?;
-            let nanos = datetime.timestamp().as_nanosecond();
-            let nanos = u64::try_from(nanos)
-                .map_err(|_| "Unix timestamp cannot be negative".to_string())?;
-            return Ok(Self(nanos));
+            return timestamp_to_nanos(datetime.timestamp()).map(Self);
         }
 
         Err(format!("Invalid format: {s}"))
@@ -672,6 +666,18 @@ fn f64_seconds_to_nanos(value: f64) -> Result<u64, String> {
     }
 
     Ok(nanos_f64.round() as u64)
+}
+
+#[inline]
+fn timestamp_to_nanos(timestamp: Timestamp) -> Result<u64, String> {
+    let nanos = timestamp.as_nanosecond();
+    u64::try_from(nanos).map_err(|_| {
+        if nanos < 0 {
+            "Unix timestamp cannot be negative".to_string()
+        } else {
+            "Unix timestamp is out of range".to_string()
+        }
+    })
 }
 
 impl From<DurationNanos> for Duration {
@@ -1579,10 +1585,10 @@ mod tests {
     #[rstest]
     fn test_u64_comparison_and_deref() {
         let nanos = UnixNanos::from(100);
-        assert_eq!(100u64, nanos);
-        assert_eq!(99u64.partial_cmp(&nanos), Some(Ordering::Less));
-        assert_eq!(nanos.partial_cmp(&Some(100u64)), Some(Ordering::Equal));
-        assert_eq!(*nanos, 100u64);
+        assert_eq!(100_u64, nanos);
+        assert_eq!(99_u64.partial_cmp(&nanos), Some(Ordering::Less));
+        assert_eq!(nanos.partial_cmp(&Some(100_u64)), Some(Ordering::Equal));
+        assert_eq!(*nanos, 100_u64);
     }
 
     #[rstest]
@@ -2041,19 +2047,19 @@ mod tests {
     fn unix_nanos_strategy() -> impl Strategy<Value = UnixNanos> {
         prop_oneof![
             // Small values
-            0u64..1_000_000u64,
+            0_u64..1_000_000_u64,
             // Medium values (microseconds range)
-            1_000_000u64..1_000_000_000_000u64,
+            1_000_000_u64..1_000_000_000_000_u64,
             // Large values (nanoseconds since 1970)
-            1_000_000_000_000u64..=i64::MAX.cast_unsigned(),
+            1_000_000_000_000_u64..=i64::MAX.cast_unsigned(),
             // Values above i64::MAX (sentinel range, GTC/infinity)
             (i64::MAX.cast_unsigned() + 1)..=u64::MAX,
             // Edge cases
-            Just(0u64),
-            Just(1u64),
-            Just(1_000_000_000u64),               // 1 second in nanos
-            Just(1_000_000_000_000u64),           // ~2001 timestamp
-            Just(1_700_000_000_000_000_000u64),   // ~2023 timestamp
+            Just(0_u64),
+            Just(1_u64),
+            Just(1_000_000_000_u64),              // 1 second in nanos
+            Just(1_000_000_000_000_u64),          // ~2001 timestamp
+            Just(1_700_000_000_000_000_000_u64),  // ~2023 timestamp
             Just((i64::MAX / 2).cast_unsigned()), // Safe for doubling
             Just(i64::MAX.cast_unsigned()),       // i64 boundary
             Just(u64::MAX),                       // Sentinel / max value
@@ -2542,6 +2548,9 @@ mod tests {
 
     #[rstest]
     #[case("18446744073709551616", "Unix timestamp is out of range")]
+    #[case("9999-01-01T00:00:00Z", "Unix timestamp is out of range")]
+    #[case("9999-01-01", "Unix timestamp is out of range")]
+    #[case("", "Invalid format: ")]
     #[case(
         "1970-01-01T00:00:00Z[UTC]",
         "Invalid format: 1970-01-01T00:00:00Z[UTC]"

@@ -85,7 +85,7 @@ pub struct ExecTester {
     pub(super) sell_limit_maintenance_state: LimitOrderMaintenanceState,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LimitOrderMaintenanceState {
     Disabled,
     Ready,
@@ -302,7 +302,9 @@ impl DataActor for ExecTester {
             self.submit_pending_open_position();
         }
 
-        self.maintain_orders(quote.bid_price, quote.ask_price);
+        let best_bid = (!quote.bid_size.is_zero()).then_some(quote.bid_price);
+        let best_ask = (!quote.ask_size.is_zero()).then_some(quote.ask_price);
+        self.maintain_orders(best_bid, best_ask);
         Ok(())
     }
 
@@ -599,11 +601,17 @@ impl ExecTester {
     }
 
     /// Maintain orders based on current market prices.
-    pub(super) fn maintain_orders(&mut self, best_bid: Price, best_ask: Price) {
+    pub(super) fn maintain_orders(
+        &mut self,
+        best_bid: impl Into<Option<Price>>,
+        best_ask: impl Into<Option<Price>>,
+    ) {
         if self.instrument.is_none() || self.config.dry_run {
             return;
         }
 
+        let best_bid = best_bid.into();
+        let best_ask = best_ask.into();
         if self.config.batch_submit_limit_pair
             && self.config.enable_limit_buys
             && self.config.enable_limit_sells
@@ -667,7 +675,7 @@ impl ExecTester {
     }
 
     /// Maintain buy limit orders.
-    fn maintain_buy_orders(&mut self, best_bid: Price, best_ask: Price) {
+    fn maintain_buy_orders(&mut self, best_bid: Option<Price>, best_ask: Option<Price>) {
         // Refresh from cache first so post-submit event state (venue_order_id,
         // status) is visible. Done before binding `&self.instrument` to avoid
         // holding an immutable borrow across the mutable refresh call.
@@ -759,7 +767,7 @@ impl ExecTester {
     }
 
     /// Maintain sell limit orders.
-    fn maintain_sell_orders(&mut self, best_bid: Price, best_ask: Price) {
+    fn maintain_sell_orders(&mut self, best_bid: Option<Price>, best_ask: Option<Price>) {
         // Refresh from cache before borrowing `&self.instrument`; see the
         // matching comment in `maintain_buy_orders`.
         self.refresh_tracked_order(OrderSide::Sell);
@@ -1064,6 +1072,12 @@ impl ExecTester {
 
     fn limit_order_trigger_price(&self, side: OrderSide, order_price: Price) -> Option<Price> {
         let instrument = self.instrument.as_ref()?;
+        if instrument.tick_scheme().is_some() {
+            return instrument
+                .next_price_from_decimal(side, order_price.as_decimal(), 1)
+                .filter(Price::is_positive);
+        }
+
         let increment = instrument.price_increment();
         let precision = instrument.price_precision();
         let passive = match side {
@@ -1129,7 +1143,7 @@ impl ExecTester {
     }
 
     /// Submits a buy and sell limit order as an order list (batch).
-    fn maintain_batch_limit_pair(&mut self, best_bid: Price, best_ask: Price) {
+    fn maintain_batch_limit_pair(&mut self, best_bid: Option<Price>, best_ask: Option<Price>) {
         // Same rationale as the non-batch path: refresh from cache so the
         // active-order check sees the latest status. Done before binding
         // `&self.instrument` to avoid an immutable-vs-mutable borrow conflict.
@@ -1219,38 +1233,62 @@ impl ExecTester {
         }
     }
 
-    fn limit_price(&self, side: OrderSide, best_bid: Price, best_ask: Price) -> Option<Price> {
+    fn limit_price(
+        &self,
+        side: OrderSide,
+        best_bid: Option<Price>,
+        best_ask: Option<Price>,
+    ) -> Option<Price> {
         let instrument = self.instrument.as_ref()?;
         let offset_ticks = self.price_offset?;
         let increment = instrument.price_increment();
         let precision = instrument.price_precision();
         let cross_spread = self.config.test_reject_post_only || self.config.limit_aggressive;
 
-        let price = match (side, cross_spread) {
-            (OrderSide::Buy, false) | (OrderSide::Sell, true) => {
-                sub_price_ticks(best_bid, increment, offset_ticks, precision)
-            }
-            (OrderSide::Buy, true) | (OrderSide::Sell, false) => {
-                add_price_ticks(best_ask, increment, offset_ticks, precision)
-            }
-        };
-
-        let price = clamp_price_to_range(
-            price,
-            instrument,
-            self.config.clamp_to_instrument_price_range,
+        let round_down = matches!(
+            (side, cross_spread),
+            (OrderSide::Buy, false) | (OrderSide::Sell, true)
         );
 
-        if !price.is_positive() {
+        let reference_price = if round_down { best_bid? } else { best_ask? };
+        let price = if round_down {
+            sub_price_ticks(reference_price, increment, offset_ticks, precision)
+        } else {
+            add_price_ticks(reference_price, increment, offset_ticks, precision)
+        };
+
+        let clamp = self.config.clamp_to_instrument_price_range;
+        let price = clamp_price_to_range(price, instrument, clamp);
+        let use_tick_scheme =
+            self.config.trigger_limit_order_maintenance_once && instrument.tick_scheme().is_some();
+        let clamped_zero = clamp && price.is_zero() && instrument.min_price() == Some(price);
+        if !(price.is_positive() || use_tick_scheme && clamped_zero) {
             log_warn!("Skipping {side} limit order with non-positive price {price}");
             return None;
+        }
+
+        if use_tick_scheme {
+            let grid_side = if round_down {
+                OrderSide::Buy
+            } else {
+                OrderSide::Sell
+            };
+
+            return initial_one_shot_limit_price(
+                instrument,
+                side,
+                grid_side,
+                price,
+                reference_price,
+                clamp,
+            );
         }
 
         Some(price)
     }
 
     /// Maintain stop buy orders.
-    fn maintain_stop_buy_orders(&mut self, best_bid: Price, best_ask: Price) {
+    fn maintain_stop_buy_orders(&mut self, best_bid: Option<Price>, best_ask: Option<Price>) {
         self.refresh_tracked_stop_order(OrderSide::Buy);
 
         // Avoid churn: leave a rejected/denied stop alone (no resubmit or modify)
@@ -1274,10 +1312,14 @@ impl ExecTester {
             OrderType::LimitIfTouched | OrderType::MarketIfTouched | OrderType::TrailingStopMarket
         ) {
             // IF_TOUCHED and trailing-stop buy: place BELOW market
-            sub_price_ticks(best_bid, increment, stop_offset_ticks, precision)
+            best_bid.map(|bid| sub_price_ticks(bid, increment, stop_offset_ticks, precision))
         } else {
             // STOP buy orders are placed ABOVE the market (stop loss on short)
-            add_price_ticks(best_ask, increment, stop_offset_ticks, precision)
+            best_ask.map(|ask| add_price_ticks(ask, increment, stop_offset_ticks, precision))
+        };
+
+        let Some(unclamped_trigger_price) = unclamped_trigger_price else {
+            return;
         };
         let clamp = self.config.clamp_to_instrument_price_range;
         let trigger_price = clamp_price_to_range(unclamped_trigger_price, instrument, clamp);
@@ -1287,13 +1329,13 @@ impl ExecTester {
             self.config.stop_order_type,
             OrderType::StopLimit | OrderType::LimitIfTouched
         ) {
-            let unclamped_limit_price =
-                if let Some(limit_offset_ticks) = self.config.stop_limit_offset_ticks {
-                    // BUY LIT/StopLimit both require trigger_price <= price.
-                    add_price_ticks(trigger_price, increment, limit_offset_ticks, precision)
-                } else {
-                    trigger_price
-                };
+            let unclamped_limit_price = self
+                .config
+                .stop_limit_offset_ticks
+                .map_or(trigger_price, |ticks| {
+                    add_price_ticks(trigger_price, increment, ticks, precision)
+                });
+
             Some(clamp_price_to_range(
                 unclamped_limit_price,
                 instrument,
@@ -1347,7 +1389,7 @@ impl ExecTester {
     }
 
     /// Maintain stop sell orders.
-    fn maintain_stop_sell_orders(&mut self, best_bid: Price, best_ask: Price) {
+    fn maintain_stop_sell_orders(&mut self, best_bid: Option<Price>, best_ask: Option<Price>) {
         self.refresh_tracked_stop_order(OrderSide::Sell);
 
         // Avoid churn: leave a rejected/denied stop alone (no resubmit or modify)
@@ -1371,10 +1413,14 @@ impl ExecTester {
             OrderType::LimitIfTouched | OrderType::MarketIfTouched | OrderType::TrailingStopMarket
         ) {
             // IF_TOUCHED and trailing-stop sell: place ABOVE market
-            add_price_ticks(best_ask, increment, stop_offset_ticks, precision)
+            best_ask.map(|ask| add_price_ticks(ask, increment, stop_offset_ticks, precision))
         } else {
             // STOP sell orders are placed BELOW the market (stop loss on long)
-            sub_price_ticks(best_bid, increment, stop_offset_ticks, precision)
+            best_bid.map(|bid| sub_price_ticks(bid, increment, stop_offset_ticks, precision))
+        };
+
+        let Some(unclamped_trigger_price) = unclamped_trigger_price else {
+            return;
         };
         let clamp = self.config.clamp_to_instrument_price_range;
         let trigger_price = clamp_price_to_range(unclamped_trigger_price, instrument, clamp);
@@ -1384,13 +1430,13 @@ impl ExecTester {
             self.config.stop_order_type,
             OrderType::StopLimit | OrderType::LimitIfTouched
         ) {
-            let unclamped_limit_price =
-                if let Some(limit_offset_ticks) = self.config.stop_limit_offset_ticks {
-                    // SELL LIT/StopLimit both require trigger_price >= price.
-                    sub_price_ticks(trigger_price, increment, limit_offset_ticks, precision)
-                } else {
-                    trigger_price
-                };
+            let unclamped_limit_price = self
+                .config
+                .stop_limit_offset_ticks
+                .map_or(trigger_price, |ticks| {
+                    sub_price_ticks(trigger_price, increment, ticks, precision)
+                });
+
             Some(clamp_price_to_range(
                 unclamped_limit_price,
                 instrument,
@@ -2141,8 +2187,11 @@ impl ExecTester {
         strategy_id: StrategyId,
         client_id: Option<ClientId>,
     ) {
-        // Reach INITIALIZED contingent legs that the open/emulated/inflight indexes
-        // miss. Skip non-bracket lists so the configured cancel mode owns them.
+        let venue_wide =
+            !self.config.use_individual_cancels_on_stop && !self.config.use_batch_cancel_on_stop;
+
+        // The venue-wide cancel covers open plain orders. Staged children and
+        // algorithmic orders still need their individual cancel route.
         let bracket_targets: Vec<ClientOrderId> = {
             let cache = self.cache();
             let mut targets = Vec::new();
@@ -2164,6 +2213,7 @@ impl ExecTester {
                     if let Some(order) = cache.order(cid)
                         && !order.is_closed()
                         && !order.is_pending_cancel()
+                        && (!venue_wide || !order.is_open() || order.exec_algorithm_id().is_some())
                     {
                         targets.push(*cid);
                     }
@@ -2351,6 +2401,49 @@ fn clamp_price_to_range(price: Price, instrument: &InstrumentAny, enabled: bool)
     }
 
     clamped
+}
+
+fn initial_one_shot_limit_price(
+    instrument: &InstrumentAny,
+    side: OrderSide,
+    grid_side: OrderSide,
+    price: Price,
+    reference_price: Price,
+    clamp: bool,
+) -> Option<Price> {
+    let next = |side, value: Price, ticks| {
+        instrument
+            .next_price_from_decimal(side, value.as_decimal(), ticks)
+            .filter(Price::is_positive)
+    };
+
+    let fits_reference = |price: &Price| match grid_side {
+        OrderSide::Buy => *price <= reference_price,
+        OrderSide::Sell => *price >= reference_price,
+    };
+
+    let aligned = next(grid_side, price, 0).or_else(|| {
+        if !clamp {
+            return None;
+        }
+
+        let alternate_side = grid_side.opposite();
+        next(alternate_side, price, 0)
+            .or_else(|| {
+                if price.is_zero() {
+                    next(alternate_side, price, 1)
+                } else {
+                    None
+                }
+            })
+            .filter(fits_reference)
+    })?;
+
+    if next(side, aligned, 1).is_some() {
+        return Some(aligned);
+    }
+
+    next(side.opposite(), aligned, 1).filter(fits_reference)
 }
 
 #[derive(Debug)]

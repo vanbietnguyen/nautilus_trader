@@ -20,7 +20,14 @@ use std::sync::Arc;
 
 use log::Level;
 use nautilus_common::{
+    actor::{
+        self, DataActor, DataActorConfig, DataActorCore,
+        data_actor::deliver,
+        registry::{deregister_actor, register_actor},
+    },
+    component::Component,
     messages::data::{PARAMS_AVAILABLE_END, PARAMS_LAST_TRADE_EXCHANGE_TS, PARAMS_LIVE_TAIL},
+    nautilus_actor,
     timer::{TimeEventCallback, TimerSchedule},
 };
 use nautilus_model::instruments::stubs::equity_aapl;
@@ -231,6 +238,15 @@ impl Rig {
         &mut self,
         extra: &Value,
     ) -> (UUID4, TypedMessageSavingHandler<DataResponseEnvelope>) {
+        let (handler, saver) = get_typed_message_saving_handler::<DataResponseEnvelope>(None);
+        (self.request_with(extra, handler), saver)
+    }
+
+    fn request_with(
+        &mut self,
+        extra: &Value,
+        handler: TypedHandler<DataResponseEnvelope>,
+    ) -> UUID4 {
         let mut params = json!({
             "bar_types": [self.minute.to_string()],
             "interleave": true,
@@ -241,7 +257,6 @@ impl Rig {
         }
 
         let request_id = UUID4::new();
-        let (handler, saver) = get_typed_message_saving_handler::<DataResponseEnvelope>(None);
         msgbus::register_response_handler(&request_id, handler);
         let _ = self
             .engine
@@ -255,7 +270,7 @@ impl Rig {
                 UnixNanos::default(),
                 Some(params_from_json(params)),
             )));
-        (request_id, saver)
+        request_id
     }
 
     /// Subscribes the request's minute bars, as a member does after its last request.
@@ -477,6 +492,84 @@ fn test_overlapping_answer_delivers_the_cut_live_tail_then_goes_live(
     assert_eq!(live_bars.len(), 1);
     assert_eq!(live_bars[0].ts_event, UnixNanos::from(at(420)));
     assert_eq!(live_bars[0].volume, Quantity::from(10));
+}
+
+#[derive(Debug)]
+struct TailObserver {
+    core: DataActorCore,
+    seen: Rc<RefCell<Vec<String>>>,
+}
+
+nautilus_actor!(TailObserver);
+impl DataActor for TailObserver {}
+
+impl TailObserver {
+    fn history(&mut self, part: &DataResponseEnvelope) {
+        assert!(part.failure_reason().is_none());
+        let mut seen = self.seen.borrow_mut();
+        if let Some(DataResponse::Trades(response)) = part.response() {
+            seen.extend(response.data.iter().map(|tick| tick.trade_id.to_string()));
+        }
+        if part.completed() {
+            seen.push("terminal".to_string());
+        }
+    }
+
+    fn live(&mut self, trade: &TradeTick) {
+        self.seen.borrow_mut().push(trade.trade_id.to_string());
+    }
+}
+
+/// A runner can poll the next trade between callback batches. The bar builder has taken over
+/// before that trade arrives and the actor sees it after the terminal, even with a drain budget of one.
+#[rstest]
+fn test_queued_tail_precedes_the_first_live_trade(
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+) {
+    let _ = stub_msgbus;
+    let mut rig = Rig::new(true, client_id);
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let mut observer = TailObserver {
+        core: DataActorCore::new(DataActorConfig::default()),
+        seen: Rc::clone(&seen),
+    };
+    observer
+        .register(
+            TraderId::test_default(),
+            rig.clock.clone(),
+            Rc::clone(&rig.cache),
+        )
+        .unwrap();
+    observer.start().unwrap();
+    let id = observer.actor_id().inner();
+    register_actor(observer);
+    let _scope = actor::QueuedCallbackScope::enter();
+    let handler = TypedHandler::from(move |part: &DataResponseEnvelope| {
+        assert!(deliver(id, part, TailObserver::history));
+    });
+    let request = rig.request_with(&json!({"hold_live": true}), handler);
+    rig.subscribe_minute_bars();
+    msgbus::subscribe_trades(
+        switchboard::get_trades_topic(rig.instrument_id).into(),
+        TypedHandler::from(move |trade: &TradeTick| {
+            assert!(deliver(id, trade, TailObserver::live))
+        }),
+        None,
+    );
+    rig.live_trade("overlap", 289);
+    rig.live_trade("tail", 350);
+    rig.answer(request, &[("history", 290)], Some(290), None, 400);
+    assert!(seen.borrow().is_empty());
+    assert!(actor::drain_callbacks(1).unwrap());
+    assert_eq!(&*seen.borrow(), &["history"]);
+    rig.live_trade("live", 405);
+    rig.advance_to(420);
+    while actor::drain_callbacks(1).unwrap() {}
+    assert_eq!(&*seen.borrow(), &["history", "tail", "terminal", "live"]);
+    assert_eq!(rig.bars.get_messages().len(), 1);
+    assert_eq!(rig.bars.get_messages()[0].volume, Quantity::from(10));
+    deregister_actor(&id);
 }
 
 /// An answer whose last trade (exchange time 290 s) ends before the first held trade (295 s)

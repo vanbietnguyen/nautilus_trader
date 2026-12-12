@@ -40,12 +40,14 @@ use alloy::{
     transports::http::reqwest::{Client, redirect::Policy},
 };
 use alloy_primitives::Address;
+use nautilus_core::consts::NAUTILUS_USER_AGENT;
 use nautilus_polymarket::{
     common::credential::{EvmPrivateKey, RelayerApiKey},
     positions::{PolymarketPositionClient, PolymarketPositionOutcome, amounts::pusd_to_base_units},
     signing::eip712::{PolymarketApproval, approval_plan, approval_plan_v2},
 };
 use rust_decimal::Decimal;
+use zeroize::Zeroizing;
 
 const DEFAULT_POLYGON_RPC_URL: &str = "https://polygon.drpc.org";
 const POLYGON_CHAIN_ID: u64 = 137;
@@ -65,13 +67,15 @@ alloy::sol! {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     dotenvy::dotenv().ok();
-    let private_key =
-        std::env::var("POLYMARKET_PK").expect("POLYMARKET_PK environment variable must be set");
+
+    let private_key = Zeroizing::new(
+        std::env::var("POLYMARKET_PK").expect("POLYMARKET_PK environment variable must be set"),
+    );
+
     let rpc_url =
         std::env::var("POLYGON_RPC_URL").unwrap_or_else(|_| DEFAULT_POLYGON_RPC_URL.to_string());
 
     let mut args = std::env::args().skip(1);
-
     let limit = match args.next().as_deref() {
         None => None,
         Some("--v2-pusd-limit") => Some(Decimal::from_str(
@@ -128,7 +132,10 @@ async fn run(
     let private_key = EvmPrivateKey::new(private_key)?;
     let signer = PrivateKeySigner::from_str(private_key.as_hex())?;
     let wallet = EthereumWallet::from(signer);
-    let client = Client::builder().redirect(Policy::none()).build()?;
+    let client = Client::builder()
+        .user_agent(NAUTILUS_USER_AGENT)
+        .redirect(Policy::none())
+        .build()?;
     let provider = ProviderBuilder::new()
         .with_chain_id(POLYGON_CHAIN_ID)
         .wallet(wallet)
@@ -184,7 +191,10 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
 
-    use axum::{Router, http::StatusCode};
+    use axum::{
+        Router,
+        http::{HeaderMap, StatusCode},
+    };
 
     use super::*;
 
@@ -207,7 +217,10 @@ mod tests {
         let destination_task = tokio::spawn(async move {
             axum::serve(destination, destination_router).await.unwrap();
         });
-        let origin_router = Router::new().fallback(move || async move {
+
+        let origin_router = Router::new().fallback(move |headers: HeaderMap| async move {
+            assert_eq!(headers["user-agent"], NAUTILUS_USER_AGENT);
+
             (
                 StatusCode::TEMPORARY_REDIRECT,
                 [("location", format!("http://{target}/rpc"))],
@@ -217,6 +230,7 @@ mod tests {
         let origin_task = tokio::spawn(async move {
             axum::serve(origin, origin_router).await.unwrap();
         });
+
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             run(

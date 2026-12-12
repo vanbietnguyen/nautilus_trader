@@ -104,6 +104,7 @@ struct RestState {
     ticker_response: Arc<tokio::sync::Mutex<Value>>,
     ticker_calls: Arc<tokio::sync::Mutex<Vec<Value>>>,
     instruments_response: Arc<tokio::sync::Mutex<Option<Value>>>,
+    fail_instrument_product: Option<&'static str>,
     instruments_gate: Arc<tokio::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>>,
     instrument_response: Arc<tokio::sync::Mutex<Value>>,
     instrument_calls: Arc<tokio::sync::Mutex<Vec<Value>>>,
@@ -144,6 +145,7 @@ struct WsState {
     unsubscribe_frames: Arc<tokio::sync::Mutex<Vec<Value>>>,
     subscribe_failures: Arc<AtomicUsize>,
     unsubscribe_failures: Arc<AtomicUsize>,
+    unsubscribe_reply_gate: Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
     deferred_subscribe_responses: Arc<AtomicUsize>,
     subscribe_response_gate: Arc<tokio::sync::Semaphore>,
     subscribe_response_count: Arc<AtomicUsize>,
@@ -161,6 +163,7 @@ impl Default for WsState {
             unsubscribe_frames: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             subscribe_failures: Arc::new(AtomicUsize::new(0)),
             unsubscribe_failures: Arc::new(AtomicUsize::new(0)),
+            unsubscribe_reply_gate: Arc::default(),
             deferred_subscribe_responses: Arc::new(AtomicUsize::new(0)),
             subscribe_response_gate: Arc::new(tokio::sync::Semaphore::new(0)),
             subscribe_response_count: Arc::new(AtomicUsize::new(0)),
@@ -198,6 +201,22 @@ async fn handle_get_instruments(
 
     if let Some(gate) = gate {
         let _permit = gate.acquire().await.unwrap();
+    }
+
+    if state.fail_instrument_product.is_some()
+        && parsed_body["instrument_type"].as_str() == state.fail_instrument_product
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "error": {
+                    "code": 9002,
+                    "message": "DERIVE_MESSAGE_SENTINEL",
+                    "data": {"detail": "DERIVE_DATA_SENTINEL"},
+                },
+            })),
+        )
+            .into_response();
     }
 
     let mut response = response;
@@ -251,7 +270,6 @@ async fn handle_get_tradingview_chart_data(
     let end_ts = parsed.get("end_timestamp").and_then(Value::as_i64);
     let period = parsed.get("period").and_then(Value::as_i64);
     state.candles_calls.lock().await.push(parsed);
-
     if let Some(per_call) = *state.candles_generated_per_call.lock().await
         && let (Some(end_ts), Some(period)) = (end_ts, period)
     {
@@ -319,7 +337,7 @@ fn datetime_from_secs(secs: i64) -> Timestamp {
     Timestamp::from_second(secs).unwrap()
 }
 
-async fn handle_get_tickers(State(state): State<RestState>, body: axum::body::Bytes) -> Response {
+async fn handle_get_ticker(State(state): State<RestState>, body: axum::body::Bytes) -> Response {
     let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     state.ticker_calls.lock().await.push(parsed);
 
@@ -329,14 +347,8 @@ async fn handle_get_tickers(State(state): State<RestState>, body: axum::body::By
     // the REST-error path; any other value is wrapped as a `result` envelope.
     let body = if response_value.get("error").is_some() {
         response_value
-    } else if response_value.get("tickers").is_some() {
-        json!({"id": 1, "result": response_value})
     } else {
-        let instrument_name = response_value
-            .get("instrument_name")
-            .and_then(Value::as_str)
-            .unwrap_or("ETH-PERP");
-        json!({"id": 1, "result": {"tickers": {instrument_name: response_value}}})
+        json!({"id": 1, "result": response_value})
     };
 
     (StatusCode::OK, Json(body)).into_response()
@@ -392,7 +404,7 @@ async fn start_rest_server(state: RestState) -> SocketAddr {
             "/public/get_tradingview_chart_data",
             post(handle_get_tradingview_chart_data),
         )
-        .route("/public/get_tickers", post(handle_get_tickers))
+        .route("/public/get_ticker", post(handle_get_ticker))
         .route("/health", get(handle_rest_health))
         .with_state(state);
 
@@ -424,7 +436,6 @@ async fn handle_ws(socket: WebSocket, state: WsState) {
 
                 let id = payload.get("id").and_then(Value::as_u64).unwrap_or(0);
                 let method = payload.get("method").and_then(Value::as_str).unwrap_or("");
-
                 match method {
                     "subscribe" => {
                         state.subscribe_frames.lock().await.push(payload.clone());
@@ -518,36 +529,7 @@ async fn handle_ws(socket: WebSocket, state: WsState) {
                         }
                     }
                     "unsubscribe" => {
-                        state.unsubscribe_frames.lock().await.push(payload.clone());
-                        if state.subscribe_response_count.load(Ordering::SeqCst) == 0 {
-                            state
-                                .unsubscribe_before_subscribe_response
-                                .store(true, Ordering::SeqCst);
-                        }
-
-                        let reject = state
-                            .unsubscribe_failures
-                            .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
-                                remaining.checked_sub(1)
-                            })
-                            .is_ok();
-
-                        let reply = if reject {
-                            json!({"id": id, "error": {"code": -32603, "message": "unsubscribe denied"}})
-                        } else {
-                            let status: serde_json::Map<String, Value> =
-                                payload["params"]["channels"]
-                                    .as_array()
-                                    .unwrap()
-                                    .iter()
-                                    .map(|channel| {
-                                        (channel.as_str().unwrap().to_string(), json!("ok"))
-                                    })
-                                    .collect();
-
-                            json!({"id": id, "result": {"status": status, "remaining_subscriptions": []}})
-                        };
-
+                        let reply = unsubscribe_reply(&state, &payload, id).await;
                         if !send_ws_message(&sender, reply).await {
                             break;
                         }
@@ -561,6 +543,40 @@ async fn handle_ws(socket: WebSocket, state: WsState) {
     }
 
     state.connection_count.fetch_sub(1, Ordering::SeqCst);
+}
+
+async fn unsubscribe_reply(state: &WsState, payload: &Value, id: u64) -> Value {
+    state.unsubscribe_frames.lock().await.push(payload.clone());
+    let gate = state.unsubscribe_reply_gate.lock().await.take();
+    if let Some(gate) = gate {
+        let _ = gate.await;
+    }
+
+    if state.subscribe_response_count.load(Ordering::SeqCst) == 0 {
+        state
+            .unsubscribe_before_subscribe_response
+            .store(true, Ordering::SeqCst);
+    }
+
+    let reject = state
+        .unsubscribe_failures
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+            remaining.checked_sub(1)
+        })
+        .is_ok();
+
+    if reject {
+        json!({"id": id, "error": {"code": -32603, "message": "unsubscribe denied"}})
+    } else {
+        let status: serde_json::Map<String, Value> = payload["params"]["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|channel| (channel.as_str().unwrap().to_string(), json!("ok")))
+            .collect();
+
+        json!({"id": id, "result": {"status": status, "remaining_subscriptions": []}})
+    }
 }
 
 async fn send_ws_message(
@@ -696,6 +712,7 @@ fn config(rest_addr: SocketAddr, ws_addr: SocketAddr) -> DeriveDataClientConfig 
         include_expired: false,
         auto_load_missing_instruments: true,
         transport_backend: TransportBackend::default(),
+        ..Default::default()
     }
 }
 
@@ -822,6 +839,7 @@ async fn wait_for_subscribe(state: &WsState, channel: &str) {
         || {
             let state = state.clone();
             let channel = channel.to_string();
+
             async move {
                 state.subscribes().await.iter().any(|frame| {
                     frame["params"]["channels"]
@@ -840,6 +858,7 @@ async fn wait_for_subscribe_count(state: &WsState, channel: &str, expected: usiz
         || {
             let state = state.clone();
             let channel = channel.to_string();
+
             async move {
                 state
                     .subscribes()
@@ -864,6 +883,7 @@ async fn wait_for_unsubscribe(state: &WsState, channel: &str) {
         || {
             let state = state.clone();
             let channel = channel.to_string();
+
             async move {
                 state.unsubscribes().await.iter().any(|frame| {
                     frame["params"]["channels"]
@@ -910,7 +930,7 @@ async fn test_data_client_subscribes_dispatches_and_unsubscribes_exact_channels(
         ))
         .unwrap();
     wait_for_subscribe(&ws_state, "ticker_slim.ETH-PERP.100").await;
-
+    assert_lazy_loaded_eth_instruments(&mut rx).await;
     match recv_data(&mut rx).await {
         Data::Quote(quote) => {
             assert_eq!(quote.instrument_id, instrument_id);
@@ -981,6 +1001,91 @@ async fn test_data_client_subscribes_dispatches_and_unsubscribes_exact_channels(
 }
 
 #[rstest]
+#[case::cached("ETH-PERP.DERIVE", "trades.perp.ETH", 3)]
+#[case::missing("ETH-20260627-3500-C.DERIVE", "trades.option.ETH", 6)]
+#[tokio::test]
+async fn test_queued_subscription_uses_lazy_loaded_instrument(
+    #[case] trade_instrument: &str,
+    #[case] trade_channel: &str,
+    #[case] expected_requests: usize,
+) {
+    let rest_state = RestState::default();
+    let ws_state = WsState::default();
+    let rest_addr = start_rest_server(rest_state.clone()).await;
+    let ws_addr = start_ws_server(ws_state.clone()).await;
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    replace_data_event_sender(tx);
+    let mut client = DeriveDataClient::new(*DERIVE_CLIENT_ID, config(rest_addr, ws_addr)).unwrap();
+    client.connect().await.unwrap();
+
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *rest_state.instruments_gate.lock().await = Some(gate.clone());
+    *rest_state.instruments_response.lock().await =
+        Some(json!({"result": [load_json("perps/instrument_eth.json")]}));
+    let perp_id = InstrumentId::from("ETH-PERP.DERIVE");
+    client
+        .subscribe_quotes(subscribe_quotes(perp_id, None))
+        .unwrap();
+    wait_until_async(
+        || async { rest_state.requests().await.len() == 3 },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let trade_id = InstrumentId::from(trade_instrument);
+    client.subscribe_trades(subscribe_trades(trade_id)).unwrap();
+    *rest_state.instruments_response.lock().await = (trade_id == perp_id)
+        .then(|| json!({"error": {"code": 13000, "message": "catalog unavailable"}}));
+    gate.add_permits(3);
+
+    wait_for_subscribe(&ws_state, "ticker_slim.ETH-PERP.1000").await;
+    wait_for_subscribe(&ws_state, trade_channel).await;
+    assert_eq!(rest_state.requests().await.len(), expected_requests);
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_lazy_load_rechecks_cache_after_waiting_for_refresh() {
+    let rest_state = RestState::default();
+    let rest_addr = start_rest_server(rest_state.clone()).await;
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    replace_data_event_sender(tx);
+
+    let config = DeriveDataClientConfig {
+        base_url_rest: Some(rest_url(rest_addr).into()),
+        ..Default::default()
+    };
+
+    let client = DeriveDataClient::new(*DERIVE_CLIENT_ID, config).unwrap();
+    let definition = serde_json::from_value(load_json("perps/instrument_eth.json")).unwrap();
+    let instrument = parse_derive_instrument_any(&definition, UnixNanos::default())
+        .unwrap()
+        .unwrap();
+    let id = instrument.id();
+
+    let guard = client.instrument_refresh_lock.lock().await;
+    let mut load = std::pin::pin!(DeriveDataClient::lazy_load_instrument(
+        client.http_client.clone(),
+        Arc::clone(&client.instruments),
+        id,
+        false,
+        &client.instrument_refresh_lock,
+        (
+            &client.data_sender,
+            &client.cancellation_token,
+            &client.subscription_lock
+        ),
+    ));
+    assert!(futures_util::poll!(&mut load).is_pending());
+    client.instruments.insert(id, instrument);
+    drop(guard);
+
+    load.await.unwrap();
+    assert!(rest_state.requests().await.is_empty());
+}
+
+#[rstest]
 #[tokio::test]
 async fn test_subscribe_book_depth_emits_depth_snapshot() {
     let rest_state = RestState::default();
@@ -998,7 +1103,7 @@ async fn test_subscribe_book_depth_emits_depth_snapshot() {
         .subscribe_book_depth(subscribe_book_depth(instrument_id, None))
         .unwrap();
     wait_for_subscribe(&ws_state, "orderbook.ETH-PERP.1.10").await;
-
+    assert_lazy_loaded_eth_instruments(&mut rx).await;
     match recv_data(&mut rx).await {
         Data::BookDepth(depth) => {
             assert_eq!(depth.instrument_id, instrument_id);
@@ -1020,6 +1125,23 @@ async fn test_subscribe_book_depth_emits_depth_snapshot() {
     );
 
     client.disconnect().await.unwrap();
+}
+
+async fn assert_lazy_loaded_eth_instruments(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+) {
+    let mut ids = HashSet::with_capacity(2);
+    for _ in 0..2 {
+        ids.insert(recv_instrument(rx, Duration::from_secs(5)).await.id());
+    }
+
+    assert_eq!(
+        ids,
+        HashSet::from([
+            InstrumentId::from("ETH-20260627-3500-C.DERIVE"),
+            InstrumentId::from("ETH-PERP.DERIVE"),
+        ]),
+    );
 }
 
 #[rstest]
@@ -1061,6 +1183,115 @@ async fn test_shared_orderbook_channel_unsubscribes_after_last_owner() {
         .count();
     assert_eq!(subscribe_count, 1);
     assert_eq!(ws_state.unsubscribes().await.len(), 1);
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::batch_pending_channels(false, false)]
+#[case::retain_reattached_channel(true, false)]
+#[case::release_while_subscribing(false, true)]
+#[tokio::test]
+async fn test_pending_channel_unsubscribes_are_batched(
+    #[case] reattach_ticker: bool,
+    #[case] pending_ticker: bool,
+) {
+    let ws_state = WsState::default();
+    let rest_addr = start_rest_server(RestState::default()).await;
+    let ws_addr = start_ws_server(ws_state.clone()).await;
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+    replace_data_event_sender(tx);
+    let mut client = connect_with_eth_currency(rest_addr, ws_addr).await;
+    let instrument_id = InstrumentId::from("ETH-PERP.DERIVE");
+    let book = "orderbook.ETH-PERP.1.10";
+    let ticker = "ticker_slim.ETH-PERP.1000";
+    let trades = "trades.perp.ETH";
+
+    client
+        .subscribe_book_deltas(subscribe_book_deltas(instrument_id, Some(10), None))
+        .unwrap();
+    client
+        .subscribe_trades(subscribe_trades(instrument_id))
+        .unwrap();
+
+    for channel in [book, trades] {
+        wait_for_subscribe(&ws_state, channel).await;
+    }
+
+    if pending_ticker {
+        ws_state
+            .deferred_subscribe_responses
+            .store(1, Ordering::SeqCst);
+    }
+
+    client
+        .subscribe_quotes(subscribe_quotes(instrument_id, None))
+        .unwrap();
+    wait_for_subscribe(&ws_state, ticker).await;
+
+    let (release_reply, gate) = tokio::sync::oneshot::channel();
+    *ws_state.unsubscribe_reply_gate.lock().await = Some(gate);
+    client
+        .unsubscribe_book_deltas(&unsubscribe_book_deltas(instrument_id, None))
+        .unwrap();
+
+    if pending_ticker {
+        let book_transition = client.channel_subscriptions.transition(book);
+        wait_until_async(
+            || async { book_transition.try_lock().is_err() },
+            Duration::from_secs(3),
+        )
+        .await;
+    } else {
+        wait_for_unsubscribe(&ws_state, book).await;
+    }
+
+    let trades_transition = client.channel_subscriptions.transition(trades);
+    let trades_guard = if reattach_ticker {
+        Some(trades_transition.lock().await)
+    } else {
+        None
+    };
+
+    client
+        .unsubscribe_quotes(&unsubscribe_quotes(instrument_id, None))
+        .unwrap();
+    client
+        .unsubscribe_trades(&unsubscribe_trades(instrument_id))
+        .unwrap();
+
+    if pending_ticker {
+        ws_state.subscribe_response_gate.add_permits(1);
+        wait_for_unsubscribe(&ws_state, book).await;
+    }
+
+    release_reply.send(()).unwrap();
+
+    if reattach_ticker {
+        let ticker_transition = client.channel_subscriptions.transition(ticker);
+        wait_until_async(
+            || async { ticker_transition.try_lock().is_err() },
+            Duration::from_secs(3),
+        )
+        .await;
+        client
+            .subscribe_quotes(subscribe_quotes(instrument_id, None))
+            .unwrap();
+    }
+
+    drop(trades_guard);
+    wait_for_unsubscribe(&ws_state, trades).await;
+    let frames = ws_state.unsubscribes().await;
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0]["params"]["channels"], json!([book]));
+
+    let expected = if reattach_ticker {
+        json!([trades])
+    } else {
+        json!([ticker, trades])
+    };
+
+    assert_eq!(frames[1]["params"]["channels"], expected);
 
     client.disconnect().await.unwrap();
 }
@@ -1572,16 +1803,259 @@ async fn test_quote_resubscribe_does_not_merge_pre_unsubscribe_cache() {
 
 #[rstest]
 #[tokio::test]
-async fn test_request_instruments_returns_err_for_empty_currencies() {
+async fn test_constructor_rejects_blank_only_currencies() {
+    let rest_addr = start_rest_server(RestState::default()).await;
+    let ws_addr = start_ws_server(WsState::default()).await;
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    replace_data_event_sender(tx);
+    let mut cfg = config(rest_addr, ws_addr);
+    cfg.currencies = vec![" ".to_string()];
+    let error = DeriveDataClient::new(*DERIVE_CLIENT_ID, cfg).unwrap_err();
+
+    assert_eq!(
+        error.root_cause().to_string(),
+        "invalid currencies: entries must not be blank",
+    );
+}
+
+#[rstest]
+#[case::disabled(0, 1)]
+#[case::enabled(1, 2)]
+#[tokio::test]
+async fn test_data_config_applies_retry_count(#[case] retries: u32, #[case] attempts: usize) {
+    let rest_state = RestState {
+        fail_instrument_product: Some("perp"),
+        ..Default::default()
+    };
+
+    let rest_addr = start_rest_server(rest_state.clone()).await;
+    let ws_addr = start_ws_server(WsState::default()).await;
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    replace_data_event_sender(tx);
+
+    let cfg = DeriveDataClientConfig {
+        currencies: vec!["ETH".to_string()],
+        max_retries: retries,
+        retry_delay_initial_ms: 1,
+        retry_delay_max_ms: 1,
+        ..config(rest_addr, ws_addr)
+    };
+
+    let mut client = DeriveDataClient::new(*DERIVE_CLIENT_ID, cfg).unwrap();
+
+    let error = client.connect().await.unwrap_err();
+    let requests = rest_state.requests().await;
+    let perp_requests = requests
+        .iter()
+        .filter(|request| request.body["instrument_type"] == "perp");
+
+    assert_eq!(error.to_string(), "failed to load Derive instruments");
+    assert_eq!(perp_requests.count(), attempts);
+}
+
+#[tokio::test]
+async fn test_data_config_bounds_websocket_handshake() {
+    let rest_addr = start_rest_server(RestState::default()).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = listener.local_addr().unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    replace_data_event_sender(tx);
+
+    let cfg = DeriveDataClientConfig {
+        ws_connect_timeout_secs: 1,
+        ..config(rest_addr, ws_addr)
+    };
+
+    let mut client = DeriveDataClient::new(*DERIVE_CLIENT_ID, cfg).unwrap();
+
+    let connect = async {
+        let (result, _) = tokio::join!(client.connect(), listener.accept());
+        result.unwrap_err()
+    };
+
+    let error = tokio::time::timeout(Duration::from_secs(5), connect)
+        .await
+        .expect("configured WebSocket dial timeout must expire");
+
+    assert!(
+        format!("{error:#}").contains("connection timed out after 1s"),
+        "{error:#}"
+    );
+}
+
+#[rstest]
+#[case::sockudo(TransportBackend::Sockudo)]
+#[case::tungstenite(TransportBackend::Tungstenite)]
+#[tokio::test]
+async fn test_websocket_override_accepts_uppercase_scheme(#[case] backend: TransportBackend) {
+    let rest_addr = start_rest_server(RestState::default()).await;
+    let ws_state = WsState::default();
+    let ws_addr = start_ws_server(ws_state.clone()).await;
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    replace_data_event_sender(tx);
+
+    let cfg = DeriveDataClientConfig {
+        base_url_ws: Some(format!("WS://{ws_addr}/ws").into()),
+        transport_backend: backend,
+        ..config(rest_addr, ws_addr)
+    };
+
+    let mut client = DeriveDataClient::new(*DERIVE_CLIENT_ID, cfg).unwrap();
+    client.connect().await.unwrap();
+    wait_until_async(
+        || async { ws_state.connection_count.load(Ordering::SeqCst) == 1 },
+        Duration::from_secs(3),
+    )
+    .await;
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_request_instruments_without_currencies_discovers_all_products() {
     let rest_state = RestState::default();
     let ws_state = WsState::default();
     let rest_addr = start_rest_server(rest_state.clone()).await;
     let ws_addr = start_ws_server(ws_state.clone()).await;
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     replace_data_event_sender(tx);
 
-    let mut cfg = config(rest_addr, ws_addr);
-    cfg.currencies = Vec::new();
+    let cfg = config(rest_addr, ws_addr);
+    let mut client = DeriveDataClient::new(*DERIVE_CLIENT_ID, cfg).unwrap();
+    client.connect().await.unwrap();
+    assert!(rest_state.requests().await.is_empty());
+
+    let request = RequestInstruments::new(
+        None,
+        None,
+        Some(*DERIVE_CLIENT_ID),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+    );
+
+    let request_id = request.request_id;
+    client.request_instruments(request).unwrap();
+
+    let DataResponse::Instruments(response) = recv_response(&mut rx).await else {
+        panic!("expected instruments response");
+    };
+
+    let ids: Vec<_> = response
+        .data
+        .iter()
+        .map(|instrument| instrument.id())
+        .collect();
+    let requests = rest_state.requests().await;
+
+    let mut products: Vec<_> = requests
+        .iter()
+        .map(|request| {
+            assert!(request.body.get("currency").is_none());
+            request.body["instrument_type"].as_str().unwrap()
+        })
+        .collect();
+
+    products.sort_unstable();
+
+    assert_eq!(response.correlation_id, request_id);
+    assert_eq!(
+        ids,
+        [
+            InstrumentId::from("ETH-PERP.DERIVE"),
+            InstrumentId::from("ETH-20260627-3500-C.DERIVE")
+        ]
+    );
+    assert_eq!(products, ["erc20", "option", "perp"]);
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_request_instruments_without_currencies_reports_retry_exhaustion() {
+    let rest_state = RestState {
+        fail_instrument_product: Some("perp"),
+        ..Default::default()
+    };
+
+    let rest_addr = start_rest_server(rest_state.clone()).await;
+    let ws_addr = start_ws_server(WsState::default()).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    replace_data_event_sender(tx);
+
+    let cfg = DeriveDataClientConfig {
+        max_retries: 1,
+        retry_delay_initial_ms: 1,
+        retry_delay_max_ms: 1,
+        ..config(rest_addr, ws_addr)
+    };
+
+    let mut client = DeriveDataClient::new(*DERIVE_CLIENT_ID, cfg).unwrap();
+    client.connect().await.unwrap();
+
+    let request = RequestInstruments::new(
+        None,
+        None,
+        Some(*DERIVE_CLIENT_ID),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+    );
+
+    let request_id = request.request_id;
+    client.request_instruments(request).unwrap();
+
+    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("instruments request did not complete")
+        .expect("data event channel closed");
+
+    let DataEvent::RequestFailed(failure) = event else {
+        panic!("expected instruments request failure, received {event:?}");
+    };
+
+    client.disconnect().await.unwrap();
+
+    let requests = rest_state.requests().await;
+    let perp = requests
+        .iter()
+        .filter(|request| request.body["instrument_type"] == "perp");
+
+    assert_eq!(failure.request_id, request_id);
+    assert_eq!(
+        failure.reason,
+        "Failed to fetch Derive instruments for all currencies: JSON-RPC error 9002"
+    );
+    assert!(failure.response.is_none());
+    assert_eq!(perp.count(), 2);
+    assert!(rx.try_recv().is_err());
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_request_instruments_redacts_configured_currency_failure() {
+    let _capture = crate::client_logging::capture_logs().await;
+
+    let rest_state = RestState {
+        fail_instrument_product: Some("perp"),
+        ..Default::default()
+    };
+
+    let rest_addr = start_rest_server(rest_state).await;
+    let ws_addr = start_ws_server(WsState::default()).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    replace_data_event_sender(tx);
+
+    let cfg = DeriveDataClientConfig {
+        currencies: vec!["ETH".to_string()],
+        max_retries: 1,
+        retry_delay_initial_ms: 1,
+        retry_delay_max_ms: 1,
+        ..config(rest_addr, ws_addr)
+    };
+
     let client = DeriveDataClient::new(*DERIVE_CLIENT_ID, cfg).unwrap();
 
     let request = RequestInstruments::new(
@@ -1594,14 +2068,35 @@ async fn test_request_instruments_returns_err_for_empty_currencies() {
         None,
     );
 
-    let err = client
-        .request_instruments(request)
-        .expect_err("must reject empty currencies");
-    let msg = err.to_string();
-    assert!(
-        msg.contains("requires at least one configured currency"),
-        "{msg}"
-    );
+    let request_id = request.request_id;
+    client.request_instruments(request).unwrap();
+
+    let DataResponse::Instruments(response) = recv_response(&mut rx).await else {
+        panic!("expected instruments response");
+    };
+
+    let messages = crate::client_logging::messages();
+    assert_eq!(response.correlation_id, request_id);
+    assert!(response.data.is_empty());
+    assert!(messages.iter().all(|(_, message)| {
+        !message.contains("DERIVE_MESSAGE_SENTINEL") && !message.contains("DERIVE_DATA_SENTINEL")
+    }));
+    assert!(messages.iter().any(|(level, message)| {
+        *level == log::Level::Trace
+            && message.starts_with(
+                "Operation 'public/get_all_instruments' attempt 1 failed, retrying in ",
+            )
+            && message.ends_with(": JSON-RPC error 9002")
+    }));
+    assert!(messages.iter().any(|(level, message)| {
+        *level == log::Level::Trace
+            && message
+                == "Operation 'public/get_all_instruments' retries exhausted after 2 attempts: JSON-RPC error 9002"
+    }));
+    assert!(messages.iter().any(|(level, message)| {
+        *level == log::Level::Error
+            && message == "Failed to fetch Derive instruments for ETH: JSON-RPC error 9002"
+    }));
 }
 
 fn request_trades(instrument_id: InstrumentId, limit: Option<usize>) -> RequestTrades {
@@ -2250,6 +2745,7 @@ async fn test_request_trades_filters_original_time_bounds(
         before,
         Some(params.clone()),
     );
+
     client.request_trades(request).unwrap();
 
     let DataResponse::Trades(response) = recv_response(&mut rx).await else {
@@ -2922,6 +3418,7 @@ async fn test_request_funding_rates_filters_original_time_bounds(
         before,
         Some(params.clone()),
     );
+
     client.request_funding_rates(request).unwrap();
 
     let DataResponse::FundingRates(response) = recv_response(&mut rx).await else {
@@ -3144,6 +3641,56 @@ async fn test_request_bars_emits_response_with_records() {
 
 #[rstest]
 #[tokio::test]
+#[ignore = "requires Derive public testnet network access"]
+async fn test_request_bars_testnet() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+    replace_data_event_sender(tx);
+
+    let config = DeriveDataClientConfig {
+        environment: DeriveEnvironment::Testnet,
+        currencies: vec![" ETH ".to_string()],
+        ..Default::default()
+    };
+
+    let mut client = DeriveDataClient::new(*DERIVE_CLIENT_ID, config).unwrap();
+    let validation = async {
+        client.connect().await.unwrap();
+        let bar_type = BarType::from("ETH-PERP.DERIVE-1-HOUR-LAST-EXTERNAL");
+        let end = Timestamp::now().as_second();
+        let request = request_bars_window(
+            bar_type,
+            Some(datetime_from_secs(end - 86_400)),
+            Some(datetime_from_secs(end)),
+            Some(2),
+        );
+        let request_id = request.request_id;
+        client.request_bars(request).unwrap();
+
+        let DataResponse::Bars(response) =
+            recv_response_within(&mut rx, Duration::from_secs(30)).await
+        else {
+            panic!("expected testnet bars response");
+        };
+
+        assert_eq!(response.correlation_id, request_id);
+        assert_eq!(response.client_id, *DERIVE_CLIENT_ID);
+        assert_eq!(response.bar_type, bar_type);
+
+        let [earlier, later] = &response.data[..] else {
+            panic!("expected two closed testnet bars");
+        };
+
+        assert!(earlier.ts_event < later.ts_event);
+        assert!(later.ts_event <= response.ts_init);
+    };
+
+    let result = tokio::time::timeout(Duration::from_secs(45), validation).await;
+    client.disconnect().await.unwrap();
+    result.expect("testnet bar validation exceeds 45 seconds");
+}
+
+#[rstest]
+#[tokio::test]
 async fn test_request_bars_excludes_forming_bucket() {
     let rest_state = RestState::default();
     let ws_state = WsState::default();
@@ -3330,8 +3877,10 @@ async fn test_request_bars_drops_response_on_rest_error() {
 }
 
 #[rstest]
+#[case::all_valid(false)]
+#[case::invalid_earliest(true)]
 #[tokio::test]
-async fn test_request_bars_walks_multiple_pages_to_start() {
+async fn test_request_bars_walks_multiple_pages_to_start(#[case] invalid_earliest: bool) {
     // Three pages of three 1-minute bars; the mock keys responses by the
     // request's `end_timestamp` so the test fails fast if the backwards-walk
     // math changes (next end_ts must equal earliest_bucket - 1).
@@ -3340,15 +3889,19 @@ async fn test_request_bars_walks_multiple_pages_to_start() {
     let period: i64 = 60;
     let start_secs: i64 = 1_700_000_000;
     let end_secs: i64 = start_secs + period * 8;
+    let mut earliest = candle_json(start_secs + period * 6);
+    if invalid_earliest {
+        earliest["volume_contracts"] = json!("-1.0");
+    }
 
     {
         let mut pages = rest_state.candles_pages.lock().await;
         pages.insert(
             end_secs,
             Value::Array(vec![
-                candle_json(start_secs + period * 6),
-                candle_json(start_secs + period * 7),
                 candle_json(start_secs + period * 8),
+                earliest,
+                candle_json(start_secs + period * 7),
             ]),
         );
         pages.insert(
@@ -3392,17 +3945,12 @@ async fn test_request_bars_walks_multiple_pages_to_start() {
         panic!("expected bars response");
     };
 
-    assert_eq!(bars.data.len(), 9);
-
-    for (i, bar) in bars.data.iter().enumerate() {
-        let expected_secs = start_secs + period * (i as i64 + 1);
-
-        assert_eq!(
-            bar.ts_event,
-            UnixNanos::from((expected_secs as u64) * 1_000_000_000),
-            "bar {i} ts_event mismatch",
-        );
-    }
+    let expected_timestamps: Vec<_> = (1..=9)
+        .filter(|i| !invalid_earliest || *i != 7)
+        .map(|i| UnixNanos::from(((start_secs + period * i) as u64) * 1_000_000_000))
+        .collect();
+    let timestamps: Vec<_> = bars.data.iter().map(|bar| bar.ts_event).collect();
+    assert_eq!(timestamps, expected_timestamps);
 
     let calls = rest_state.candles_calls().await;
     assert_eq!(calls.len(), 3);
@@ -3644,10 +4192,10 @@ async fn test_option_chain_reference_price_emits_price() {
     );
 
     let calls = rest_state.ticker_calls().await;
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0]["instrument_type"], "option");
-    assert_eq!(calls[0]["currency"], "ETH");
-    assert_eq!(calls[0]["expiry_date"], "20260627");
+    assert_eq!(
+        calls,
+        vec![json!({"instrument_name": "ETH-20260627-3500-C"})]
+    );
 }
 
 #[rstest]
@@ -4166,6 +4714,14 @@ async fn test_request_instrument_emits_response_and_caches() {
         .request_instrument(request_instrument(instrument_id))
         .unwrap();
 
+    let Some(DataEvent::Data(Data::Instrument(published))) =
+        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+    else {
+        panic!("expected instrument update before the response");
+    };
+
     let response = recv_response(&mut rx).await;
 
     let DataResponse::Instrument(boxed) = response else {
@@ -4178,6 +4734,10 @@ async fn test_request_instrument_emits_response_and_caches() {
     assert_eq!(boxed.data.size_precision(), 3);
     assert_eq!(boxed.data.price_increment(), Price::from("0.01"));
     assert_eq!(boxed.data.size_increment(), Quantity::from("0.001"));
+    assert_eq!(published.id(), instrument_id);
+    assert_eq!(published.ts_init(), boxed.data.ts_init());
+    assert_eq!(published.price_increment(), Price::from("0.01"));
+    assert_eq!(published.size_increment(), Quantity::from("0.001"));
 
     let calls = rest_state.instrument_calls().await;
     assert_eq!(calls.len(), 1);
@@ -4345,10 +4905,7 @@ async fn test_request_quotes_emits_response_with_single_tick() {
     assert_eq!(quotes.data[0].ask_size, Quantity::from("1.200"));
 
     let calls = rest_state.ticker_calls().await;
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0]["instrument_type"], "perp");
-    assert_eq!(calls[0]["currency"], "ETH");
-    assert!(calls[0].get("expiry_date").is_none());
+    assert_eq!(calls, vec![json!({"instrument_name": "ETH-PERP"})]);
 }
 
 #[rstest]
@@ -4842,7 +5399,7 @@ async fn test_request_instruments_refreshes_v3_metadata() {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     replace_data_event_sender(tx);
     let mut cfg = config(rest_addr, ws_addr);
-    cfg.currencies = vec!["ETH".to_string()];
+    cfg.currencies = vec![" ETH ".to_string()];
     let client = DeriveDataClient::new(*DERIVE_CLIENT_ID, cfg).unwrap();
     let mut row = load_json("perps/instrument_eth.json");
     row["perp_details"]
@@ -4865,6 +5422,7 @@ async fn test_request_instruments_refreshes_v3_metadata() {
             UnixNanos::default(),
             None,
         );
+
         let request_id = request.request_id;
         client.request_instruments(request).unwrap();
 
@@ -4882,7 +5440,13 @@ async fn test_request_instruments_refreshes_v3_metadata() {
         );
     }
 
-    assert_eq!(rest_state.requests().await.len(), 6);
+    let requests = rest_state.requests().await;
+    assert_eq!(requests.len(), 6);
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.body["currency"] == "ETH")
+    );
 }
 
 #[rstest]
@@ -4954,7 +5518,6 @@ async fn connect_with_refresh(client: &mut DeriveDataClient) {
     client.config.update_instruments_interval_mins = 0;
     client.connect().await.unwrap();
     client.config.update_instruments_interval_mins = minutes;
-
     if let Some(future) = client.instrument_refresh() {
         let (ready, started) = tokio::sync::oneshot::channel();
         let mut tasks = tokio::task::JoinSet::new();

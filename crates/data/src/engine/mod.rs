@@ -154,7 +154,7 @@ use responses::{
 use serde_json::Value;
 use spread_quote::SpreadQuoteState;
 #[cfg(feature = "streaming")]
-use streaming::{CatalogLegSessions, CatalogMap};
+use streaming::{BacktestCatalogReads, CatalogLegSessions, CatalogMap};
 use time_range::{
     TimeRangePipelineState, has_time_range_pipeline_params, is_time_range_pipeline_variant,
 };
@@ -191,6 +191,7 @@ pub struct DataEngine {
     msgbus_priority: u32,
     subscriptions_external: SubscriptionRegistry<(ClientId, SubscriptionKey), SubscribeCommand>,
     clients: IndexMap<ClientId, DataClientAdapter>,
+    connection_failures: Vec<ClientId>,
     default_client_id: Option<ClientId>,
     routing_map: IndexMap<Venue, ClientId>,
     book_intervals: AHashMap<NonZeroUsize, BookSnapshotInfos>,
@@ -265,6 +266,8 @@ pub struct DataEngine {
     /// back until its hold's first live record: sent then, or ended unsent with the request.
     #[cfg(feature = "streaming")]
     gated_client_legs: AHashMap<UUID4, Vec<streaming::RequestLeg>>,
+    #[cfg(feature = "streaming")]
+    backtest_catalog_reads: BacktestCatalogReads,
     #[cfg(feature = "defi")]
     pub(crate) pool_updaters: AHashMap<InstrumentId, Rc<PoolUpdater>>,
     #[cfg(feature = "defi")]
@@ -297,6 +300,7 @@ impl DataEngine {
             msgbus_priority: 10, // High-priority for built-in component
             subscriptions_external: SubscriptionRegistry::default(),
             clients: IndexMap::new(),
+            connection_failures: Vec::new(),
             default_client_id: None,
             routing_map: IndexMap::new(),
             book_intervals: AHashMap::new(),
@@ -358,6 +362,8 @@ impl DataEngine {
             catalog_leg_sessions: AHashMap::new(),
             #[cfg(feature = "streaming")]
             gated_client_legs: AHashMap::new(),
+            #[cfg(feature = "streaming")]
+            backtest_catalog_reads: BacktestCatalogReads::default(),
             #[cfg(feature = "defi")]
             pool_updaters: AHashMap::new(),
             #[cfg(feature = "defi")]
@@ -629,6 +635,9 @@ impl DataEngine {
     }
 
     fn clear_request_state(&mut self) {
+        #[cfg(feature = "streaming")]
+        self.cancel_backtest_catalog_reads();
+
         self.request_bar_aggregations.clear();
         self.interleaved_requests.clear();
         self.live_holds.clear();
@@ -656,6 +665,9 @@ impl DataEngine {
 
     /// Disposes the engine, stopping all clients and canceling any timers.
     pub fn dispose(&mut self) {
+        #[cfg(feature = "streaming")]
+        self.cancel_backtest_catalog_reads();
+
         self.unsubscribe_all_option_chains();
 
         for client in self.get_clients_mut() {
@@ -710,14 +722,17 @@ impl DataEngine {
     /// Returns an error if any client fails to connect, listing failed client IDs without provider
     /// error text.
     pub async fn connect(&mut self) -> anyhow::Result<()> {
-        let futures: Vec<_> = self
-            .get_clients_mut()
-            .into_iter()
-            .map(|client| async move {
-                let client_id = client.client_id();
-                (client_id, client.connect().await)
-            })
-            .collect();
+        self.connection_failures.clear();
+        let failures = &RefCell::new(&mut self.connection_failures);
+
+        let futures = self.clients.values_mut().map(|client| async move {
+            let client_id = client.client_id();
+            let result = client
+                .connect()
+                .await
+                .inspect_err(|_| failures.borrow_mut().push(client_id));
+            (client_id, result)
+        });
 
         let results = join_all(futures).await;
         let mut failed_clients = Vec::new();
@@ -737,6 +752,13 @@ impl DataEngine {
                 failed_clients.join(", ")
             )
         }
+    }
+
+    /// Returns the failed client IDs from the most recent connection batch, including a batch
+    /// that was cancelled before all attempts finished.
+    #[must_use]
+    pub fn client_connection_failures(&self) -> &[ClientId] {
+        &self.connection_failures
     }
 
     /// Releases all option chains, then disconnects registered data clients concurrently.
@@ -1138,7 +1160,7 @@ impl DataEngine {
                 }
             }
             SubscribeCommand::OptionChain(cmd) => {
-                self.subscribe_option_chain(cmd);
+                self.subscribe_option_chain(cmd, cmd.greeks_convention()?);
                 return Ok(None);
             }
             SubscribeCommand::Quotes(cmd) if self.subscribe_quotes(cmd)? => {
@@ -1384,6 +1406,7 @@ impl DataEngine {
     ) -> anyhow::Result<()> {
         let (dispatch, result) = match cmd {
             SubscribeCommand::OptionChain(command) => {
+                command.greeks_convention()?;
                 let acquired = self.retain_external_option_chain(client_id, command, cmd);
                 (acquired.then(|| cmd.clone()), Ok(()))
             }
@@ -1826,15 +1849,11 @@ impl DataEngine {
         self.data_count += 1;
 
         if let Some(instrument) = data.downcast_ref::<InstrumentAny>() {
-            self.handle_instrument(instrument);
+            self.handle_instrument_live(instrument);
         } else if let Some(funding_rate) = data.downcast_ref::<FundingRateUpdate>() {
             self.handle_funding_rate(*funding_rate);
         } else if let Some(option_greeks) = data.downcast_ref::<OptionGreeks>() {
-            self.cache.borrow_mut().add_option_greeks(*option_greeks);
-            self.feed_option_greeks_to_pre_bootstrap_chain(option_greeks);
-            let topic = switchboard::get_option_greeks_topic(option_greeks.instrument_id);
-            msgbus::publish_option_greeks(topic, option_greeks);
-            self.drain_deferred_commands();
+            self.handle_option_greeks(option_greeks);
         } else if let Some(status) = data.downcast_ref::<InstrumentStatus>() {
             self.handle_instrument_status(*status);
         } else if let Some(custom) = data.downcast_ref::<CustomData>() {
@@ -1848,6 +1867,21 @@ impl DataEngine {
 
             log::error!("Cannot process data {data:?}, type is unrecognized");
         }
+    }
+
+    fn handle_instrument_live(&mut self, instrument: &InstrumentAny) {
+        self.drain_deferred_commands();
+        self.handle_instrument(instrument, true);
+        self.drain_deferred_commands();
+    }
+
+    fn handle_option_greeks(&mut self, greeks: &OptionGreeks) {
+        self.drain_deferred_commands();
+        self.cache.borrow_mut().add_option_greeks(*greeks);
+        self.feed_option_greeks_to_pre_bootstrap_chain(greeks);
+        let topic = switchboard::get_option_greeks_topic(greeks.instrument_id);
+        msgbus::publish_option_greeks(topic, greeks);
+        self.drain_deferred_commands();
     }
 
     /// Processes a `Data` enum instance, dispatching to live handlers.
@@ -1889,11 +1923,12 @@ impl DataEngine {
         }
 
         match data {
-            DataRef::Instrument(instrument) => self.handle_instrument(instrument),
+            DataRef::Instrument(instrument) => self.handle_instrument_live(instrument),
             DataRef::BookDelta(delta) => self.handle_delta(*delta),
             DataRef::BookDeltas(deltas) => self.handle_deltas(deltas),
             DataRef::BookDepth(depth) => self.handle_depth(depth),
             DataRef::Quote(quote) => {
+                self.drain_deferred_commands();
                 self.handle_quote(*quote);
                 self.drain_deferred_commands();
             }
@@ -1912,11 +1947,7 @@ impl DataEngine {
                 self.drain_deferred_commands();
             }
             DataRef::OptionGreeks(greeks) => {
-                self.cache.borrow_mut().add_option_greeks(*greeks);
-                self.feed_option_greeks_to_pre_bootstrap_chain(greeks);
-                let topic = switchboard::get_option_greeks_topic(greeks.instrument_id);
-                msgbus::publish_option_greeks(topic, greeks);
-                self.drain_deferred_commands();
+                self.handle_option_greeks(greeks);
             }
             DataRef::InstrumentStatus(status) => {
                 self.handle_instrument_status(*status);
@@ -1956,7 +1987,7 @@ impl DataEngine {
         self.data_count += 1;
 
         match data {
-            Data::Instrument(instrument) => self.handle_instrument(&instrument),
+            Data::Instrument(instrument) => self.handle_instrument(&instrument, false),
             Data::BookDelta(delta) => self.handle_delta_pipeline(delta),
             Data::BookDeltas(deltas) => self.handle_deltas_pipeline(&deltas),
             Data::BookDepth(depth) => self.handle_depth_pipeline(&depth),
@@ -2000,23 +2031,8 @@ impl DataEngine {
     /// as its one completed answer.
     fn payload_response(&mut self, mut resp: DataResponse) {
         resp.trim_to_bounds();
-        let request = self.inflight_requests.remove(resp.correlation_id());
-        #[cfg(feature = "streaming")]
-        if request
-            .as_ref()
-            .and_then(request_params)
-            .is_some_and(|params| params.get_bool(streaming::PARAM_UPDATE_CATALOG) == Some(true))
-        {
-            log::warn!(
-                "Catalog write-back requires an explicit completed response envelope, request={}",
-                resp.correlation_id()
-            );
-        }
-
-        #[cfg(not(feature = "streaming"))]
-        let _ = request;
         let envelope = DataResponseEnvelope::new(resp, true, None);
-        self.process_response_envelope(envelope);
+        self.process_response(envelope, false);
     }
 
     /// Completes failed adapter work while preserving any returned rows.
@@ -2048,16 +2064,47 @@ impl DataEngine {
         self.process_response_envelope(envelope);
     }
 
-    fn process_response_envelope(&mut self, mut envelope: DataResponseEnvelope) {
-        let accepted = match envelope.response() {
-            Some(DataResponse::Instrument(response)) => self.cache_instrument(&response.data),
-            Some(DataResponse::Instruments(response)) => {
-                let mut accepted = true;
-                for instrument in &response.data {
-                    accepted &= self.cache_instrument(instrument);
-                }
+    fn process_response_envelope(&mut self, envelope: DataResponseEnvelope) {
+        self.process_response(envelope, true);
+    }
 
-                accepted
+    fn process_response(&mut self, mut envelope: DataResponseEnvelope, catalog_writeback: bool) {
+        let request = self.inflight_requests.remove(envelope.correlation_id());
+        let source_completed = envelope.completed();
+
+        #[cfg(feature = "streaming")]
+        if !catalog_writeback
+            && request
+                .as_ref()
+                .and_then(request_params)
+                .is_some_and(|params| {
+                    params.get_bool(streaming::PARAM_UPDATE_CATALOG) == Some(true)
+                })
+            && envelope
+                .response()
+                .and_then(DataResponse::params)
+                .and_then(|params| params.get_bool(streaming::PARAM_UPDATE_CATALOG))
+                != Some(false)
+        {
+            log::warn!(
+                "Catalog write-back requires an explicit completed response envelope, request={}",
+                envelope.correlation_id()
+            );
+        }
+
+        #[cfg(not(feature = "streaming"))]
+        let _ = catalog_writeback;
+
+        let accepted = match envelope.response() {
+            Some(response @ DataResponse::Instrument(value)) => {
+                let is_bounded =
+                    self.response_is_bounded(response, envelope.correlation_id(), request.as_ref());
+                self.apply_instrument_response(std::slice::from_ref(&value.data), is_bounded)
+            }
+            Some(response @ DataResponse::Instruments(value)) => {
+                let is_bounded =
+                    self.response_is_bounded(response, envelope.correlation_id(), request.as_ref());
+                self.apply_instrument_response(&value.data, is_bounded)
             }
             _ => true,
         };
@@ -2069,11 +2116,12 @@ impl DataEngine {
             );
         }
 
-        let request = self.inflight_requests.remove(envelope.correlation_id());
         #[cfg(feature = "streaming")]
-        let envelope = match (request, envelope.response()) {
+        let envelope = match (&request, envelope.response()) {
             (Some(request), Some(response))
-                if envelope.completed() && envelope.failure_reason().is_none() =>
+                if catalog_writeback
+                    && envelope.completed()
+                    && envelope.failure_reason().is_none() =>
             {
                 match self.update_catalog_on_arrival(envelope.correlation_id(), response, request) {
                     Ok(()) => envelope,
@@ -2083,8 +2131,9 @@ impl DataEngine {
             _ => envelope,
         };
 
-        #[cfg(not(feature = "streaming"))]
-        let _ = request;
+        if !source_completed && let Some(request) = request {
+            self.retain_split_instrument_request(request);
+        }
 
         // A leg of a `quotes` request whose pipeline it finishes yields the merged answer's
         // closing trades part (see `send_quote_parts`)
@@ -2135,6 +2184,40 @@ impl DataEngine {
         };
 
         self.route_response_payload(resp, envelope, merged_answer);
+    }
+
+    fn retain_split_instrument_request(&mut self, mut request: RequestCommand) {
+        let params = match &mut request {
+            RequestCommand::Instrument(value) => &mut value.params,
+            RequestCommand::Instruments(value) => &mut value.params,
+            _ => return,
+        };
+
+        // Keep the request bounds, since split responses are ineligible for catalog write-back
+        *params = None;
+        self.inflight_requests
+            .insert(*request.request_id(), request);
+    }
+
+    fn response_is_bounded(
+        &self,
+        response: &DataResponse,
+        correlation_id: &UUID4,
+        request: Option<&RequestCommand>,
+    ) -> bool {
+        let request = request.or_else(|| {
+            let (parent_id, _) = self
+                .request_pipeline_parent_request_id
+                .get(correlation_id)?;
+            self.request_pipeline_parent_request.get(parent_id)
+        });
+
+        // Catalog replies can carry query bounds synthesized for an unbounded request
+        let (start, end) = request.map_or_else(
+            || (response.start(), response.end()),
+            |request| parent_request_window(Some(request)),
+        );
+        start.is_some() || end.is_some()
     }
 
     fn finish_empty_response(&mut self, envelope: &DataResponseEnvelope) {

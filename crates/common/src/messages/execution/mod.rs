@@ -29,7 +29,6 @@ use nautilus_model::{
     reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
 };
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
-use strum::Display as StrumDisplay;
 
 pub use self::{
     cancel::{BatchCancelOrders, CancelAllOrders, CancelOrder},
@@ -69,8 +68,10 @@ impl Display for ExecutionReport {
                     if index > 0 {
                         f.write_str(", ")?;
                     }
+
                     write!(f, "{fill}")?;
                 }
+
                 f.write_str("])")
             }
             Self::Position(report) => write!(f, "{report}"),
@@ -84,7 +85,7 @@ impl Display for ExecutionReport {
 /// Serializes as the contained command object. Deserialization requires its string `type` field to
 /// select the variant.
 #[expect(clippy::large_enum_variant)]
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, StrumDisplay)]
+#[derive(Clone, Debug, PartialEq, Eq, strum::Display, Serialize)]
 #[serde(untagged)]
 pub enum TradingCommand {
     #[strum(transparent)]
@@ -273,6 +274,7 @@ mod tests {
         let ts_init = UnixNanos::from(1_000_000_000);
         let order_init = OrderInitialized::default();
         let client_order_id = order_init.client_order_id;
+
         let submit_order = SubmitOrder::new(
             trader_id,
             client_id,
@@ -287,6 +289,7 @@ mod tests {
             ts_init,
             None,
         );
+
         let order_list = OrderList::new(
             OrderListId::from("OL-001"),
             instrument_id,
@@ -294,6 +297,7 @@ mod tests {
             vec![client_order_id],
             ts_init,
         );
+
         let submit_order_list = SubmitOrderList::new(
             trader_id,
             client_id,
@@ -307,6 +311,7 @@ mod tests {
             ts_init,
             None,
         );
+
         let modify_order = ModifyOrder::new(
             trader_id,
             client_id,
@@ -322,6 +327,7 @@ mod tests {
             None,
             None,
         );
+
         let cancel_order = CancelOrder::new(
             trader_id,
             client_id,

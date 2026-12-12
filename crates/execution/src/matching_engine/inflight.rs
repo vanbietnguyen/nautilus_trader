@@ -22,7 +22,7 @@ use nautilus_common::messages::execution::TradingCommand;
 use nautilus_model::identifiers::ClientOrderId;
 
 /// Shared receipt state for a venue's command queues and matching engines.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct InflightOrders {
     orders: Rc<RefCell<AHashSet<ClientOrderId>>>,
 }
@@ -49,11 +49,6 @@ impl InflightOrders {
     /// Returns whether the order is still awaiting venue receipt.
     pub fn contains(&self, id: ClientOrderId) -> bool {
         self.orders.borrow().contains(&id)
-    }
-
-    /// Returns whether no order is awaiting venue receipt.
-    pub fn is_empty(&self) -> bool {
-        self.orders.borrow().is_empty()
     }
 
     /// Clears receipt state when the venue discards its queues.

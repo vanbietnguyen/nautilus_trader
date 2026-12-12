@@ -36,6 +36,7 @@ use axum::{
     response::{IntoResponse, Json, Response},
     routing::{get, post},
 };
+use nautilus_network::websocket::TransportBackend;
 use serde_json::{Value, json};
 
 use super::{BybitEnvironment, BybitExecutionClientConfig, BybitProductType};
@@ -53,10 +54,15 @@ pub(super) struct TestServerState {
     pub(super) amend_order_payloads: Arc<tokio::sync::Mutex<Vec<Value>>>,
     pub(super) trade_order_req_id_present: Arc<AtomicBool>,
     pub(super) authenticated: Arc<AtomicBool>,
+    pub(super) spot_fee_rate_gate: Arc<tokio::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>>,
+    pub(super) fee_rate_responses: Arc<tokio::sync::Mutex<HashMap<String, Value>>>,
+    pub(super) create_batch_results: Arc<tokio::sync::Mutex<VecDeque<Value>>>,
     pub(super) fee_rate_requests: Arc<AtomicUsize>,
     pub(super) subscriptions: Arc<tokio::sync::Mutex<Vec<String>>>,
     pub(super) disconnect_trigger: Arc<AtomicBool>,
     pub(super) reject_trade_websocket: Arc<AtomicBool>,
+    pub(super) private_connections_at_instrument_request: Arc<tokio::sync::Mutex<Vec<usize>>>,
+    pub(super) instruments_empty: Arc<AtomicBool>,
     pub(super) empty_orders_realtime: Arc<AtomicBool>,
     pub(super) rejected_orders_realtime: Arc<AtomicBool>,
     pub(super) cancel_all_delayed_reports: Arc<AtomicBool>,
@@ -80,6 +86,9 @@ pub(super) struct TestServerState {
     pub(super) switch_mode_requests: Arc<tokio::sync::Mutex<Vec<Value>>>,
     pub(super) set_leverage_requests: Arc<tokio::sync::Mutex<Vec<Value>>>,
     pub(super) set_margin_mode_requests: Arc<tokio::sync::Mutex<Vec<Value>>>,
+    pub(super) set_margin_mode_response: Arc<tokio::sync::Mutex<Option<(StatusCode, Value)>>>,
+    pub(super) account_info_response: Arc<tokio::sync::Mutex<Option<(StatusCode, Value)>>>,
+    pub(super) account_configuration_requests: Arc<tokio::sync::Mutex<Vec<&'static str>>>,
 }
 
 impl Default for TestServerState {
@@ -96,10 +105,15 @@ impl Default for TestServerState {
             amend_order_payloads: Arc::default(),
             trade_order_req_id_present: Arc::new(AtomicBool::new(false)),
             authenticated: Arc::new(AtomicBool::new(false)),
+            spot_fee_rate_gate: Arc::default(),
+            fee_rate_responses: Arc::default(),
+            create_batch_results: Arc::default(),
             fee_rate_requests: Arc::new(AtomicUsize::new(0)),
             subscriptions: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             disconnect_trigger: Arc::new(AtomicBool::new(false)),
             reject_trade_websocket: Arc::new(AtomicBool::new(false)),
+            private_connections_at_instrument_request: Arc::default(),
+            instruments_empty: Arc::default(),
             empty_orders_realtime: Arc::new(AtomicBool::new(false)),
             rejected_orders_realtime: Arc::new(AtomicBool::new(false)),
             cancel_all_delayed_reports: Arc::new(AtomicBool::new(false)),
@@ -123,6 +137,9 @@ impl Default for TestServerState {
             switch_mode_requests: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             set_leverage_requests: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             set_margin_mode_requests: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            set_margin_mode_response: Arc::default(),
+            account_info_response: Arc::default(),
+            account_configuration_requests: Arc::default(),
         }
     }
 }
@@ -139,7 +156,10 @@ fn has_auth_headers(headers: &HeaderMap) -> bool {
         && headers.contains_key("x-bapi-timestamp")
 }
 
-async fn handle_get_instruments(query: Query<HashMap<String, String>>) -> impl IntoResponse {
+async fn handle_get_instruments(
+    State(state): State<TestServerState>,
+    query: Query<HashMap<String, String>>,
+) -> impl IntoResponse {
     let category = query.get("category").map(String::as_str);
 
     let filename = match category {
@@ -154,7 +174,7 @@ async fn handle_get_instruments(query: Query<HashMap<String, String>>) -> impl I
                     "retCode": 10001,
                     "retMsg": "Invalid category",
                     "result": {},
-                    "time": 1704470400123i64
+                    "time": 1_704_470_400_123_i64
                 })),
             )
                 .into_response();
@@ -162,7 +182,9 @@ async fn handle_get_instruments(query: Query<HashMap<String, String>>) -> impl I
     };
 
     let mut instruments = load_test_data(filename);
-    if category == Some("linear") {
+    if state.instruments_empty.load(Ordering::Relaxed) {
+        instruments["result"]["list"] = json!([]);
+    } else if category == Some("linear") {
         let list = instruments["result"]["list"].as_array_mut().unwrap();
         let mut sol = list[1].clone();
         sol["symbol"] = json!("SOLUSDT");
@@ -170,14 +192,27 @@ async fn handle_get_instruments(query: Query<HashMap<String, String>>) -> impl I
         list.push(sol);
     }
 
+    let private_connections = state.private_ws_connections.load(Ordering::Relaxed);
+    state
+        .private_connections_at_instrument_request
+        .lock()
+        .await
+        .push(private_connections);
     Json(instruments).into_response()
 }
 
 async fn handle_get_fee_rate(
     State(state): State<TestServerState>,
+    Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
     state.fee_rate_requests.fetch_add(1, Ordering::Relaxed);
+
+    if query["category"] == "spot"
+        && let Some(gate) = state.spot_fee_rate_gate.lock().await.clone()
+    {
+        gate.acquire().await.unwrap().forget();
+    }
 
     if !has_auth_headers(&headers) {
         return (
@@ -186,13 +221,19 @@ async fn handle_get_fee_rate(
                 "retCode": 10003,
                 "retMsg": "Invalid API key",
                 "result": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
     }
 
-    let fee_rate = load_test_data("http_get_fee_rate.json");
+    let fee_rate = state
+        .fee_rate_responses
+        .lock()
+        .await
+        .get(&query["category"])
+        .cloned()
+        .unwrap_or_else(|| load_test_data("http_get_fee_rate.json"));
     Json(fee_rate).into_response()
 }
 
@@ -207,7 +248,7 @@ async fn handle_get_wallet_balance(
                 "retCode": 10003,
                 "retMsg": "Invalid API key",
                 "result": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -231,7 +272,7 @@ async fn handle_get_positions(
                 "retCode": 10003,
                 "retMsg": "Invalid API key",
                 "result": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -261,7 +302,7 @@ async fn handle_get_empty_report_list(headers: HeaderMap) -> impl IntoResponse {
                 "retCode": 10003,
                 "retMsg": "Invalid API key",
                 "result": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -275,7 +316,7 @@ async fn handle_get_empty_report_list(headers: HeaderMap) -> impl IntoResponse {
             "nextPageCursor": ""
         },
         "retExtInfo": {},
-        "time": 1704470400123i64
+        "time": 1_704_470_400_123_i64
     }))
     .into_response()
 }
@@ -292,7 +333,7 @@ async fn handle_get_orders_realtime(
                 "retCode": 10003,
                 "retMsg": "Invalid API key",
                 "result": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -356,7 +397,7 @@ async fn handle_get_orders_realtime(
                 "nextPageCursor": ""
             },
             "retExtInfo": {},
-            "time": 1704470400123i64
+            "time": 1_704_470_400_123_i64
         }))
         .into_response();
     }
@@ -395,7 +436,7 @@ async fn handle_post_order(headers: HeaderMap, body: Bytes) -> impl IntoResponse
                 "retCode": 10003,
                 "retMsg": "Invalid API key",
                 "result": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -408,7 +449,7 @@ async fn handle_post_order(headers: HeaderMap, body: Bytes) -> impl IntoResponse
                 "retCode": 10001,
                 "retMsg": "Invalid JSON body",
                 "result": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -422,7 +463,7 @@ async fn handle_post_order(headers: HeaderMap, body: Bytes) -> impl IntoResponse
             "orderLinkId": order_req.get("orderLinkId").and_then(|v| v.as_str()).unwrap_or("")
         },
         "retExtInfo": {},
-        "time": 1704470400123i64
+        "time": 1_704_470_400_123_i64
     }))
     .into_response()
 }
@@ -439,7 +480,7 @@ async fn handle_cancel_order(
                 "retCode": 10003,
                 "retMsg": "Invalid API key",
                 "result": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -457,7 +498,7 @@ async fn handle_cancel_order(
             "retCode": ret_code,
             "retMsg": format!("Test venue rejection {ret_code}"),
             "result": {},
-            "time": 1704470400123i64
+            "time": 1_704_470_400_123_i64
         }))
         .into_response();
     }
@@ -470,7 +511,7 @@ async fn handle_cancel_order(
             "orderLinkId": "test-order"
         },
         "retExtInfo": {},
-        "time": 1704470400123i64
+        "time": 1_704_470_400_123_i64
     }))
     .into_response()
 }
@@ -498,7 +539,7 @@ async fn handle_cancel_all_orders(
                 "retCode": 10003,
                 "retMsg": "Invalid API key",
                 "result": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -511,7 +552,7 @@ async fn handle_cancel_all_orders(
         "retMsg": "OK",
         "result": { "list": [] },
         "retExtInfo": {},
-        "time": 1704470400123i64
+        "time": 1_704_470_400_123_i64
     }))
     .into_response()
 }
@@ -529,6 +570,12 @@ async fn handle_switch_mode(
             .into_response();
     }
 
+    state
+        .account_configuration_requests
+        .lock()
+        .await
+        .push("switch-mode");
+
     if let Ok(value) = serde_json::from_slice::<Value>(&body) {
         state.switch_mode_requests.lock().await.push(value);
     }
@@ -538,7 +585,7 @@ async fn handle_switch_mode(
         "retMsg": "OK",
         "result": {},
         "retExtInfo": {},
-        "time": 1704470400123i64,
+        "time": 1_704_470_400_123_i64,
     }))
     .into_response()
 }
@@ -556,6 +603,12 @@ async fn handle_set_leverage(
             .into_response();
     }
 
+    state
+        .account_configuration_requests
+        .lock()
+        .await
+        .push("set-leverage");
+
     if let Ok(value) = serde_json::from_slice::<Value>(&body) {
         state.set_leverage_requests.lock().await.push(value);
     }
@@ -565,7 +618,7 @@ async fn handle_set_leverage(
         "retMsg": "OK",
         "result": {},
         "retExtInfo": {},
-        "time": 1704470400123i64,
+        "time": 1_704_470_400_123_i64,
     }))
     .into_response()
 }
@@ -583,8 +636,18 @@ async fn handle_set_margin_mode(
             .into_response();
     }
 
+    state
+        .account_configuration_requests
+        .lock()
+        .await
+        .push("set-margin-mode");
+
     if let Ok(value) = serde_json::from_slice::<Value>(&body) {
         state.set_margin_mode_requests.lock().await.push(value);
+    }
+
+    if let Some((status, response)) = state.set_margin_mode_response.lock().await.as_ref() {
+        return (*status, Json(response.clone())).into_response();
     }
 
     Json(json!({
@@ -592,9 +655,34 @@ async fn handle_set_margin_mode(
         "retMsg": "OK",
         "result": {},
         "retExtInfo": {},
-        "time": 1704470400123i64,
+        "time": 1_704_470_400_123_i64,
     }))
     .into_response()
+}
+
+async fn handle_get_account_info(
+    State(state): State<TestServerState>,
+    headers: HeaderMap,
+) -> Response {
+    if !has_auth_headers(&headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"retCode": 10003, "retMsg": "Invalid API key", "result": {}})),
+        )
+            .into_response();
+    }
+
+    state
+        .account_configuration_requests
+        .lock()
+        .await
+        .push("account-info");
+
+    if let Some((status, response)) = state.account_info_response.lock().await.as_ref() {
+        return (*status, Json(response.clone())).into_response();
+    }
+
+    Json(load_test_data("http_get_account_info.json")).into_response()
 }
 
 async fn handle_post_repay(State(state): State<TestServerState>) -> impl IntoResponse {
@@ -604,7 +692,7 @@ async fn handle_post_repay(State(state): State<TestServerState>) -> impl IntoRes
         "retMsg": "OK",
         "result": {"resultStatus": "SU"},
         "retExtInfo": {},
-        "time": 1704470400123i64
+        "time": 1_704_470_400_123_i64
     }))
 }
 
@@ -620,7 +708,7 @@ async fn handle_post_borrow(
                 "retCode": 10003,
                 "retMsg": "Invalid API key",
                 "result": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -634,7 +722,7 @@ async fn handle_post_borrow(
         "retMsg": "OK",
         "result": {"coin": coin, "amount": "0"},
         "retExtInfo": {},
-        "time": 1704470400123i64
+        "time": 1_704_470_400_123_i64
     }))
     .into_response()
 }
@@ -651,7 +739,7 @@ async fn handle_post_no_convert_repay(
                 "retCode": 10003,
                 "retMsg": "Invalid API key",
                 "result": {},
-                "time": 1704470400123i64
+                "time": 1_704_470_400_123_i64
             })),
         )
             .into_response();
@@ -665,7 +753,7 @@ async fn handle_post_no_convert_repay(
         "retMsg": "OK",
         "result": {"resultStatus": result_status},
         "retExtInfo": {},
-        "time": 1704470400123i64
+        "time": 1_704_470_400_123_i64
     }))
     .into_response()
 }
@@ -679,7 +767,7 @@ async fn handle_server_time() -> impl IntoResponse {
             "timeNano": "1704470400123456789"
         },
         "retExtInfo": {},
-        "time": 1704470400123i64
+        "time": 1_704_470_400_123_i64
     }))
 }
 
@@ -770,9 +858,10 @@ pub(super) async fn handle_text_message(
         Some("ping") => handle_ping_message(socket, state, &value).await,
         Some("auth") => handle_auth_message(socket, state, &value).await,
         Some("subscribe") => handle_subscription_message(socket, state, &value).await,
-        Some("order.create" | "order.amend" | "order.cancel" | "order.amend-batch") => {
-            handle_order_message(socket, state, op.unwrap(), &value).await
-        }
+        Some(
+            "order.create" | "order.create-batch" | "order.amend" | "order.cancel"
+            | "order.amend-batch",
+        ) => handle_order_message(socket, state, op.unwrap(), &value).await,
         _ => true,
     }
 }
@@ -924,6 +1013,12 @@ pub(super) async fn handle_order_message(
         "op": op
     });
 
+    if op == "order.create-batch"
+        && let Some(result) = state.create_batch_results.lock().await.pop_front()
+    {
+        response["retExtInfo"]["list"] = result;
+    }
+
     if let Some(header) = &state.trade_order_header {
         response["header"] = header.clone();
     }
@@ -942,6 +1037,7 @@ pub(super) fn create_test_router(state: TestServerState) -> Router {
         )
         .route("/v5/market/instruments-info", get(handle_get_instruments))
         .route("/v5/account/fee-rate", get(handle_get_fee_rate))
+        .route("/v5/account/info", get(handle_get_account_info))
         .route("/v5/account/wallet-balance", get(handle_get_wallet_balance))
         .route("/v5/position/list", get(handle_get_positions))
         .route("/v5/order/realtime", get(handle_get_orders_realtime))
@@ -1021,7 +1117,7 @@ pub(super) fn create_test_exec_config(addr: SocketAddr) -> BybitExecutionClientC
         futures_leverages: None,
         position_mode: None,
         margin_mode: None,
-        transport_backend: Default::default(),
+        transport_backend: TransportBackend::default(),
         ..Default::default()
     }
 }

@@ -19,12 +19,12 @@
 
 use std::{
     cmp::Reverse,
-    collections::HashMap,
-    fmt::{Debug, Display},
+    collections::{BTreeSet, HashMap},
+    fmt::{Debug, Display, Write as _},
     num::NonZeroU32,
     sync::{
         Arc, LazyLock,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -35,7 +35,7 @@ use arc_swap::ArcSwap;
 use jiff::Timestamp;
 use nautilus_common::{cache::InstrumentLookupError, live::get_runtime};
 use nautilus_core::{
-    AtomicMap, AtomicTime, env::get_or_env_var_opt, nanos::UnixNanos,
+    AtomicMap, AtomicTime, env::get_or_env_var_opt, nanos::UnixNanos, string::secret::REDACTED,
     time::get_atomic_clock_realtime,
 };
 use nautilus_model::{
@@ -53,7 +53,7 @@ use nautilus_network::{
     retry::{RetryConfig, RetryError, RetryManager},
 };
 use rust_decimal::Decimal;
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio_util::sync::CancellationToken;
 use ustr::Ustr;
 
@@ -61,11 +61,11 @@ use super::{
     error::{BybitCancelOrderError, BybitHttpError, BybitModifyOrderError, BybitSubmitOrderError},
     models::{
         BybitAccountDetailsResponse, BybitAccountInfoResponse, BybitBorrowResponse,
-        BybitEscrowSubMembersResponse, BybitFeeRate, BybitFeeRateResponse, BybitFundingResponse,
-        BybitInstrumentInverse, BybitInstrumentInverseResponse, BybitInstrumentLinear,
-        BybitInstrumentLinearResponse, BybitInstrumentOption, BybitInstrumentOptionResponse,
-        BybitInstrumentSpot, BybitInstrumentSpotResponse, BybitKlinesResponse,
-        BybitNoConvertRepayResponse, BybitOpenOrdersResponse, BybitOrder,
+        BybitEscrowSubMembersResponse, BybitExecution, BybitFeeRate, BybitFeeRateResponse,
+        BybitFundingResponse, BybitInstrumentInverse, BybitInstrumentInverseResponse,
+        BybitInstrumentLinear, BybitInstrumentLinearResponse, BybitInstrumentOption,
+        BybitInstrumentOptionResponse, BybitInstrumentSpot, BybitInstrumentSpotResponse,
+        BybitKlinesResponse, BybitNoConvertRepayResponse, BybitOpenOrdersResponse, BybitOrder,
         BybitOrderHistoryResponse, BybitOrderbookResponse, BybitPlaceOrderResponse,
         BybitPositionListResponse, BybitRepayResponse, BybitServerTimeResponse,
         BybitSetLeverageResponse, BybitSetMarginModeResponse, BybitSetTradingStopResponse,
@@ -102,23 +102,26 @@ use crate::common::{
         BybitOrderStatus, BybitOrderType, BybitPositionIdx, BybitPositionMode, BybitProductType,
         BybitRepayStatus, BybitTpSlMode,
     },
-    models::{BybitCursorListResponse, BybitErrorCheck, BybitResponseCheck},
+    instruments::economics_differ,
+    models::{BybitCursorList, BybitCursorListResponse, BybitErrorCheck, BybitResponseCheck},
     parse::{
-        bar_spec_to_bybit_interval, bybit_rejection_due_post_only, make_bybit_symbol,
-        map_time_in_force, parse_account_state, parse_fill_report, parse_funding_rate,
-        parse_inverse_instrument, parse_kline_bar, parse_linear_instrument,
-        parse_option_instrument, parse_order_status_report, parse_orderbook,
-        parse_position_status_report, parse_spot_instrument, parse_trade_tick, spot_leverage,
-        spot_market_unit, trigger_direction,
+        BybitFillCommissionError, bar_spec_to_bybit_interval, bybit_rejection_due_post_only,
+        make_bybit_symbol, map_time_in_force, parse_account_state, parse_execution_commission,
+        parse_fill_commission, parse_fill_report, parse_funding_rate, parse_inverse_instrument,
+        parse_kline_bar, parse_linear_instrument, parse_millis_timestamp, parse_option_instrument,
+        parse_order_status_report, parse_orderbook, parse_position_status_report,
+        parse_spot_instrument, parse_trade_tick, spot_leverage, spot_market_unit,
+        trigger_direction,
     },
     rate_limit::{
         BYBIT_RATE_LIMIT_HEADER, BYBIT_RATE_LIMIT_RESET_HEADER, BYBIT_RATE_LIMIT_STATUS_HEADER,
-        BybitRateLimiter, batch_call_limit, batch_endpoint_limit, batch_send_limit, batch_weight,
+        BYBIT_WITHDRAWAL_RECORDS_ENDPOINT, BYBIT_WITHDRAWAL_RECORDS_WINDOW_MS, BybitRateLimiter,
+        batch_call_limit, batch_endpoint_limit, batch_send_limit, batch_weight,
         category_from_payload,
     },
     retry::should_retry_http,
     symbol::BybitSymbol,
-    urls::bybit_http_base_url,
+    urls::{bybit_http_base_url, diagnostic_origin},
 };
 
 const DEFAULT_RECV_WINDOW_MS: u64 = 5_000;
@@ -138,6 +141,7 @@ const BYBIT_ORDER_REALTIME: &str = "/v5/order/realtime";
 const BYBIT_ORDER_HISTORY: &str = "/v5/order/history";
 const BYBIT_EXECUTION_LIST: &str = "/v5/execution/list";
 const BYBIT_POSITION_LIST: &str = "/v5/position/list";
+const BYBIT_SET_MARGIN_MODE: &str = "/v5/account/set-margin-mode";
 
 /// Tracks the cursors one paginated walk has already followed.
 ///
@@ -198,6 +202,63 @@ pub static BYBIT_REPAY_QUOTA: LazyLock<Quota> = LazyLock::new(|| {
     Quota::per_second(NonZeroU32::new(1).expect("non-zero")).expect("valid constant")
 });
 
+#[derive(Clone, Debug, Default)]
+struct MakerRebates {
+    requested: bool,
+    symbols: AHashSet<&'static str>,
+    filtered_times: AHashMap<&'static str, i64>,
+    category_time: Option<i64>,
+}
+
+impl MakerRebates {
+    fn update(
+        &mut self,
+        key: Option<&str>,
+        mut negative: AHashSet<&'static str>,
+        time: Option<i64>,
+    ) {
+        if time < self.category_time {
+            return;
+        }
+
+        if let Some(key) = key {
+            let key = Ustr::from(key).as_str();
+            if time < self.filtered_times.get(key).copied() {
+                return;
+            }
+
+            if let Some(time) = time {
+                self.filtered_times.insert(key, time);
+            }
+
+            if negative.contains(key) {
+                self.symbols.insert(key);
+            } else {
+                self.symbols.remove(key);
+            }
+        } else {
+            // Preserve filtered observations newer than this category snapshot.
+            self.filtered_times.retain(|key, last| {
+                if Some(*last) <= time {
+                    return false;
+                }
+
+                if self.symbols.contains(key) {
+                    negative.insert(*key);
+                } else {
+                    negative.remove(key);
+                }
+
+                true
+            });
+
+            self.symbols = negative;
+            self.requested = true;
+            self.category_time = time;
+        }
+    }
+}
+
 /// Raw HTTP client for low-level Bybit API operations.
 ///
 /// This client handles request/response operations with the Bybit API,
@@ -213,16 +274,16 @@ pub static BYBIT_REPAY_QUOTA: LazyLock<Quota> = LazyLock::new(|| {
 #[derive(Clone)]
 pub struct BybitRawHttpClient {
     base_url: String,
+    redact_url: bool,
     client: Arc<ArcSwap<HttpClient>>,
     rate_limiter: BybitRateLimiter,
     credential: Option<Credential>,
-    mm_level: Arc<AtomicU8>,
-    mm_detection: Arc<AtomicBool>,
+    maker_rebates: Arc<AtomicMap<BybitProductType, Arc<MakerRebates>>>,
     recv_window_ms: u64,
     timeout_secs: u64,
     proxy_url: Option<String>,
     session_generation: Arc<AtomicU64>,
-    retry_manager: RetryManager<BybitHttpError>,
+    retry_config: RetryConfig,
     cancellation_token: Arc<parking_lot::Mutex<CancellationToken>>,
 }
 
@@ -236,7 +297,7 @@ impl Default for BybitRawHttpClient {
 impl Debug for BybitRawHttpClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct(stringify!(BybitRawHttpClient))
-            .field("base_url", &self.base_url)
+            .field("base_url", &self.diagnostic_base_url())
             .field("has_credentials", &self.credential.is_some())
             .field("recv_window_ms", &self.recv_window_ms)
             .finish()
@@ -253,6 +314,14 @@ impl BybitRawHttpClient {
     /// requests are not immediately short-circuited.
     pub fn reset_cancellation_token(&self) {
         let mut guard = self.cancellation_token.lock();
+        if guard.is_cancelled() {
+            self.maker_rebates.rcu(|products| {
+                for rates in products.values_mut() {
+                    Arc::make_mut(rates).requested = false;
+                }
+            });
+        }
+
         *guard = CancellationToken::new();
     }
 
@@ -286,25 +355,25 @@ impl BybitRawHttpClient {
             max_elapsed_ms: Some(180_000),
         };
 
-        let retry_manager = RetryManager::new(retry_config);
         let base_url =
             base_url.unwrap_or_else(|| bybit_http_base_url(BybitEnvironment::Mainnet).to_string());
+        let redact_url = Self::redact_base_url(&base_url, None, None);
         let rate_limiter = BybitRateLimiter::for_http(&base_url, None, proxy_url.as_deref());
-        let client = Self::build_http_client(timeout_secs, proxy_url.clone())?;
+        let client = Self::build_http_client(timeout_secs, proxy_url.clone(), redact_url)?;
         let session_generation = rate_limiter.http_session_generation();
 
         Ok(Self {
             base_url,
+            redact_url,
             client: Arc::new(ArcSwap::from_pointee(client)),
             rate_limiter,
             credential: None,
-            mm_level: Arc::new(AtomicU8::new(0)),
-            mm_detection: Arc::new(AtomicBool::new(false)),
+            maker_rebates: Arc::default(),
             recv_window_ms,
             timeout_secs,
             proxy_url,
             session_generation: Arc::new(AtomicU64::new(session_generation)),
-            retry_manager,
+            retry_config,
             cancellation_token: Arc::new(parking_lot::Mutex::new(CancellationToken::new())),
         })
     }
@@ -337,27 +406,31 @@ impl BybitRawHttpClient {
             max_elapsed_ms: Some(180_000),
         };
 
-        let retry_manager = RetryManager::new(retry_config);
         let base_url =
             base_url.unwrap_or_else(|| bybit_http_base_url(BybitEnvironment::Mainnet).to_string());
         let credential = Credential::new(api_key, api_secret);
+        let redact_url = Self::redact_base_url(
+            &base_url,
+            Some(credential.api_key()),
+            credential.api_secret_str(),
+        );
         let rate_limiter =
             BybitRateLimiter::for_http(&base_url, Some(credential.api_key()), proxy_url.as_deref());
-        let client = Self::build_http_client(timeout_secs, proxy_url.clone())?;
+        let client = Self::build_http_client(timeout_secs, proxy_url.clone(), redact_url)?;
         let session_generation = rate_limiter.http_session_generation();
 
         Ok(Self {
             base_url,
+            redact_url,
             client: Arc::new(ArcSwap::from_pointee(client)),
             rate_limiter,
             credential: Some(credential),
-            mm_level: Arc::new(AtomicU8::new(0)),
-            mm_detection: Arc::new(AtomicBool::new(false)),
+            maker_rebates: Arc::default(),
             recv_window_ms,
             timeout_secs,
             proxy_url,
             session_generation: Arc::new(AtomicU64::new(session_generation)),
-            retry_manager,
+            retry_config,
             cancellation_token: Arc::new(parking_lot::Mutex::new(CancellationToken::new())),
         })
     }
@@ -435,9 +508,42 @@ impl BybitRawHttpClient {
         headers
     }
 
+    fn redact_base_url(base_url: &str, api_key: Option<&str>, api_secret: Option<&str>) -> bool {
+        diagnostic_origin(base_url, api_key, api_secret) == REDACTED
+    }
+
+    fn diagnostic_base_url(&self) -> String {
+        if self.redact_url {
+            return REDACTED.to_string();
+        }
+
+        let api_key = self.credential.as_ref().map(Credential::api_key);
+        let api_secret = self
+            .credential
+            .as_ref()
+            .and_then(Credential::api_secret_str);
+        diagnostic_origin(&self.base_url, api_key, api_secret)
+    }
+
+    pub(crate) fn apply_diagnostic_redaction(
+        &mut self,
+        api_key: Option<&str>,
+        api_secret: Option<&str>,
+    ) -> Result<(), BybitHttpError> {
+        if self.redact_url || !Self::redact_base_url(&self.base_url, api_key, api_secret) {
+            return Ok(());
+        }
+
+        self.redact_url = true;
+        let client = Self::build_http_client(self.timeout_secs, self.proxy_url.clone(), true)?;
+        self.client.store(Arc::new(client));
+        Ok(())
+    }
+
     fn build_http_client(
         timeout_secs: u64,
         proxy_url: Option<String>,
+        redact_url: bool,
     ) -> Result<HttpClient, BybitHttpError> {
         HttpClient::builder()
             .redirect_policy(HttpRedirectPolicy::Reject)
@@ -453,6 +559,7 @@ impl BybitRawHttpClient {
             ])
             .timeout_secs(timeout_secs)
             .maybe_proxy_url(proxy_url)
+            .redact_url(redact_url)
             .rate_limiters(Vec::new())
             .build()
             .map_err(|e| BybitHttpError::NetworkError(format!("Failed to create HTTP client: {e}")))
@@ -464,7 +571,8 @@ impl BybitRawHttpClient {
             return Ok(());
         }
 
-        let client = Self::build_http_client(self.timeout_secs, self.proxy_url.clone())?;
+        let client =
+            Self::build_http_client(self.timeout_secs, self.proxy_url.clone(), self.redact_url)?;
         self.client.store(Arc::new(client));
         self.session_generation.store(generation, Ordering::Release);
         Ok(())
@@ -629,19 +737,15 @@ impl BybitRawHttpClient {
                 self.refresh_http_session(generation)?;
 
                 let mut headers = Self::default_headers();
-
-                if endpoint == "/v5/order/create" {
-                    self.start_mm_detection();
-                    let mm_level = self.mm_level();
-                    if mm_level > 0
-                        && body.as_ref().is_some_and(|body| {
-                            serde_json::from_slice::<serde_json::Value>(body).is_ok_and(|value| {
-                                value["timeInForce"].as_str() == Some("PostOnly")
-                            })
-                        })
-                    {
-                        headers.remove("X-Referer");
-                    }
+                if endpoint == "/v5/order/create"
+                    && let Some(body) = body.as_deref()
+                    && let Ok(order) = serde_json::from_slice::<serde_json::Value>(body)
+                    && order["orderType"] == "Limit"
+                    && let Ok(category) = BybitProductType::deserialize(&order["category"])
+                    && let Some(symbol) = order["symbol"].as_str()
+                    && self.has_maker_rebate(category, symbol)
+                {
+                    headers.remove("X-Referer");
                 }
 
                 if authenticate {
@@ -661,17 +765,12 @@ impl BybitRawHttpClient {
                     .await?;
 
                 self.observe_rate_limit_headers(&endpoint, category, &response.headers);
-
-                if response.status.as_u16() >= 400 {
-                    let body = String::from_utf8_lossy(&response.body).to_string();
-                    if Self::is_rate_limit_403(response.status.as_u16(), &body) {
-                        let generation = self.rate_limiter.reset_http_sessions();
-                        self.refresh_http_session(generation)?;
-                    }
-                    return Err(BybitHttpError::UnexpectedStatus {
-                        status: response.status.as_u16(),
-                        body,
-                    });
+                if !response.status.is_success() {
+                    return Err(self.http_status_error(
+                        &endpoint,
+                        response.status.as_u16(),
+                        &response.body,
+                    ));
                 }
 
                 // Try to deserialize into the target type
@@ -679,28 +778,17 @@ impl BybitRawHttpClient {
                     Ok(result) => {
                         // Check for API-level errors
                         if result.ret_code() != 0 {
-                            return Err(BybitHttpError::BybitError {
-                                error_code: result.ret_code() as i32,
-                                message: result.ret_msg().to_string(),
-                            });
+                            return Err(Self::api_error(
+                                &endpoint,
+                                result.ret_code(),
+                                result.ret_msg().to_string(),
+                                &response.body,
+                            ));
                         }
                         Ok(result)
                     }
-                    Err(json_err) => {
-                        // Deserialization failed - check if it's a Bybit error response
-                        // (error responses often have result: null which fails typed deserialization)
-                        if let Ok(error_check) =
-                            serde_json::from_slice::<BybitErrorCheck>(&response.body)
-                            && error_check.ret_code != 0
-                        {
-                            return Err(BybitHttpError::BybitError {
-                                error_code: error_check.ret_code as i32,
-                                message: error_check.ret_msg,
-                            });
-                        }
-                        // Not a Bybit error, propagate the JSON parse error
-                        Err(json_err.into())
-                    }
+                    Err(json_err) => Err(Self::api_error_from_body(&endpoint, &response.body)
+                        .unwrap_or_else(|| json_err.into())),
                 }
             }
         };
@@ -720,12 +808,76 @@ impl BybitRawHttpClient {
         };
 
         let token = self.cancellation_token();
-
-        self.retry_manager
+        self.retry_manager(&endpoint)
             .invocation(endpoint.as_str(), operation, should_retry, create_error)
             .cancellation_token(&token)
             .execute()
             .await
+    }
+
+    fn retry_manager(&self, endpoint: &str) -> RetryManager<BybitHttpError> {
+        let mut retry_config = self.retry_config.clone();
+
+        if endpoint == BYBIT_WITHDRAWAL_RECORDS_ENDPOINT {
+            // A full quota wait can consume the standard attempt timeout
+            retry_config.operation_timeout_ms = retry_config
+                .operation_timeout_ms
+                .map(|timeout| timeout + BYBIT_WITHDRAWAL_RECORDS_WINDOW_MS);
+        }
+
+        RetryManager::new(retry_config)
+    }
+
+    fn http_status_error(&self, endpoint: &str, status: u16, body: &[u8]) -> BybitHttpError {
+        let body_text = String::from_utf8_lossy(body);
+        if Self::is_rate_limit_403(status, &body_text) {
+            let generation = self.rate_limiter.reset_http_sessions();
+            if let Err(e) = self.refresh_http_session(generation) {
+                return e;
+            }
+        } else if endpoint == BYBIT_SET_MARGIN_MODE
+            && let Some(error) = Self::api_error_from_body(endpoint, body)
+        {
+            return error;
+        }
+
+        BybitHttpError::UnexpectedStatus {
+            status,
+            body: body_text.into_owned(),
+        }
+    }
+
+    fn api_error_from_body(endpoint: &str, body: &[u8]) -> Option<BybitHttpError> {
+        let error = serde_json::from_slice::<BybitErrorCheck>(body).ok()?;
+        (error.ret_code != 0)
+            .then(|| Self::api_error(endpoint, error.ret_code, error.ret_msg, body))
+    }
+
+    fn api_error(
+        endpoint: &str,
+        error_code: i64,
+        mut message: String,
+        body: &[u8],
+    ) -> BybitHttpError {
+        if endpoint == BYBIT_SET_MARGIN_MODE {
+            let mut details = String::new();
+
+            if let Ok(response) = serde_json::from_slice::<BybitSetMarginModeResponse>(body) {
+                for reason in response.result.reasons {
+                    let _ = write!(details, "; {}: {}", reason.reason_code, reason.reason_msg);
+                }
+            }
+
+            log::error!(
+                "Bybit rejected the account margin mode request with code {error_code}{details}"
+            );
+            message.push_str(&details);
+        }
+
+        BybitHttpError::BybitError {
+            error_code: error_code as i32,
+            message,
+        }
     }
 
     fn method_may_retry(method: &Method) -> bool {
@@ -1058,34 +1210,61 @@ impl BybitRawHttpClient {
     ///
     /// - <https://bybit-exchange.github.io/docs/v5/user/apikey-info>
     pub async fn get_account_details(&self) -> Result<BybitAccountDetailsResponse, BybitHttpError> {
-        let response: BybitAccountDetailsResponse = self
-            .send_request::<_, ()>(Method::GET, "/v5/user/query-api", None, None, true)
-            .await?;
-        self.mm_level
-            .store(response.result.mkt_maker_level, Ordering::Release);
-        self.mm_detection.store(true, Ordering::Release);
-        Ok(response)
+        self.send_request::<_, ()>(Method::GET, "/v5/user/query-api", None, None, true)
+            .await
     }
 
-    fn start_mm_detection(&self) {
-        if self
-            .mm_detection
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            let client = self.clone();
-            get_runtime().spawn(async move {
-                if let Err(e) = client.get_account_details().await {
-                    log::debug!(
-                        "Failed to detect market-maker level; retaining broker attribution: {e}"
-                    );
-                }
+    fn has_maker_rebate(&self, category: BybitProductType, symbol: &str) -> bool {
+        let snapshot = self.maker_rebates.load();
+        let rates = snapshot.get(&category);
+        if !rates.is_some_and(|rates| rates.requested) {
+            self.start_fee_rate_request(category);
+        }
+
+        let key = if category == BybitProductType::Option {
+            symbol.split_once('-').map_or(symbol, |(base, _)| base)
+        } else {
+            symbol
+        };
+
+        rates.is_some_and(|rates| rates.symbols.contains(key))
+    }
+
+    fn start_fee_rate_request(&self, category: BybitProductType) {
+        let (token, first_request) = self.fee_rate_session(category);
+        if !first_request {
+            return;
+        }
+
+        let client = self.clone();
+
+        get_runtime().spawn(async move {
+            let params = BybitFeeRateParams {
+                category,
+                ..Default::default()
+            };
+
+            if let Err(e) = client.get_fee_rate_for_session(&params, &token).await {
+                log::debug!("Failed to load {category:?} maker fees: {e}");
+            }
+        });
+    }
+
+    fn fee_rate_session(&self, category: BybitProductType) -> (CancellationToken, bool) {
+        let session = self.cancellation_token.lock();
+        let first_request = !self
+            .maker_rebates
+            .load()
+            .get(&category)
+            .is_some_and(|rates| rates.requested);
+
+        if first_request {
+            self.maker_rebates.rcu(|products| {
+                Arc::make_mut(products.entry(category).or_default()).requested = true;
             });
         }
-    }
 
-    fn mm_level(&self) -> u8 {
-        self.mm_level.load(Ordering::Acquire)
+        (session.clone(), first_request)
     }
 
     /// Modifies a sub-account API key (requires authentication).
@@ -1318,14 +1497,57 @@ impl BybitRawHttpClient {
         &self,
         params: &BybitFeeRateParams,
     ) -> Result<BybitFeeRateResponse, BybitHttpError> {
-        self.send_request(
-            Method::GET,
-            "/v5/account/fee-rate",
-            Some(params),
-            None,
-            true,
-        )
-        .await
+        self.get_fee_rate_for_session(params, &self.cancellation_token())
+            .await
+    }
+
+    async fn get_fee_rate_for_session(
+        &self,
+        params: &BybitFeeRateParams,
+        token: &CancellationToken,
+    ) -> Result<BybitFeeRateResponse, BybitHttpError> {
+        let response: BybitFeeRateResponse = tokio::select! {
+            biased;
+            () = token.cancelled() => return Err(BybitHttpError::Canceled("Bybit fee lookup canceled".to_string())),
+            response = self.send_request(Method::GET, "/v5/account/fee-rate", Some(params), None, true) => response?,
+        };
+
+        let negative: AHashSet<_> = response
+            .result
+            .list
+            .iter()
+            .filter_map(|row| {
+                let key = if params.category == BybitProductType::Option {
+                    row.base_coin?
+                } else {
+                    row.symbol
+                };
+
+                (!key.is_empty()
+                    && row
+                        .maker_fee_rate
+                        .parse::<Decimal>()
+                        .is_ok_and(|rate| rate < Decimal::ZERO))
+                .then_some(key.as_str())
+            })
+            .collect();
+
+        let _session = self.cancellation_token.lock();
+
+        if token.is_cancelled() {
+            return Err(BybitHttpError::Canceled(
+                "Bybit fee lookup canceled".to_string(),
+            ));
+        }
+
+        let key = params.symbol.as_deref().or(params.base_coin.as_deref());
+        // The session lock serializes publication with resets and other fee requests.
+        let mut products = (**self.maker_rebates.load()).clone();
+        let rebates = Arc::make_mut(products.entry(params.category).or_default());
+        rebates.update(key, negative, response.time);
+        self.maker_rebates.store(products);
+
+        Ok(response)
     }
 
     /// Sets the margin mode for the account.
@@ -1354,14 +1576,8 @@ impl BybitRawHttpClient {
             .expect("Failed to build BybitSetMarginModeParams");
 
         let body = serde_json::to_vec(&params)?;
-        self.send_request::<_, ()>(
-            Method::POST,
-            "/v5/account/set-margin-mode",
-            None,
-            Some(body),
-            true,
-        )
-        .await
+        self.send_request::<_, ()>(Method::POST, BYBIT_SET_MARGIN_MODE, None, Some(body), true)
+            .await
     }
 
     /// Sets leverage for a symbol.
@@ -1673,7 +1889,7 @@ impl BybitRawHttpClient {
     ) -> Result<BybitWithdrawalRecordsResponse, BybitHttpError> {
         self.send_request(
             Method::GET,
-            "/v5/asset/withdraw/query-record",
+            BYBIT_WITHDRAWAL_RECORDS_ENDPOINT,
             Some(params),
             None,
             true,
@@ -1701,7 +1917,7 @@ impl BybitRawHttpClient {
 
             let next = cursor_walk
                 .advance(
-                    "/v5/asset/withdraw/query-record",
+                    BYBIT_WITHDRAWAL_RECORDS_ENDPOINT,
                     page.result.next_page_cursor.take(),
                 )
                 .map_err(|e| BybitHttpError::ValidationError(e.to_string()))?;
@@ -1837,12 +2053,26 @@ impl Debug for BybitHttpClient {
 }
 
 impl BybitHttpClient {
-    pub(crate) fn start_mm_detection(&self) {
-        self.inner.start_mm_detection();
+    pub(crate) fn initialize_fee_rates(
+        &self,
+        category: BybitProductType,
+    ) -> impl Future<Output = anyhow::Result<Vec<BybitFeeRate>>> + Send + 'static {
+        let inner = self.inner.clone();
+        let (token, _) = inner.fee_rate_session(category);
+
+        async move {
+            let params = BybitFeeRateParams {
+                category,
+                ..Default::default()
+            };
+
+            let response = inner.get_fee_rate_for_session(&params, &token).await?;
+            Ok(response.result.list)
+        }
     }
 
-    pub(crate) fn mm_level(&self) -> u8 {
-        self.inner.mm_level()
+    pub(crate) fn has_maker_rebate(&self, category: BybitProductType, symbol: &str) -> bool {
+        self.inner.has_maker_rebate(category, symbol)
     }
 
     /// Creates a new [`BybitHttpClient`] using the default Bybit HTTP URL.
@@ -1874,6 +2104,17 @@ impl BybitHttpClient {
             use_spot_position_reports: Arc::new(AtomicBool::new(false)),
             clock: get_atomic_clock_realtime(),
         })
+    }
+
+    pub(crate) fn redact_secret_origin(
+        mut self,
+        api_key: Option<&str>,
+        api_secret: Option<&str>,
+    ) -> Result<Self, BybitHttpError> {
+        Arc::get_mut(&mut self.inner)
+            .expect("HTTP client is not shared during construction")
+            .apply_diagnostic_redaction(api_key, api_secret)?;
+        Ok(self)
     }
 
     /// Creates a new [`BybitHttpClient`] configured with credentials.
@@ -1996,6 +2237,25 @@ impl BybitHttpClient {
         self.instruments_cache
             .insert(instrument.symbol().inner(), instrument);
         self.cache_initialized.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn cache_execution_instrument(&self, instrument: &InstrumentAny) {
+        let symbol = instrument.symbol().inner();
+        let should_update = |cache: &AHashMap<Ustr, InstrumentAny>| {
+            cache.get(&symbol).is_none_or(|current| {
+                current.ts_init() <= instrument.ts_init() && economics_differ(current, instrument)
+            })
+        };
+
+        if should_update(&self.instruments_cache.load()) {
+            self.instruments_cache.rcu(|cache| {
+                if should_update(cache) {
+                    cache.insert(symbol, instrument.clone());
+                }
+            });
+
+            self.cache_initialized.store(true, Ordering::Release);
+        }
     }
 
     /// Any existing instruments with the same symbols will be replaced.
@@ -3143,7 +3403,7 @@ impl BybitHttpClient {
         let mut query_params = BybitOrderHistoryParamsBuilder::default();
         query_params.category(product_type);
         query_params.symbol(bybit_symbol.raw_symbol().to_string());
-        query_params.limit(50u32);
+        query_params.limit(50_u32);
 
         let query_params = query_params.build().build_anyhow()?;
         let order_response: BybitOrderHistoryResponse = self
@@ -3602,6 +3862,33 @@ impl BybitHttpClient {
         symbol: Option<String>,
         base_coin: Option<Ustr>,
     ) -> anyhow::Result<Vec<InstrumentAny>> {
+        let instruments = self
+            .fetch_instruments(product_type, symbol, base_coin)
+            .await?;
+
+        self.instruments_cache.rcu(|cache| {
+            for instrument in &instruments {
+                let symbol = instrument.symbol().inner();
+                if cache
+                    .get(&symbol)
+                    .is_none_or(|previous| previous.ts_init() <= instrument.ts_init())
+                {
+                    cache.insert(symbol, instrument.clone());
+                }
+            }
+        });
+
+        self.cache_initialized.store(true, Ordering::Release);
+
+        Ok(instruments)
+    }
+
+    pub(crate) async fn fetch_instruments(
+        &self,
+        product_type: BybitProductType,
+        symbol: Option<String>,
+        base_coin: Option<Ustr>,
+    ) -> anyhow::Result<Vec<InstrumentAny>> {
         let ts_init = self.generate_ts_init();
 
         let instruments = match product_type {
@@ -3667,8 +3954,6 @@ impl BybitHttpClient {
             }
         };
 
-        self.cache_instruments(&instruments);
-
         Ok(instruments)
     }
 
@@ -3682,6 +3967,18 @@ impl BybitHttpClient {
     ///
     /// Returns an error if the request fails or parsing fails.
     pub async fn request_instruments_with_statuses(
+        &self,
+        product_type: BybitProductType,
+    ) -> anyhow::Result<(
+        Vec<InstrumentAny>,
+        AHashMap<InstrumentId, MarketStatusAction>,
+    )> {
+        let (instruments, statuses) = self.fetch_instruments_with_statuses(product_type).await?;
+        self.cache_instruments(&instruments);
+        Ok((instruments, statuses))
+    }
+
+    pub(crate) async fn fetch_instruments_with_statuses(
         &self,
         product_type: BybitProductType,
     ) -> anyhow::Result<(
@@ -3777,8 +4074,6 @@ impl BybitHttpClient {
                 .await?
             }
         };
-
-        self.cache_instruments(&instruments);
 
         Ok((instruments, statuses))
     }
@@ -3893,14 +4188,24 @@ impl BybitHttpClient {
         }
 
         let params = params_builder.build().build_anyhow()?;
-        let response = self.inner.get_recent_trades(&params).await?;
-
-        let mut trades = Vec::new();
-
-        for trade in response.result.list {
-            if let Ok(trade_tick) = parse_trade_tick(&trade, &instrument, None) {
-                trades.push(trade_tick);
+        let response = match self.inner.get_recent_trades(&params).await {
+            Ok(response) => response,
+            Err(e @ BybitHttpError::JsonError(_)) => {
+                return Err(BybitRecentTradeParseError::Payload(e).into());
             }
+            Err(e) => return Err(e.into()),
+        };
+
+        let mut trades = Vec::with_capacity(response.result.list.len());
+        for trade in response.result.list {
+            let trade_tick = parse_trade_tick(&trade, &instrument, None).map_err(|source| {
+                BybitRecentTradeParseError::Row {
+                    exec_id: trade.exec_id.clone(),
+                    source,
+                }
+            })?;
+
+            trades.push(trade_tick);
         }
 
         Ok(trades)
@@ -4127,7 +4432,7 @@ impl BybitHttpClient {
         //   Collected: [[T=2000..2999], [T=1000..1999]]
         //   After reverse + flatten: [T=1000..1999, T=2000..2999] ✓ chronological
         let mut pages: Vec<Vec<Bar>> = Vec::new();
-        let mut total_bars = 0usize;
+        let mut total_bars = 0_usize;
         let mut current_end = end.map(|dt| dt.as_millisecond());
         let mut page_count = 0;
 
@@ -4138,8 +4443,7 @@ impl BybitHttpClient {
             params_builder.category(product_type);
             params_builder.symbol(bybit_symbol.raw_symbol().to_string());
             params_builder.interval(interval);
-            params_builder.limit(1000u32); // Limit for data size per page (maximum for the Bybit API)
-
+            params_builder.limit(1000_u32); // Limit for data size per page (maximum for the Bybit API)
             if let Some(start_val) = start_ms {
                 params_builder.start(start_val);
             }
@@ -4356,6 +4660,7 @@ impl BybitHttpClient {
                 start.map(|ts| ts.as_millisecond()),
                 end.map(|ts| ts.as_millisecond()),
             ),
+            false,
         )
         .await?
         .into_reports()
@@ -4373,9 +4678,8 @@ impl BybitHttpClient {
         limit: Option<u32>,
         load_ids: Option<&[InstrumentId]>,
         history_window: (Option<i64>, Option<i64>),
+        retain_order_identities: bool,
     ) -> anyhow::Result<ReportRead<OrderStatusReport>> {
-        let (history_start, history_end) = history_window;
-
         if let Some(instrument_id) = instrument_id {
             anyhow::ensure!(
                 instrument_in_scope(instrument_id, load_ids),
@@ -4534,7 +4838,7 @@ impl BybitHttpClient {
 
                     loop {
                         let remaining = if let Some(limit) = remaining_limit {
-                            (limit as usize).saturating_sub(open_orders.len())
+                            (limit as usize).saturating_sub(seen_open_ids.len())
                         } else {
                             usize::MAX
                         };
@@ -4578,8 +4882,7 @@ impl BybitHttpClient {
                             .await?;
 
                         for order in open_response.result.list {
-                            if !seen_open_ids.contains(&order.order_id) {
-                                seen_open_ids.insert(order.order_id);
+                            if seen_open_ids.insert(order.order_id) || retain_order_identities {
                                 open_orders.push(order);
                             }
                         }
@@ -4594,7 +4897,7 @@ impl BybitHttpClient {
                 }
 
                 let seen_order_ids: AHashSet<Ustr> = seen_open_ids;
-                let total_open_orders = open_orders.len();
+                let total_open_orders = seen_order_ids.len();
 
                 all_orders.extend(open_orders);
 
@@ -4660,9 +4963,10 @@ impl BybitHttpClient {
 
                         // Open orders might appear in both realtime and history
                         for order in history_response.result.list {
-                            if !seen_order_ids.contains(&order.order_id) {
+                            let seen = seen_order_ids.contains(&order.order_id);
+                            if !seen || retain_order_identities {
                                 all_orders.push(order);
-                                total_history_orders += 1;
+                                total_history_orders += usize::from(!seen);
                             }
                         }
 
@@ -4684,19 +4988,41 @@ impl BybitHttpClient {
             all_collected_orders.extend(orders_for_coin);
         }
 
+        self.parse_reconciliation_orders(
+            all_collected_orders,
+            account_id,
+            product_type,
+            instrument_id,
+            load_ids,
+            history_window,
+            retain_order_identities,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn parse_reconciliation_orders(
+        &self,
+        orders: Vec<BybitOrder>,
+        account_id: AccountId,
+        product_type: BybitProductType,
+        instrument_id: Option<InstrumentId>,
+        load_ids: Option<&[InstrumentId]>,
+        history_window: (Option<i64>, Option<i64>),
+        retain_order_identities: bool,
+    ) -> anyhow::Result<ReportRead<OrderStatusReport>> {
         let ts_init = self.generate_ts_init();
         let mut read = ReportRead::new();
+        let mut reported = AHashSet::new();
 
-        for order in all_collected_orders {
+        for order in orders {
             anyhow::ensure!(!order.symbol.is_empty(), "order symbol is empty");
             let symbol = Symbol::from_ustr_unchecked(make_bybit_symbol(order.symbol, product_type));
             let id = InstrumentId::new(symbol, *BYBIT_VENUE);
+            let in_scope = instrument_id.is_none_or(|requested| requested == id)
+                && instrument_in_scope(id, load_ids);
 
-            if instrument_id.is_some_and(|requested| requested != id)
-                || !instrument_in_scope(id, load_ids)
-            {
+            if !in_scope {
                 log::debug!("Skipping out-of-scope order report for {id}");
-                continue;
             }
 
             let historical = matches!(
@@ -4708,24 +5034,62 @@ impl BybitHttpClient {
                     | BybitOrderStatus::Deactivated
             );
 
-            if historical && !millis_in_window(&order.updated_time, history_start, history_end)? {
+            let supplemental = !in_scope || reported.contains(&order.order_id);
+            if historical && !order_updated_in_window(&order, history_window, supplemental)? {
                 continue;
             }
 
-            let instrument = match self.instrument_from_cache(&symbol) {
-                Ok(instrument) => instrument,
-                Err(_) if historical => {
-                    read.record_historical_miss(id);
-                    continue;
-                }
-                Err(e) => return Err(e),
+            if retain_order_identities {
+                read.observe_order(
+                    order.order_id.as_str(),
+                    account_id,
+                    Some(id),
+                    Some(order.order_link_id.as_str()),
+                    order.side.into(),
+                );
+            }
+
+            if supplemental {
+                continue;
+            }
+
+            let Some(report) = self.parse_reconciliation_order(
+                &order, id, account_id, ts_init, historical, &mut read,
+            )?
+            else {
+                continue;
             };
 
-            let report = parse_order_status_report(&order, &instrument, account_id, ts_init)?;
             read.reports.push(report);
+
+            if retain_order_identities {
+                reported.insert(order.order_id);
+            }
         }
 
         Ok(read)
+    }
+
+    fn parse_reconciliation_order(
+        &self,
+        order: &BybitOrder,
+        instrument_id: InstrumentId,
+        account_id: AccountId,
+        ts_init: UnixNanos,
+        historical: bool,
+        read: &mut ReportRead<OrderStatusReport>,
+    ) -> anyhow::Result<Option<OrderStatusReport>> {
+        let instrument = match self.instrument_from_cache(&instrument_id.symbol) {
+            Ok(instrument) => instrument,
+            Err(_) if historical => {
+                read.record_historical_miss(instrument_id);
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+
+        let report = parse_order_status_report(order, &instrument, account_id, ts_init)?;
+        Ok(Some(report))
     }
 
     /// Fetches execution history (fills) for the account and returns a list of [`FillReport`]s.
@@ -4756,10 +5120,12 @@ impl BybitHttpClient {
             account_id,
             product_type,
             instrument_id,
+            None,
             start,
             end,
             limit,
             None,
+            false,
         )
         .await?
         .into_reports()
@@ -4771,10 +5137,12 @@ impl BybitHttpClient {
         account_id: AccountId,
         product_type: BybitProductType,
         instrument_id: Option<InstrumentId>,
+        venue_order_id: Option<VenueOrderId>,
         start: Option<i64>,
         end: Option<i64>,
         limit: Option<u32>,
         load_ids: Option<&[InstrumentId]>,
+        allow_incomplete_history: bool,
     ) -> anyhow::Result<ReportRead<FillReport>> {
         if let Some(instrument_id) = instrument_id {
             anyhow::ensure!(
@@ -4791,40 +5159,248 @@ impl BybitHttpClient {
             None
         };
 
-        // Fetch all executions with pagination
-        let mut all_executions = Vec::new();
-        let mut cursor: Option<String> = None;
+        let base_coins = match (product_type, symbol.as_ref(), venue_order_id, load_ids) {
+            (BybitProductType::Option, None, None, Some(ids)) if !ids.is_empty() => {
+                Self::option_fill_base_coins(ids)
+                    .into_iter()
+                    .map(Some)
+                    .collect()
+            }
+            _ => vec![None],
+        };
+
+        let allow_incomplete_history =
+            allow_incomplete_history && base_coins.first().is_some_and(Option::is_some);
+
+        let params = BybitTradeHistoryParams {
+            category: product_type,
+            symbol,
+            order_id: venue_order_id.map(|id| id.to_string()),
+            start_time: start,
+            end_time: end,
+            ..Default::default()
+        };
+
+        let partial_scope = load_ids.filter(|_| allow_incomplete_history);
+        let history = self
+            .request_execution_history(account_id, params, &base_coins, limit, partial_scope)
+            .await?;
+
+        self.parse_reconciliation_fills(
+            account_id,
+            product_type,
+            instrument_id,
+            venue_order_id,
+            (start, end),
+            load_ids,
+            allow_incomplete_history,
+            history,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn parse_reconciliation_fills(
+        &self,
+        account_id: AccountId,
+        product_type: BybitProductType,
+        instrument_id: Option<InstrumentId>,
+        venue_order_id: Option<VenueOrderId>,
+        window: (Option<i64>, Option<i64>),
+        load_ids: Option<&[InstrumentId]>,
+        allow_incomplete_history: bool,
+        history: ReportRead<BybitExecution>,
+    ) -> anyhow::Result<ReportRead<FillReport>> {
+        let mut read = ReportRead {
+            reports: Vec::new(),
+            historical_incomplete: history.historical_incomplete,
+            order_identities: history.order_identities,
+        };
+
+        let ts_init = self.generate_ts_init();
+
+        for execution in history.reports {
+            if execution.symbol.is_empty() {
+                anyhow::ensure!(allow_incomplete_history, "execution symbol is empty");
+
+                if execution_outside_window(&execution.exec_time, window, true)? {
+                    continue;
+                }
+
+                parse_fill_commission(&execution)?;
+                read.observe_order(
+                    execution.order_id.as_str(),
+                    account_id,
+                    None,
+                    Some(execution.order_link_id.as_str()),
+                    execution.side.into(),
+                );
+
+                log::warn!("Option fill history contains an execution without a symbol");
+                read.historical_incomplete = true;
+                continue;
+            }
+
+            anyhow::ensure!(
+                venue_order_id.is_none_or(|id| id.as_str() == execution.order_id.as_str()),
+                "execution does not match requested order",
+            );
+            let symbol =
+                Symbol::from_ustr_unchecked(make_bybit_symbol(execution.symbol, product_type));
+            let id = InstrumentId::new(symbol, *BYBIT_VENUE);
+            let in_scope = instrument_id.is_none_or(|requested| requested == id)
+                && instrument_in_scope(id, load_ids);
+
+            if !in_scope {
+                log::debug!("Skipping out-of-scope fill report for {id}");
+            }
+
+            self.record_execution_fill(
+                &execution,
+                account_id,
+                id,
+                window,
+                ts_init,
+                in_scope,
+                allow_incomplete_history,
+                &mut read,
+            )?;
+        }
+
+        Ok(read)
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn record_execution_fill(
+        &self,
+        execution: &BybitExecution,
+        account_id: AccountId,
+        instrument_id: InstrumentId,
+        window: (Option<i64>, Option<i64>),
+        ts_init: UnixNanos,
+        in_scope: bool,
+        allow_incomplete_history: bool,
+        read: &mut ReportRead<FillReport>,
+    ) -> anyhow::Result<()> {
+        if (!in_scope && !allow_incomplete_history)
+            || execution_outside_window(&execution.exec_time, window, allow_incomplete_history)?
+        {
+            return Ok(());
+        }
+
+        if allow_incomplete_history {
+            read.observe_order(
+                execution.order_id.as_str(),
+                account_id,
+                Some(instrument_id),
+                Some(execution.order_link_id.as_str()),
+                execution.side.into(),
+            );
+        }
+
+        if !in_scope {
+            return Ok(());
+        }
+
+        let Ok(instrument) = self.instrument_from_cache(&instrument_id.symbol) else {
+            if allow_incomplete_history {
+                parse_fill_commission(execution)?;
+            }
+
+            read.record_historical_miss(instrument_id);
+            return Ok(());
+        };
+
+        match parse_fill_report(execution, account_id, &instrument, ts_init) {
+            Ok(report) => read.reports.push(report),
+            Err(e) if allow_incomplete_history && !e.is::<BybitFillCommissionError>() => {
+                log::warn!("Invalid option fill report for {instrument_id}: {e:#}");
+                read.historical_incomplete = true;
+            }
+            Err(e) => return Err(e),
+        }
+
+        Ok(())
+    }
+
+    fn option_fill_base_coins(ids: &[InstrumentId]) -> BTreeSet<&str> {
+        ids.iter()
+            .filter(|id| {
+                id.venue == *BYBIT_VENUE
+                    && BybitProductType::from_suffix(id.symbol.as_str())
+                        == Some(BybitProductType::Option)
+            })
+            .filter_map(|id| id.symbol.as_str().split_once('-').map(|(base, _)| base))
+            .collect()
+    }
+
+    async fn request_execution_history(
+        &self,
+        account_id: AccountId,
+        params: BybitTradeHistoryParams,
+        base_coins: &[Option<&str>],
+        limit: Option<u32>,
+        partial_scope: Option<&[InstrumentId]>,
+    ) -> anyhow::Result<ReportRead<BybitExecution>> {
+        let mut read = ReportRead::new();
+
+        for base_coin in base_coins {
+            let params = BybitTradeHistoryParams {
+                base_coin: base_coin.map(str::to_owned),
+                ..params.clone()
+            };
+
+            if let Err(e) = self
+                .request_execution_pages(account_id, params, limit, partial_scope, &mut read)
+                .await
+            {
+                if partial_scope.is_none()
+                    || !matches!(
+                        e.downcast_ref::<BybitHttpError>(),
+                        Some(
+                            BybitHttpError::BybitError { .. }
+                                | BybitHttpError::JsonError(_)
+                                | BybitHttpError::NetworkError(_)
+                                | BybitHttpError::UnexpectedStatus { .. }
+                        )
+                    )
+                {
+                    return Err(e);
+                }
+
+                log::warn!("Option fill history for {base_coin:?} is incomplete: {e:#}");
+                read.historical_incomplete = true;
+            }
+        }
+
+        Ok(read)
+    }
+
+    async fn request_execution_pages(
+        &self,
+        account_id: AccountId,
+        mut params: BybitTradeHistoryParams,
+        limit: Option<u32>,
+        partial_scope: Option<&[InstrumentId]>,
+        read: &mut ReportRead<BybitExecution>,
+    ) -> anyhow::Result<()> {
         let mut cursor_walk = CursorWalk::default();
 
         loop {
-            // Calculate how many more executions we can request
-            let remaining = limit.map_or(usize::MAX, |limit| {
-                (limit as usize).saturating_sub(all_executions.len())
+            let remaining = limit.map_or(100, |limit| {
+                (limit as usize).saturating_sub(read.reports.len()).min(100)
             });
 
-            // If we've reached the limit, stop
             if remaining == 0 {
                 break;
             }
 
-            // Size the page request to respect caller's limit (max 100 per Bybit API)
-            let page_limit = std::cmp::min(remaining, 100);
+            params.limit = Some(remaining as u32);
 
-            let params = BybitTradeHistoryParams {
-                category: product_type,
-                symbol: symbol.clone(),
-                base_coin: None,
-                order_id: None,
-                order_link_id: None,
-                start_time: start,
-                end_time: end,
-                exec_type: None,
-                limit: Some(page_limit as u32),
-                cursor: cursor.clone(),
-            };
+            let result = self
+                .read_execution_page(account_id, &params, partial_scope, read)
+                .await?;
 
-            let response = self.inner.get_trade_history(&params).await?;
-            for execution in response.result.list {
+            for execution in result.list {
                 if execution.exec_type == BybitExecType::Funding {
                     log::debug!(
                         "Skipping funding execution: symbol={}, order_id={}, exec_id={}",
@@ -4835,45 +5411,66 @@ impl BybitHttpClient {
                     continue;
                 }
 
-                all_executions.push(execution);
+                read.reports.push(execution);
             }
 
-            cursor = cursor_walk.advance(BYBIT_EXECUTION_LIST, response.result.next_page_cursor)?;
-            if cursor.is_none() {
+            params.cursor = match cursor_walk.advance(BYBIT_EXECUTION_LIST, result.next_page_cursor)
+            {
+                Ok(cursor) => cursor,
+                Err(e) if partial_scope.is_some() => {
+                    log::warn!("Option fill history pagination is incomplete: {e:#}");
+                    read.historical_incomplete = true;
+                    break;
+                }
+                Err(e) => return Err(e),
+            };
+
+            if params.cursor.is_none() {
                 break;
             }
         }
 
-        let ts_init = self.generate_ts_init();
-        let mut read = ReportRead::new();
+        Ok(())
+    }
 
-        for execution in all_executions {
-            anyhow::ensure!(!execution.symbol.is_empty(), "execution symbol is empty");
-            let symbol =
-                Symbol::from_ustr_unchecked(make_bybit_symbol(execution.symbol, product_type));
-            let id = InstrumentId::new(symbol, *BYBIT_VENUE);
+    async fn read_execution_page(
+        &self,
+        account_id: AccountId,
+        params: &BybitTradeHistoryParams,
+        partial_scope: Option<&[InstrumentId]>,
+        read: &mut ReportRead<BybitExecution>,
+    ) -> anyhow::Result<BybitCursorList<BybitExecution>> {
+        let Some(scope) = partial_scope else {
+            return Ok(self.inner.get_trade_history(params).await?.result);
+        };
 
-            if instrument_id.is_some_and(|requested| requested != id)
-                || !instrument_in_scope(id, load_ids)
-            {
-                log::debug!("Skipping out-of-scope fill report for {id}");
-                continue;
+        let response: BybitCursorListResponse<serde_json::Value> = self
+            .inner
+            .send_request(Method::GET, BYBIT_EXECUTION_LIST, Some(params), None, true)
+            .await?;
+        let mut list = Vec::with_capacity(response.result.list.len());
+        for row in response.result.list {
+            match BybitExecution::deserialize(&row) {
+                Ok(execution) => list.push(execution),
+                Err(e) if option_execution_in_window(&row, params) => {
+                    let instrument = observe_option_execution(&row, account_id, read);
+                    if instrument.is_none_or(|id| scope.contains(&id)) {
+                        let fee = execution_commission_field(&row, "execFee")?;
+                        let currency = execution_commission_field(&row, "feeCurrency")?;
+                        parse_execution_commission(fee, currency)?;
+                        log::warn!("Invalid option execution history row: {e}");
+                        read.historical_incomplete = true;
+                    }
+                }
+                Err(_) => {}
             }
-
-            if !millis_in_window(&execution.exec_time, start, end)? {
-                continue;
-            }
-
-            let Ok(instrument) = self.instrument_from_cache(&symbol) else {
-                read.record_historical_miss(id);
-                continue;
-            };
-
-            let report = parse_fill_report(&execution, account_id, &instrument, ts_init)?;
-            read.reports.push(report);
         }
 
-        Ok(read)
+        Ok(BybitCursorList {
+            list,
+            next_page_cursor: response.result.next_page_cursor,
+            category: response.result.category,
+        })
     }
 
     /// Fetches position information for the account and returns a list of [`PositionStatusReport`]s.
@@ -5086,6 +5683,18 @@ fn instrument_or_warn(
         .ok()
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum BybitRecentTradeParseError {
+    #[error("failed to parse Bybit recent trades")]
+    Payload(#[source] BybitHttpError),
+    #[error("failed to parse Bybit recent trade '{exec_id}'")]
+    Row {
+        exec_id: String,
+        #[source]
+        source: anyhow::Error,
+    },
+}
+
 fn perp_status(status: MarketStatusAction, is_scheduled_perp: bool) -> MarketStatusAction {
     // A perp with a non-zero delivery time is scheduled for delisting
     if status == MarketStatusAction::Trading && is_scheduled_perp {
@@ -5093,6 +5702,85 @@ fn perp_status(status: MarketStatusAction, is_scheduled_perp: bool) -> MarketSta
     } else {
         status
     }
+}
+
+fn order_updated_in_window(
+    order: &BybitOrder,
+    (start, end): (Option<i64>, Option<i64>),
+    supplemental: bool,
+) -> anyhow::Result<bool> {
+    match millis_in_window(&order.updated_time, start, end) {
+        Err(_) if supplemental => Ok(true),
+        result => result,
+    }
+}
+
+fn option_execution_in_window(row: &serde_json::Value, params: &BybitTradeHistoryParams) -> bool {
+    row["execType"].as_str() != Some("Funding")
+        && !row["execTime"].as_str().is_some_and(|time| {
+            matches!(
+                execution_outside_window(time, (params.start_time, params.end_time), true),
+                Ok(true)
+            )
+        })
+}
+
+fn observe_option_execution(
+    row: &serde_json::Value,
+    account_id: AccountId,
+    read: &mut ReportRead<BybitExecution>,
+) -> Option<InstrumentId> {
+    let instrument_id = row["symbol"]
+        .as_str()
+        .filter(|symbol| !symbol.is_empty())
+        .map(|symbol| {
+            let symbol =
+                Symbol::from_ustr_unchecked(make_bybit_symbol(symbol, BybitProductType::Option));
+            InstrumentId::new(symbol, *BYBIT_VENUE)
+        });
+
+    if let Some(order_id) = row["orderId"].as_str() {
+        let side = match row["side"].as_str() {
+            Some("Buy") => Some(OrderSide::Buy),
+            Some("Sell") => Some(OrderSide::Sell),
+            _ => None,
+        };
+
+        read.observe_order(
+            order_id,
+            account_id,
+            instrument_id,
+            row["orderLinkId"].as_str(),
+            side,
+        );
+    }
+
+    instrument_id
+}
+
+fn execution_outside_window(
+    time: &str,
+    (start, end): (Option<i64>, Option<i64>),
+    allow_incomplete_history: bool,
+) -> anyhow::Result<bool> {
+    match millis_in_window(time, start, end) {
+        Ok(false) => {
+            Ok(!allow_incomplete_history
+                || parse_millis_timestamp(time, "execution.execTime").is_ok())
+        }
+        Err(e) if !allow_incomplete_history => Err(e),
+        _ => Ok(false),
+    }
+}
+
+fn execution_commission_field<'a>(
+    row: &'a serde_json::Value,
+    field: &str,
+) -> anyhow::Result<&'a str> {
+    row.get(field)
+        .with_context(|| format!("missing field `{field}`"))?
+        .as_str()
+        .with_context(|| format!("invalid field `{field}`"))
 }
 
 #[cfg(test)]
@@ -5107,9 +5795,53 @@ mod tests {
 
     use super::*;
 
+    #[rstest]
+    fn test_fee_cache_merges_out_of_order_category_and_filtered_responses() {
+        let btc = "BTCUSDT";
+        let eth = "ETHUSDT";
+        let sol = "SOLUSDT";
+        let mut rates = MakerRebates::default();
+        rates.update(Some("BTCUSDT"), AHashSet::from_iter([btc]), Some(12));
+        rates.update(Some("ETHUSDT"), AHashSet::default(), Some(13));
+        rates.update(None, AHashSet::from_iter([eth, sol]), Some(10));
+        assert_eq!(rates.symbols, AHashSet::from_iter([btc, sol]));
+
+        rates.update(Some("BTCUSDT"), AHashSet::default(), Some(11));
+        rates.update(Some("SOLUSDT"), AHashSet::default(), Some(9));
+        rates.update(None, AHashSet::default(), Some(8));
+        assert_eq!(rates.symbols, AHashSet::from_iter([btc, sol]));
+
+        rates.update(None, AHashSet::from_iter([eth]), Some(14));
+        assert_eq!(rates.symbols, AHashSet::from_iter([eth]));
+    }
+
+    #[tokio::test]
+    async fn test_queued_fee_lookup_uses_scheduling_session() {
+        let client = BybitHttpClient::new(
+            Some("http://127.0.0.1:1".to_string()),
+            1,
+            0,
+            1,
+            1,
+            5_000,
+            None,
+        )
+        .unwrap();
+        let request = client.initialize_fee_rates(BybitProductType::Linear);
+        client.cancel_all_requests();
+        client.reset_cancellation_token();
+
+        let error = request.await.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(BybitHttpError::Canceled(_))
+        ));
+        assert!(!client.inner.cancellation_token().is_cancelled());
+    }
+
     #[tokio::test]
     async fn test_authenticated_client_rejects_redirects() {
-        let client = BybitRawHttpClient::build_http_client(3, None).unwrap();
+        let client = BybitRawHttpClient::build_http_client(3, None, false).unwrap();
         assert_http_redirect_rejected(|url| async move {
             client
                 .get(url, None, None, Some(3), None)
@@ -5148,6 +5880,98 @@ mod tests {
 
         let client = client.unwrap();
         assert!(client.credential().is_some());
+    }
+
+    #[rstest]
+    fn test_debug_preserves_public_origin_and_redacts_secret_host() {
+        let public = BybitRawHttpClient::new(
+            Some(
+                "http://user:http-secret@127.0.0.1:9/path-secret?token=query-secret#frag-secret"
+                    .to_string(),
+            ),
+            1,
+            0,
+            1,
+            1,
+            5_000,
+            None,
+        )
+        .unwrap();
+        let secret = BybitRawHttpClient::with_credentials(
+            "AbCdEfGh12345678".to_string(),
+            "secret-value".to_string(),
+            Some("https://AbCdEfGh12345678.example.com/path-secret".to_string()),
+            1,
+            0,
+            1,
+            1,
+            5_000,
+            None,
+        )
+        .unwrap();
+
+        let public_debug = format!("{public:?}");
+        let secret_debug = format!("{secret:?}");
+
+        assert!(public_debug.contains("base_url: \"http://127.0.0.1:9\""));
+        assert!(secret_debug.contains("base_url: \"<redacted>\""));
+        assert!(!public.redact_url);
+        assert!(secret.redact_url);
+
+        let mut partial = BybitRawHttpClient::new(
+            Some("https://secret99.example.com/v5".to_string()),
+            1,
+            0,
+            1,
+            1,
+            5_000,
+            None,
+        )
+        .unwrap();
+        partial
+            .apply_diagnostic_redaction(Some("secret99"), None)
+            .unwrap();
+        let partial_debug = format!("{partial:?}");
+        assert!(partial_debug.contains("base_url: \"<redacted>\""));
+        assert!(!partial_debug.contains("secret99"), "{partial_debug}");
+        assert!(partial.redact_url);
+
+        for hidden in [
+            "http-secret",
+            "path-secret",
+            "query-secret",
+            "frag-secret",
+            "AbCdEfGh12345678",
+            "secret-value",
+        ] {
+            assert!(!public_debug.contains(hidden), "{hidden} in {public_debug}");
+            assert!(!secret_debug.contains(hidden), "{hidden} in {secret_debug}");
+        }
+    }
+
+    #[tokio::test]
+    async fn credential_bearing_url_failure_omits_userinfo_path_query_and_fragment() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+
+        let url =
+            format!("http://user:http-secret@{addr}/path-secret?token=query-secret#frag-secret");
+        let client = BybitHttpClient::new(Some(url), 1, 0, 1, 1, 5_000, None).unwrap();
+
+        let error = client.get_server_time().await.unwrap_err();
+        server.abort();
+
+        let rendered = format!("{error} {error:?}");
+        assert!(rendered.contains(&format!("http://{addr}")), "{rendered}");
+
+        for hidden in ["http-secret", "path-secret", "query-secret", "frag-secret"] {
+            assert!(!rendered.contains(hidden), "{hidden} in {rendered}");
+        }
     }
 
     #[rstest]

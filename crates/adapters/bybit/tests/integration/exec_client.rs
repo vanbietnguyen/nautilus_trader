@@ -23,10 +23,11 @@ use std::{
     collections::VecDeque,
     net::SocketAddr,
     rc::Rc,
-    sync::{LazyLock, atomic::Ordering},
+    sync::{Arc, LazyLock, atomic::Ordering},
     time::Duration,
 };
 
+use axum::http::StatusCode;
 use nautilus_common::{
     cache::Cache,
     clients::ExecutionClient,
@@ -68,7 +69,7 @@ use nautilus_model::{
     reports::FillReport,
     types::{AccountBalance, Currency, Money, Price, Quantity},
 };
-use nautilus_network::http::HttpClient;
+use nautilus_network::{http::HttpClient, websocket::TransportBackend};
 use rstest::rstest;
 use rust_decimal_macros::dec;
 use serde_json::{Value, json};
@@ -699,15 +700,7 @@ async fn test_exec_client_connect_disconnect(
     );
     drop(subs);
 
-    if use_ws_execution_fast {
-        wait_until_async(
-            || async { state.fee_rate_requests.load(Ordering::Relaxed) == 1 },
-            Duration::from_secs(5),
-        )
-        .await;
-    } else {
-        assert_eq!(state.fee_rate_requests.load(Ordering::Relaxed), 0);
-    }
+    assert_eq!(state.fee_rate_requests.load(Ordering::Relaxed), 1);
 
     client.disconnect().await.unwrap();
     assert!(!client.is_connected());
@@ -716,6 +709,204 @@ async fn test_exec_client_connect_disconnect(
             .iter()
             .all(|endpoint| registry.handle(*BYBIT_CLIENT_ID, *endpoint).is_none())
     );
+}
+
+#[rstest]
+#[case::venue_error(false)]
+#[case::timeout(true)]
+#[tokio::test]
+async fn test_connect_awaits_concurrent_fee_requests_and_tolerates_category_failure(
+    #[case] stall_spot: bool,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let mut config = create_test_exec_config(addr);
+    config.product_types = vec![BybitProductType::Spot, BybitProductType::Linear];
+    let (mut client, _rx, cache) = create_test_execution_client_with_config(config);
+    add_test_account_to_cache(&cache, AccountId::from("BYBIT-001"));
+
+    let http = client.http_client.clone();
+    let spot_gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *state.spot_fee_rate_gate.lock().await = Some(spot_gate.clone());
+    let mut fees = load_test_data("http_get_fee_rate.json");
+    fees["result"]["list"][0]["makerFeeRate"] = json!("-0.0001");
+    let denied = json!({"retCode":10005, "retMsg":"Permission denied", "result":{}});
+    state.fee_rate_responses.lock().await.extend([
+        (
+            "spot".to_string(),
+            if stall_spot { fees.clone() } else { denied },
+        ),
+        ("linear".to_string(), fees),
+    ]);
+
+    {
+        let mut connect = std::pin::pin!(client.connect());
+        tokio::select! {
+            result = &mut connect => panic!("Connection completed while spot fee request was pending: {result:?}"),
+            () = wait_until_async(
+                || async {
+                    state.fee_rate_requests.load(Ordering::Relaxed) == 2
+                        && http.has_maker_rebate(BybitProductType::Linear, "BTCUSDT")
+                },
+                Duration::from_secs(5),
+            ) => {}
+        }
+
+        if stall_spot {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(5)).await;
+            tokio::time::resume();
+        } else {
+            spot_gate.add_permits(1);
+        }
+
+        tokio::time::timeout(Duration::from_secs(3), connect)
+            .await
+            .expect("fee lookup held startup past its deadline")
+            .unwrap();
+    }
+
+    assert!(client.is_connected());
+    assert!(
+        client
+            .http_client
+            .has_maker_rebate(BybitProductType::Linear, "BTCUSDT")
+    );
+    assert!(
+        !client
+            .http_client
+            .has_maker_rebate(BybitProductType::Spot, "BTCUSDT")
+    );
+
+    if stall_spot {
+        spot_gate.add_permits(1);
+        wait_until_async(
+            || async { http.has_maker_rebate(BybitProductType::Spot, "BTCUSDT") },
+            Duration::from_secs(3),
+        )
+        .await;
+    }
+
+    assert_eq!(state.fee_rate_requests.load(Ordering::Relaxed), 2);
+    client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_fast_connect_rejects_missing_fees_while_sibling_lookup_is_pending() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let mut config = create_test_exec_config(addr);
+    config.product_types = vec![BybitProductType::Spot, BybitProductType::Linear];
+    config.use_ws_execution_fast = true;
+    let (mut client, _rx, cache) = create_test_execution_client_with_config(config);
+    add_test_account_to_cache(&cache, AccountId::from("BYBIT-001"));
+    *state.spot_fee_rate_gate.lock().await = Some(Arc::new(tokio::sync::Semaphore::new(0)));
+    state.fee_rate_responses.lock().await.insert(
+        "linear".to_string(),
+        json!({"retCode":10005, "retMsg":"Permission denied", "result":{}}),
+    );
+
+    let error = tokio::time::timeout(Duration::from_secs(3), client.connect())
+        .await
+        .expect("failed fast fee lookup waited for stalled spot response")
+        .unwrap_err();
+
+    assert!(
+        error
+            .to_string()
+            .starts_with("failed to request Linear execution fee rates: "),
+        "{error}"
+    );
+    assert!(!client.is_connected());
+}
+
+#[rstest]
+#[case::stop(ExecutionClient::stop)]
+#[case::reset(ExecutionClient::reset)]
+#[case::dispose(ExecutionClient::dispose)]
+#[tokio::test]
+async fn test_exec_client_shutdown_after_direct_connect(
+    #[case] shutdown: fn(&mut BybitExecutionClient) -> anyhow::Result<()>,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (mut client, _rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("BYBIT-001"));
+    client.connect().await.unwrap();
+
+    shutdown(&mut client).unwrap();
+    shutdown(&mut client).unwrap();
+
+    assert!(!client.is_connected());
+    assert!(!client.pending_tasks.is_open());
+    assert!(!client.session_tasks.is_open());
+    assert!(!client.ws_private.is_active());
+    assert!(!client.ws_trade.is_active());
+    client.disconnect().await.unwrap();
+    wait_until_async(
+        || async { *state.ws_connection_count.lock().await == 0 },
+        Duration::from_secs(2),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_exec_client_restart_reloads_instruments() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let mut config = create_test_exec_config(addr);
+    config.product_types = vec![BybitProductType::Spot, BybitProductType::Linear];
+    let (mut client, mut rx, cache) = create_test_execution_client_with_config(config);
+    add_test_account_to_cache(&cache, AccountId::from("BYBIT-001"));
+    state.instruments_empty.store(true, Ordering::Relaxed);
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    assert!(client.http_client.instruments_cache.is_empty());
+
+    client.stop().unwrap();
+    client.disconnect().await.unwrap();
+    state.instruments_empty.store(false, Ordering::Relaxed);
+    let execution = load_test_data("ws_account_execution.json");
+    *state.subscription_execution.lock().await = Some(execution);
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let fill = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let ExecutionEvent::Report(ExecutionReport::Fill(fill)) = rx.recv().await.unwrap() {
+                break fill;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let instruments = client.http_client.instruments_cache.load();
+    let mut symbols: Vec<_> = instruments.keys().map(Ustr::as_str).collect();
+    symbols.sort_unstable();
+    assert_eq!(
+        state
+            .private_connections_at_instrument_request
+            .lock()
+            .await
+            .as_slice(),
+        [0, 0, 1, 1]
+    );
+    assert_eq!(
+        fill.instrument_id,
+        InstrumentId::from("BTCUSDT-LINEAR.BYBIT")
+    );
+    assert_eq!(
+        fill.trade_id,
+        TradeId::from("0ab1bdf7-4219-438b-b30a-32ec863018f7")
+    );
+    assert_eq!(
+        symbols,
+        [
+            "BTCUSDT-LINEAR",
+            "BTCUSDT-SPOT",
+            "ETHUSDT-LINEAR",
+            "ETHUSDT-SPOT",
+            "SOLUSDT-LINEAR"
+        ]
+    );
+    client.disconnect().await.unwrap();
 }
 
 #[rstest]
@@ -968,69 +1159,278 @@ async fn test_exec_client_connect_applies_position_mode_for_derivative_symbols()
 }
 
 #[rstest]
+#[case::regular(BybitMarginMode::RegularMargin)]
+#[case::isolated(BybitMarginMode::IsolatedMargin)]
 #[tokio::test]
-async fn test_exec_client_connect_applies_leverage_and_margin_mode() {
+async fn test_exec_client_connect_applies_leverage_and_margin_mode(#[case] mode: BybitMarginMode) {
     let (addr, state) = start_test_server().await.unwrap();
-    let trader_id = TraderId::from("TESTER-001");
-    let account_id = AccountId::from("BYBIT-001");
-    let client_id = *BYBIT_CLIENT_ID;
-
-    let cache = Rc::new(RefCell::new(Cache::default()));
-    add_test_account_to_cache(&cache, account_id);
-
-    let core = ExecutionClientCore::new(
-        trader_id,
-        client_id,
-        *BYBIT_VENUE,
-        OmsType::Netting,
-        account_id,
-        AccountType::Margin,
-        None,
-        cache,
-    );
-
-    let mut leverages = std::collections::HashMap::new();
-    leverages.insert("ETHUSDT-LINEAR".to_string(), 5);
+    let mut account_info = load_test_data("http_get_account_info.json");
+    account_info["result"]["marginMode"] = json!(mode);
+    *state.account_info_response.lock().await = Some((StatusCode::OK, account_info));
 
     let mut config = create_test_exec_config(addr);
-    config.futures_leverages = Some(leverages);
-    config.margin_mode = Some(BybitMarginMode::RegularMargin);
-
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-    set_exec_event_sender(tx);
-
-    let mut client = BybitExecutionClient::new(core, config).unwrap();
+    config.futures_leverages = Some([("ETHUSDT-LINEAR".to_owned(), 5)].into());
+    config.margin_mode = Some(mode);
+    let (mut client, _rx, cache) = create_test_execution_client_with_config(config);
+    add_test_account_to_cache(&cache, AccountId::from("BYBIT-001"));
 
     client.connect().await.unwrap();
 
-    wait_until_async(
-        || async {
-            !state.set_leverage_requests.lock().await.is_empty()
-                && !state.set_margin_mode_requests.lock().await.is_empty()
-        },
-        Duration::from_secs(10),
-    )
-    .await;
+    assert_eq!(
+        *state.account_configuration_requests.lock().await,
+        ["set-margin-mode", "account-info", "set-leverage"],
+    );
+    assert_eq!(
+        *state.set_leverage_requests.lock().await,
+        [json!({
+            "category": "linear",
+            "symbol": "ETHUSDT",
+            "buyLeverage": "5",
+            "sellLeverage": "5",
+        })],
+    );
+    assert_eq!(
+        *state.set_margin_mode_requests.lock().await,
+        [json!({"setMarginMode": mode})],
+    );
 
-    let leverage_reqs = state.set_leverage_requests.lock().await;
-    assert_eq!(leverage_reqs.len(), 1);
-    assert_eq!(
-        leverage_reqs[0].get("symbol").and_then(|v| v.as_str()),
-        Some("ETHUSDT"),
-    );
-    assert_eq!(
-        leverage_reqs[0].get("buyLeverage").and_then(|v| v.as_str()),
-        Some("5"),
-    );
-    drop(leverage_reqs);
+    client.disconnect().await.unwrap();
+}
 
-    let margin_reqs = state.set_margin_mode_requests.lock().await;
-    assert_eq!(margin_reqs.len(), 1);
+#[rstest]
+#[case::switched(
+    BybitMarginMode::IsolatedMargin,
+    StatusCode::OK,
+    json!({"retCode": 0, "retMsg": "Request accepted", "result": {"reasons": []}}),
+    None,
+    Some((log::Level::Info, "Effective Bybit account margin mode: ISOLATED_MARGIN")),
+)]
+#[case::unchanged(
+    BybitMarginMode::RegularMargin,
+    StatusCode::OK,
+    json!({"retCode": 0, "retMsg": "Request accepted", "result": {"reasons": []}}),
+    None,
+    Some((log::Level::Info, "Effective Bybit account margin mode: REGULAR_MARGIN")),
+)]
+#[case::low_equity(
+    BybitMarginMode::PortfolioMargin,
+    StatusCode::OK,
+    json!({
+        "retCode": 3_400_045,
+        "retMsg": "Set margin mode failed",
+        "result": {"reasons": [{
+            "reasonCode": "3400000",
+            "reasonMsg": "Equity needs to be equal to or greater than 1000 USDC",
+        }]},
+    }),
+    Some("Bybit error 3400045: Set margin mode failed; 3400000: Equity needs to be equal to or greater than 1000 USDC"),
+    Some((log::Level::Error, "Bybit rejected the account margin mode request with code 3400045; 3400000: Equity needs to be equal to or greater than 1000 USDC")),
+)]
+#[case::open_option_order(
+    BybitMarginMode::IsolatedMargin,
+    StatusCode::OK,
+    json!({
+        "retCode": 110_073,
+        "retMsg": "Set margin mode failed",
+        "result": {"reasons": [
+            {"reasonCode": "3400111", "reasonMsg": "Your account currently has negative equity."},
+            {"reasonCode": "3400129", "reasonMsg": "You currently have open Options positions or orders."},
+        ]},
+    }),
+    Some("Bybit error 110073: Set margin mode failed; 3400111: Your account currently has negative equity.; 3400129: You currently have open Options positions or orders."),
+    Some((log::Level::Error, "Bybit rejected the account margin mode request with code 110073; 3400111: Your account currently has negative equity.; 3400129: You currently have open Options positions or orders.")),
+)]
+#[case::unrelated_error(
+    BybitMarginMode::RegularMargin,
+    StatusCode::OK,
+    json!({"retCode": 110_025, "retMsg": "Position mode has not been modified", "result": null}),
+    Some("Bybit error 110025: Position mode has not been modified"),
+    Some((log::Level::Error, "Bybit rejected the account margin mode request with code 110025")),
+)]
+#[case::unauthorized(
+    BybitMarginMode::RegularMargin,
+    StatusCode::UNAUTHORIZED,
+    json!({"retCode": 10_003, "retMsg": "Invalid API key", "result": {}}),
+    Some("Bybit error 10003: Invalid API key"),
+    Some((log::Level::Error, "Bybit rejected the account margin mode request with code 10003")),
+)]
+#[case::bad_gateway(
+    BybitMarginMode::RegularMargin,
+    StatusCode::BAD_GATEWAY,
+    json!({"retCode": 0, "retMsg": "OK", "result": {}}),
+    Some("failed to set margin mode"),
+    None,
+)]
+#[tokio::test]
+async fn test_exec_client_connect_margin_mode_response(
+    #[case] mode: BybitMarginMode,
+    #[case] status: StatusCode,
+    #[case] response: Value,
+    #[case] expected_error: Option<&str>,
+    #[case] expected_log: Option<(log::Level, &str)>,
+) {
+    let _capture = client_logging::capture_logs().await;
+    let (addr, state) = start_test_server().await.unwrap();
+    *state.set_margin_mode_response.lock().await = Some((status, response));
+    let mut account_info = load_test_data("http_get_account_info.json");
+    account_info["result"]["marginMode"] = json!(mode);
+    *state.account_info_response.lock().await = Some((StatusCode::OK, account_info));
+
+    let mut config = create_test_exec_config(addr);
+    config.margin_mode = Some(mode);
+
+    let (mut client, _rx, cache) = create_test_execution_client_with_config(config);
+    add_test_account_to_cache(&cache, AccountId::from("BYBIT-001"));
+
+    let connect = client.connect().await;
+
     assert_eq!(
-        margin_reqs[0].get("setMarginMode").and_then(|v| v.as_str()),
-        Some("REGULAR_MARGIN"),
+        connect.err().map(|e| e.to_string()).as_deref(),
+        expected_error,
     );
-    drop(margin_reqs);
+    assert_eq!(client.is_connected(), expected_error.is_none());
+    assert_eq!(
+        *state.set_margin_mode_requests.lock().await,
+        vec![json!({"setMarginMode": mode})],
+    );
+
+    let expected_requests: &[_] = if expected_error.is_some() {
+        &["set-margin-mode"]
+    } else {
+        &["set-margin-mode", "account-info"]
+    };
+
+    assert_eq!(
+        state.account_configuration_requests.lock().await.as_slice(),
+        expected_requests,
+    );
+
+    let margin_logs: Vec<_> = client_logging::messages()
+        .into_iter()
+        .filter(|(_, message)| {
+            message.starts_with("Effective Bybit account margin mode")
+                || message.starts_with("Bybit rejected the account margin mode request")
+        })
+        .collect();
+
+    assert_eq!(
+        margin_logs,
+        expected_log
+            .map(|(level, message)| (level, message.to_owned()))
+            .as_slice(),
+    );
+
+    if expected_error.is_some() {
+        assert!(!client.ws_private.is_active());
+        assert!(!client.ws_trade.is_active());
+        assert_eq!(state.wallet_balance_requests.load(Ordering::Relaxed), 0);
+    }
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::account_default(None, &["account-info"])]
+#[case::configured(Some(BybitMarginMode::PortfolioMargin), &["set-margin-mode", "account-info"])]
+#[tokio::test]
+async fn test_exec_client_connect_portfolio_margin_skips_leverage(
+    #[case] margin_mode: Option<BybitMarginMode>,
+    #[case] expected_requests: &[&str],
+) {
+    let _capture = client_logging::capture_logs().await;
+    let (addr, state) = start_test_server().await.unwrap();
+    let mut account_info = load_test_data("http_get_account_info.json");
+    account_info["result"]["marginMode"] = json!("PORTFOLIO_MARGIN");
+    *state.account_info_response.lock().await = Some((StatusCode::OK, account_info));
+
+    let mut config = create_test_exec_config(addr);
+    config.margin_mode = margin_mode;
+    config.futures_leverages = Some([("ETHUSDT-LINEAR".to_owned(), 5)].into());
+    let (mut client, _rx, cache) = create_test_execution_client_with_config(config);
+    add_test_account_to_cache(&cache, AccountId::from("BYBIT-001"));
+
+    client.connect().await.unwrap();
+
+    assert!(client.is_connected());
+    assert_eq!(
+        state.account_configuration_requests.lock().await.as_slice(),
+        expected_requests,
+    );
+
+    let logs: Vec<_> = client_logging::messages()
+        .into_iter()
+        .filter(|(_, message)| {
+            message.starts_with("Effective Bybit account margin mode")
+                || message.starts_with("Skipping Bybit futures_leverages")
+        })
+        .collect();
+
+    assert_eq!(
+        logs,
+        [
+            (
+                log::Level::Info,
+                "Effective Bybit account margin mode: PORTFOLIO_MARGIN".to_owned()
+            ),
+            (
+                log::Level::Warn,
+                "Skipping Bybit futures_leverages in PORTFOLIO_MARGIN mode".to_owned()
+            ),
+        ],
+    );
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::mismatch(
+    Some(BybitMarginMode::IsolatedMargin),
+    None,
+    &["set-margin-mode", "account-info"],
+    "Bybit account margin mode REGULAR_MARGIN differs from configured mode ISOLATED_MARGIN",
+)]
+#[case::unavailable(
+    None,
+    Some((StatusCode::BAD_GATEWAY, json!({"retCode": 0, "retMsg": "OK", "result": {}}))),
+    &["account-info"],
+    "failed to read Bybit account margin mode",
+)]
+#[tokio::test]
+async fn test_exec_client_connect_margin_mode_readback_failure(
+    #[case] margin_mode: Option<BybitMarginMode>,
+    #[case] account_info_response: Option<(StatusCode, Value)>,
+    #[case] expected_requests: &[&str],
+    #[case] expected_error: &str,
+) {
+    let _capture = client_logging::capture_logs().await;
+    let (addr, state) = start_test_server().await.unwrap();
+    *state.account_info_response.lock().await = account_info_response;
+
+    let mut config = create_test_exec_config(addr);
+    config.max_retries = 0;
+    config.margin_mode = margin_mode;
+    config.futures_leverages = Some([("ETHUSDT-LINEAR".to_owned(), 5)].into());
+    config.position_mode =
+        Some([("ETHUSDT-LINEAR".to_owned(), BybitPositionMode::BothSides)].into());
+    let (mut client, _rx, cache) = create_test_execution_client_with_config(config);
+    add_test_account_to_cache(&cache, AccountId::from("BYBIT-001"));
+
+    let error = client.connect().await.unwrap_err();
+
+    assert_eq!(error.to_string(), expected_error);
+    assert!(!client.is_connected());
+    assert!(!client.ws_private.is_active());
+    assert!(!client.ws_trade.is_active());
+    assert_eq!(state.wallet_balance_requests.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        state.account_configuration_requests.lock().await.as_slice(),
+        expected_requests,
+    );
+    assert!(
+        client_logging::messages()
+            .iter()
+            .any(|(level, message)| *level == log::Level::Error && message == expected_error),
+    );
 
     client.disconnect().await.unwrap();
 }
@@ -1078,7 +1478,7 @@ async fn test_exec_client_demo_mode_skips_trade_ws() {
         futures_leverages: None,
         position_mode: None,
         margin_mode: None,
-        transport_backend: Default::default(),
+        transport_backend: TransportBackend::default(),
         ..Default::default()
     };
 
@@ -1768,6 +2168,104 @@ async fn test_query_account_unknown_action_refreshes_account_state() {
     client.disconnect().await.unwrap();
 }
 
+#[tokio::test]
+async fn test_submit_order_list_correlates_rejection_in_split_rebate_batch() {
+    use nautilus_common::messages::execution::SubmitOrderList;
+    use nautilus_model::orders::OrderList;
+
+    let (addr, state) = start_test_server().await.unwrap();
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    let mut fees = load_test_data("http_get_fee_rate.json");
+    fees["result"]["list"][0]["makerFeeRate"] = json!("-0.0001");
+    state
+        .fee_rate_responses
+        .lock()
+        .await
+        .insert("linear".to_string(), fees);
+    state.create_batch_results.lock().await.extend([
+        json!([{"code":0,"msg":"OK"}]),
+        json!([{"code":0,"msg":"OK"},{"code":110_017,"msg":"Reduce-only rule not satisfied"}]),
+    ]);
+    add_test_account_to_cache(&cache, AccountId::from("BYBIT-001"));
+    client.connect().await.unwrap();
+    client.start().unwrap();
+    let instrument = InstrumentId::from("BTCUSDT-LINEAR.BYBIT");
+    let ids = ["limit", "market-first", "market-rejected"].map(ClientOrderId::from);
+    let strategy = StrategyId::from("S-001");
+    let mut inits = Vec::new();
+
+    for (id, order_type) in
+        ids.into_iter()
+            .zip([OrderType::Limit, OrderType::Market, OrderType::Market])
+    {
+        let mut builder = OrderTestBuilder::new(order_type);
+        builder
+            .instrument_id(instrument)
+            .client_order_id(id)
+            .strategy_id(strategy)
+            .quantity(Quantity::from("0.01"))
+            .side(OrderSide::Buy);
+
+        if order_type == OrderType::Limit {
+            builder.price(Price::from("50000"));
+        }
+
+        let order = builder.build();
+        inits.push(order.init_event().clone());
+        cache
+            .borrow_mut()
+            .add_order(order, None, Some(*BYBIT_CLIENT_ID), false)
+            .unwrap();
+    }
+
+    let list = OrderList::new(
+        OrderListId::from("split-fees"),
+        instrument,
+        strategy,
+        ids.to_vec(),
+        UnixNanos::default(),
+    );
+
+    client
+        .submit_order_list(SubmitOrderList::new(
+            TraderId::from("TESTER-001"),
+            Some(*BYBIT_CLIENT_ID),
+            strategy,
+            list,
+            inits,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+        ))
+        .unwrap();
+
+    let rejection = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let ExecutionEvent::Order(OrderEventAny::Rejected(event)) = rx.recv().await.unwrap()
+            {
+                break event;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(rejection.client_order_id, ids[2]);
+    assert_eq!(rejection.reason.as_str(), "Reduce-only rule not satisfied");
+    let payloads = state.trade_order_payloads.lock().await;
+    assert_eq!(payloads.len(), 2);
+    assert!(payloads[0]["header"].get("Referer").is_none());
+    assert_eq!(payloads[1]["header"]["Referer"], "Qy000878");
+    drop(payloads);
+    assert!(client.dispatch_state.order_identities.contains_key(&ids[0]));
+    assert!(client.dispatch_state.order_identities.contains_key(&ids[1]));
+    assert!(!client.dispatch_state.order_identities.contains_key(&ids[2]));
+    client.disconnect().await.unwrap();
+}
+
 #[rstest]
 #[tokio::test]
 async fn test_exec_client_submit_order_list_demo() {
@@ -1816,7 +2314,7 @@ async fn test_exec_client_submit_order_list_demo() {
         futures_leverages: None,
         position_mode: None,
         margin_mode: None,
-        transport_backend: Default::default(),
+        transport_backend: TransportBackend::default(),
         ..Default::default()
     };
 
@@ -2237,6 +2735,7 @@ async fn test_exec_client_demo_cancel_filled_confirmation_emits_no_event() {
 
 #[rstest]
 #[tokio::test]
+#[allow(clippy::unreadable_literal, reason = "Bybit error codes")]
 async fn test_exec_client_demo_batch_cancel_failure_preserves_owning_strategies() {
     let (addr, state) = start_test_server().await.unwrap();
     let (mut client, mut rx, cache) = create_test_demo_execution_client(addr);
@@ -2757,6 +3256,7 @@ async fn test_exec_client_batch_modify_orders_payload(#[values(true, false)] dem
 
 #[rstest]
 #[tokio::test]
+#[allow(clippy::unreadable_literal, reason = "Bybit error codes")]
 async fn test_exec_client_batch_modify_venue_rejection_uses_amend_correlation() {
     let (addr, state) = start_test_server().await.unwrap();
     let (mut client, mut rx, cache) = create_test_execution_client(addr);
@@ -3393,7 +3893,7 @@ async fn test_exec_client_submit_order_list_denies_all_on_invalid_leg() {
         futures_leverages: None,
         position_mode: None,
         margin_mode: None,
-        transport_backend: Default::default(),
+        transport_backend: TransportBackend::default(),
         ..Default::default()
     };
 

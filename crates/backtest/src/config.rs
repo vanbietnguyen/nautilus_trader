@@ -71,7 +71,7 @@ pub(crate) const MAX_BACKTEST_CHUNK_SIZE: usize = 1_000_000;
     clippy::struct_excessive_bools,
     reason = "config fields mirror the existing Rust and Python backtest engine surfaces"
 )]
-#[derive(Debug, Clone, bon::Builder)]
+#[derive(Clone, Debug, bon::Builder)]
 pub struct BacktestEngineConfig {
     /// The kernel environment context.
     #[builder(default = Environment::Backtest)]
@@ -110,9 +110,6 @@ pub struct BacktestEngineConfig {
     /// The delay after stopping the node to await residual events before final shutdown.
     #[builder(default = Duration::from_secs(10))]
     pub delay_post_stop: Duration,
-    /// The timeout to await pending tasks cancellation during shutdown.
-    #[builder(default = Duration::from_secs(5))]
-    pub timeout_shutdown: Duration,
     /// The cache configuration.
     ///
     /// [`crate::engine::BacktestEngine`] always overrides
@@ -168,7 +165,9 @@ impl NautilusKernelConfig for BacktestEngineConfig {
     }
 
     fn logging(&self) -> LoggerConfig {
-        self.logging.clone()
+        let mut logging = self.logging.clone();
+        logging.bypass_logging |= self.bypass_logging;
+        logging
     }
 
     fn instance_id(&self) -> Option<UUID4> {
@@ -193,10 +192,6 @@ impl NautilusKernelConfig for BacktestEngineConfig {
 
     fn delay_post_stop(&self) -> Duration {
         self.delay_post_stop
-    }
-
-    fn timeout_shutdown(&self) -> Duration {
-        self.timeout_shutdown
     }
 
     fn cache(&self) -> Option<CacheConfig> {
@@ -359,6 +354,7 @@ pub struct SimulatedVenueConfig {
     #[builder(default = false)]
     pub liquidation_enabled: bool,
     /// The equity-to-maintenance-margin ratio at or below which liquidation triggers.
+    /// The comparison uses the ratio's shortest round-trip decimal representation.
     #[builder(default = 1.0)]
     pub liquidation_trigger_ratio: f64,
     /// If open orders are canceled before liquidating positions.
@@ -444,7 +440,7 @@ impl SimulatedVenueConfig {
     clippy::struct_excessive_bools,
     reason = "venue config fields mirror the existing Rust and Python backtest surfaces"
 )]
-#[derive(Debug, Clone, bon::Builder)]
+#[derive(Clone, Debug, bon::Builder)]
 #[builder(finish_fn(name = build_inner, vis = ""))]
 pub struct BacktestVenueConfig {
     /// The name of the venue.
@@ -503,7 +499,7 @@ pub struct BacktestVenueConfig {
     /// If `OrderAccepted` events should be generated for market orders.
     #[builder(default)]
     use_market_order_acks: bool,
-    /// If order book liquidity consumption should be tracked per level.
+    /// If simulated fills should consume order book liquidity.
     #[builder(default)]
     liquidity_consumption: bool,
     /// If negative cash balances are allowed (borrowing).
@@ -544,6 +540,7 @@ pub struct BacktestVenueConfig {
     liquidation_enabled: bool,
     /// The ratio of equity to maintenance margin at which liquidation is triggered.
     /// A value of 1.0 means liquidation triggers when equity <= `maintenance_margin`.
+    /// The comparison uses the ratio's shortest round-trip decimal representation.
     #[builder(default = 1.0)]
     liquidation_trigger_ratio: f64,
     /// If open orders should be canceled before closing positions during liquidation.
@@ -926,7 +923,7 @@ pub(crate) struct BehavioralModels {
 }
 
 /// Represents the data configuration for one specific backtest run.
-#[derive(Debug, Clone, bon::Builder)]
+#[derive(Clone, Debug, bon::Builder)]
 #[builder(finish_fn(name = build_inner, vis = ""))]
 #[cfg_attr(
     feature = "python",
@@ -1194,7 +1191,7 @@ impl BacktestDataConfig {
 
 /// Represents the configuration for one specific backtest run.
 /// This includes a backtest engine with its actors and strategies, with the external inputs of venues and data.
-#[derive(Debug, Clone, bon::Builder)]
+#[derive(Clone, Debug, bon::Builder)]
 #[builder(finish_fn(name = build_inner, vis = ""))]
 #[cfg_attr(
     feature = "python",
@@ -1346,6 +1343,29 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    #[case(false, false, false)]
+    #[case(false, true, true)]
+    #[case(true, false, true)]
+    #[case(true, true, true)]
+    fn test_engine_logging_bypass(
+        #[case] engine_bypass: bool,
+        #[case] logger_bypass: bool,
+        #[case] expected_bypass: bool,
+    ) {
+        let logging = LoggerConfig {
+            bypass_logging: logger_bypass,
+            ..Default::default()
+        };
+
+        let config = BacktestEngineConfig::builder()
+            .bypass_logging(engine_bypass)
+            .logging(logging)
+            .build();
+
+        assert_eq!(config.logging().bypass_logging, expected_bypass);
+    }
 
     macro_rules! minimal_builder {
         () => {
@@ -1730,8 +1750,8 @@ mod tests {
     fn test_inverted_time_range_rejected() {
         let result = data_builder!(NautilusDataType::QuoteTick, "/tmp/catalog".to_string())
             .instrument_id(InstrumentId::from("ETH/USDT.BINANCE"))
-            .start_time(UnixNanos::from(5_000_000_000u64))
-            .end_time(UnixNanos::from(1_000_000_000u64))
+            .start_time(UnixNanos::from(5_000_000_000_u64))
+            .end_time(UnixNanos::from(1_000_000_000_u64))
             .build();
         assert!(matches!(result, Err(ConfigError::Range { field, .. }) if field == "start_time"));
     }
@@ -1740,8 +1760,8 @@ mod tests {
     fn test_equal_time_range_accepted() {
         let result = data_builder!(NautilusDataType::QuoteTick, "/tmp/catalog".to_string())
             .instrument_id(InstrumentId::from("ETH/USDT.BINANCE"))
-            .start_time(UnixNanos::from(1_000_000_000u64))
-            .end_time(UnixNanos::from(1_000_000_000u64))
+            .start_time(UnixNanos::from(1_000_000_000_u64))
+            .end_time(UnixNanos::from(1_000_000_000_u64))
             .build();
         assert!(result.is_ok());
     }
@@ -1771,8 +1791,8 @@ mod tests {
     #[rstest]
     fn test_data_config_multiple_violations_collected() {
         let result = data_builder!(NautilusDataType::QuoteTick, String::new())
-            .start_time(UnixNanos::from(5_000_000_000u64))
-            .end_time(UnixNanos::from(1_000_000_000u64))
+            .start_time(UnixNanos::from(5_000_000_000_u64))
+            .end_time(UnixNanos::from(1_000_000_000_u64))
             .build();
         let ConfigError::Multiple { errors } = result.unwrap_err() else {
             panic!("expected ConfigError::Multiple");
@@ -1980,8 +2000,8 @@ mod tests {
         let result = BacktestRunConfig::builder()
             .venues(vec![minimal_venue()])
             .data(vec![])
-            .start(UnixNanos::from(5_000_000_000u64))
-            .end(UnixNanos::from(1_000_000_000u64))
+            .start(UnixNanos::from(5_000_000_000_u64))
+            .end(UnixNanos::from(1_000_000_000_u64))
             .build();
         assert!(matches!(result, Err(ConfigError::Range { field, .. }) if field == "start"));
     }
@@ -1991,8 +2011,8 @@ mod tests {
         let result = BacktestRunConfig::builder()
             .venues(vec![minimal_venue()])
             .data(vec![])
-            .start(UnixNanos::from(1_000_000_000u64))
-            .end(UnixNanos::from(1_000_000_000u64))
+            .start(UnixNanos::from(1_000_000_000_u64))
+            .end(UnixNanos::from(1_000_000_000_u64))
             .build();
         assert!(result.is_ok());
     }
@@ -2048,8 +2068,8 @@ mod tests {
         let result = BacktestRunConfig::builder()
             .venues(vec![])
             .data(vec![])
-            .start(UnixNanos::from(5_000_000_000u64))
-            .end(UnixNanos::from(1_000_000_000u64))
+            .start(UnixNanos::from(5_000_000_000_u64))
+            .end(UnixNanos::from(1_000_000_000_u64))
             .build();
         let ConfigError::Multiple { errors } = result.unwrap_err() else {
             panic!("expected ConfigError::Multiple");

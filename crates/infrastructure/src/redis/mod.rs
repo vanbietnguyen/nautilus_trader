@@ -37,6 +37,8 @@ const REDIS_XTRIM: &str = "XTRIM";
 const REDIS_MINID: &str = "MINID";
 const REDIS_FLUSHDB: &str = "FLUSHDB";
 
+const ORDER_ACTIVATIONS: &str = "order_activations";
+
 /// Extracts the index key from a full Redis key.
 ///
 /// Handles keys with `instance_id` prefix by finding the `:index:` pattern.
@@ -53,10 +55,19 @@ pub(crate) fn get_index_key(key: &str) -> anyhow::Result<&str> {
     anyhow::bail!("Invalid index key format: {key}")
 }
 
+/// Cancels a worker when its owner (including an in-flight close) is dropped.
+struct OwnedTask(tokio::task::JoinHandle<()>);
+
+impl Drop for OwnedTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Waits for the task of `handle` until `deadline`, then aborts it and waits for its abort, so the
 /// task has ended when this returns. Returns whether it was aborted.
 async fn await_handle(
-    handle: Option<tokio::task::JoinHandle<()>>,
+    handle: Option<OwnedTask>,
     task_name: &str,
     deadline: tokio::time::Instant,
 ) -> bool {
@@ -65,7 +76,7 @@ async fn await_handle(
     };
     log_task_awaiting(task_name);
 
-    match tokio::time::timeout_at(deadline, &mut handle).await {
+    match tokio::time::timeout_at(deadline, &mut handle.0).await {
         Ok(result) => {
             if let Err(e) = result {
                 log::error!("Error awaiting task '{task_name}': {e:?}");
@@ -74,10 +85,10 @@ async fn await_handle(
         }
         Err(_) => {
             log::warn!("Task '{task_name}' still running at the close's deadline, aborting it");
-            handle.abort();
+            handle.0.abort();
 
             // An aborted task ends at its next await
-            if let Err(e) = handle.await
+            if let Err(e) = (&mut handle.0).await
                 && !e.is_cancelled()
             {
                 log::error!("Error awaiting task '{task_name}': {e:?}");

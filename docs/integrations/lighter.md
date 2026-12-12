@@ -17,7 +17,7 @@ Reusing or predicting that nonce can expose your API private key and put your fu
 :::
 
 For L2 signing benchmarks and the official Go SDK comparison, see
-[`crates/adapters/lighter/benches/BENCHMARKS.md`](../../crates/adapters/lighter/benches/BENCHMARKS.md).
+[`crates/adapters/lighter/benches/BENCHMARKS.md`](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/adapters/lighter/benches/BENCHMARKS.md).
 Compare benchmark deltas only on the same machine; absolute timings vary.
 
 ## Overview
@@ -137,7 +137,7 @@ The suffix separates spot and perpetual listings; outbound requests strip it and
 | Deployment | Environment | REST URL                              | WebSocket URL                              | L2 signing chain ID | Settlement | Default venue       |
 | ---------- | ----------- | ------------------------------------- | ------------------------------------------ | ------------------- | ---------- | ------------------- |
 | Lighter    | Mainnet     | `https://mainnet.zklighter.elliot.ai` | `wss://mainnet.zklighter.elliot.ai/stream` | 304                 | USDC       | `LIGHTER`           |
-| Lighter    | Testnet     | `https://testnet.zklighter.elliot.ai` | `wss://testnet.zklighter.elliot.ai/stream` | 300                 | USDC       | `LIGHTER`           |
+| Lighter    | Testnet     | `https://api.testnet.lighter.xyz`     | `wss://api.testnet.lighter.xyz/stream`     | 300                 | USDC       | `LIGHTER`           |
 | Robinhood  | Mainnet     | `https://api.rh.lighter.xyz`          | `wss://api.rh.lighter.xyz/stream`          | 466324              | USDG       | `LIGHTER_ROBINHOOD` |
 | Robinhood  | Testnet     | `https://api.rh-testnet.lighter.xyz`  | `wss://api.rh-testnet.lighter.xyz/stream`  | 300                 | USDG       | `LIGHTER_ROBINHOOD` |
 
@@ -433,7 +433,8 @@ flags and output format.
 ### Order identification
 
 Lighter uses a numeric venue order index and caller-supplied `client_order_index`. The adapter derives a
-31-bit index from Nautilus `ClientOrderId`, probing forward on collision.
+positive 31-bit index from Nautilus `ClientOrderId` and probes forward on collision. Lighter reserves zero for
+orders without a client index.
 
 **Live queries**: use the venue order ID for active and terminal history. Before that ID is known,
 the derived client index can query only active orders. Assigning the caller's client order ID requires
@@ -515,14 +516,17 @@ and Nautilus numeric codes differ.
 - OCO siblings use `reduce_only` and share the same side and quantity. The pair contains one stop-loss
   (`STOP_MARKET` or `STOP_LIMIT`) and one take-profit (`MARKET_IF_TOUCHED` or `LIMIT_IF_TOUCHED`).
 
-Venue expiries depend on the leg:
+| Group leg                             | Venue expiry                                       |
+| ------------------------------------- | -------------------------------------------------- |
+| `MARKET` parent or `IOC` limit parent | `0`                                                |
+| Other `LIMIT` parent                  | Same expiry as the children                        |
+| Conditional child or OCO sibling      | Shared nonzero expiry for all children or siblings |
 
-- Children share a nonzero expiry.
-- Market and IOC limit parents use zero expiry.
-- Other limit parents share the child expiry.
+Default 28-day expiries share one timestamp. `DAY` and native `GTD` legs keep their own deadlines.
+The adapter denies groups with different nonzero expiries, such as a `DAY` limit entry with
+`GTC` bracket exits.
 
-Default expiries use one timestamp. Explicit GTD expiries must match all other nonzero group expiries
-before dispatch.
+A `DAY` bracket's untriggered exits expire at UTC midnight, even if its position remains open.
 
 The wire shapes follow the [Go SDK validation](https://github.com/elliottech/lighter-go/blob/9d38261d1a4cc5c7211b383ba07a4d6e41604708/types/txtypes/create_grouped_orders.go).
 The adapter also requires reduce-only OTO children and matching requested quantities to preserve Nautilus exit semantics.
@@ -612,8 +616,9 @@ submission. Non-default modes require zero integrator fees, which the adapter us
 
 Robinhood Mainnet can still reject non-default modes with `21159` (nonzero fees), even with zero integrator
 fees. Use the default modes unless the venue permits the requested settings for the account.
-Rejections without a transaction hash can leave concurrent or batched submissions unresolved. Restart
-and reconcile venue state before managing affected orders again.
+A rejection that echoes the request ID rejects that request's orders. Rejections with neither a request
+ID nor a transaction hash can leave concurrent or batched submissions unresolved. Restart and reconcile
+venue state before managing affected orders again.
 
 **Reduction**: `reduce` nets overlapping quantities without a fill. Working-order quantities and
 reports show the remainder plus actual fills; price-only amendments preserve this quantity.
@@ -631,7 +636,7 @@ a resting order from the same account, price-only and combined price/quantity ch
 | Time in force  | Perpetuals | Spot | Notes                                                                         |
 | -------------- | ---------- | ---- | ----------------------------------------------------------------------------- |
 | `GTC`          | ✓          | ✓    | Limit-style uses `GoodTillTime`; market-style uses `IOC`.                     |
-| `DAY`          | ✓          | ✓    | Limit and conditional orders only; uses the 28-day fallback expiry.           |
+| `DAY`          | ✓          | ✓    | Limit and conditional orders only. Expiry is the next UTC midnight.           |
 | `GTD`          | ✓          | ✓    | Limit and conditional orders only; see [GTD policy](#gtd-policy).             |
 | `IOC`          | ✓          | ✓    | Plain `MARKET`/`LIMIT` use expiry `0`; conditional limit uses trigger expiry. |
 | `FOK`          | -          | -    | *Not supported by Lighter*.                                                   |
@@ -647,8 +652,14 @@ market-style `GoodTillTime`. Nautilus time-in-force support and expiry depend on
 - Conditional limit orders accept Nautilus `IOC`: the trigger rests with positive expiry, then
   the child executes as `ImmediateOrCancel`.
 
-Without explicit GTD expiry, limit-style `GTC`, `DAY`, and `GTD`, and conditional `GTC`, `DAY`, and
+Without an explicit GTD expiry, limit-style `GTC` and `GTD`, conditional `GTC`, and conditional
 limit-style `IOC` use now plus 28 days. Lighter rejected `-1` in these paths with `21711 invalid expiry`.
+
+The adapter sets the native `DAY` expiry even when `use_gtd = false`. It denies an order when less
+than five minutes and one second remain to its deadline at preparation or signing.
+Reports map `DAY` orders with venue `GoodTillTime` or `PostOnly` to `GTD` with `expire_time`.
+Reports with venue `ImmediateOrCancel` show `IOC` and omit `expire_time`, including for
+conditional market orders with a trigger expiry.
 
 #### GTD policy
 
@@ -680,9 +691,8 @@ Use `post_only` on limit-style orders. The adapter does not synthesize maker-onl
 The adapter maps Lighter's `canceled-post-only` status to `OrderCanceled` after acceptance or fills,
 otherwise to `OrderRejected` with `due_post_only=true`.
 
-Lighter Mainnet testing confirms `reduce_only=true` closes perpetual positions. Invalid reduce-only opens can
-be dropped without a venue order report. `ResolveLocally` reconciles them as `INFLIGHT_TIMEOUT` without a venue
-rejection reason; the default `RetainUnresolved` leaves them `SUBMITTED`.
+Lighter Mainnet testing confirms `reduce_only=true` closes perpetual positions. Lighter can drop invalid
+reduce-only opens without an order report. See [Outcome recovery](#outcome-recovery).
 
 ### Advanced order features
 
@@ -845,7 +855,9 @@ The local window permits 16 unconfirmed allocations per key, never out-of-order 
 Unsigned children wait for capacity or nonce recovery without being discarded. Shutdown stops dispatch
 and drops queued work.
 
-Batch responses correlate by request ID and signed transaction hash.
+Batch responses correlate by request ID and signed transaction hash. A single `sendTx` request ID
+carries its signed transaction hash, which correlates rejections: the venue echoes the request ID in
+them, but not the hash.
 
 Acknowledgement confirms transaction admission, not order acceptance, modification, or cancellation:
 
@@ -874,17 +886,23 @@ current WebSocket order shape matches. A `sendTx` or `sendTxBatch` acknowledgeme
 execution. Unresolved modifications use bounded REST transaction and order lookups starting two seconds
 after submission; see [outcome recovery](#outcome-recovery).
 
-While modification is pending:
+While an amend is pending, affected WebSocket order updates and fills wait for the amend outcome
+or terminal recovery. HTTP reports that could apply the amend or fills wait for those events to
+reach the cache.
 
-- Affected WebSocket order frames and fills wait for publication of `OrderUpdated`, `OrderModifyDenied`,
-  or `OrderModifyRejected`.
-- HTTP reports that could apply the amendment or fill wait for the cache to apply that event.
+| Request                                      | Behavior while modification is pending                     |
+| -------------------------------------------- | ---------------------------------------------------------- |
+| Single-order status lookup and `query_order` | Can return an unchanged working report as `PendingUpdate`. |
+| Bulk order reports and mass status           | Withhold the order and mark the result incomplete.         |
 
-| Request                            | Behavior while modification is pending                     |
-| ---------------------------------- | ---------------------------------------------------------- |
-| Single-order status lookup         | Can return an unchanged working report as `PendingUpdate`. |
-| Bulk order reports and mass status | Withhold the order and mark the result incomplete.         |
-| `query_order`                      | Emits no report.                                           |
+- **Amend outcome unknown.** After transaction retries end, a terminal row can release held events if
+  it matches the bound venue order and last confirmed terms, and real trades cover its reported fills.
+- **Amend confirmed or rejected.** The adapter publishes the outcome before fills. Once the cache applies
+  the outcome, reconciliation can supply missing trades. Even after retries end, the adapter denies new
+  amends and cancels on a confirmed terminal order and keeps tracking it until real trades cover its fills.
+
+For fully filled orders, targeted trade recovery applies venue quantity reductions before the closing
+fill. Orders with inferred fills follow the regular terminal reconciliation rules.
 
 Reports can lag by several seconds. Position reconciliation withholds affected instruments until their
 execution events reach the cache.
@@ -897,6 +915,9 @@ the effective quantity. The adapter then:
 1. Publishes the effective quantity.
 1. Releases real fills.
 1. Reconciles terminal status.
+
+For an unfilled child, the adapter can publish the terminal status from the venue order record alone.
+If an earlier order report or buffered update records fills, the adapter still queries trades.
 
 Resting children publish trigger events once their modification resolves.
 
@@ -913,9 +934,40 @@ During this delay:
 
 #### Outcome recovery
 
-Order updates and transaction lookups resolve create and cancel outcomes. REST recovery, including pending
-modifications, performs up to three lookups at two-second intervals while the pending action remains current.
-It validates transaction hash, type, account, API key, and original submission nonce.
+**Lighter requires the default `RetainUnresolved` policy for the whole node.** `LiveNode` rejects
+`ResolveLocally` at build time because a local timeout could close an order before Lighter recovers
+[fills held during an amend](#modification-confirmation).
+
+With `RetainUnresolved`, an amend or cancel timeout restores an accepted order's prior status so
+late fills and venue updates can apply. This follows the
+[adapter policy](../developer_guide/adapters.md#submission-recovery-policy) of keeping venue-specific
+recovery in the adapter.
+
+Order updates and transaction lookups resolve creates and cancels. REST recovery makes up to three
+lookups at two-second intervals while the command, including an amend, remains current. Each lookup
+checks the transaction hash, type, account, API key, and original submission nonce.
+
+[Unresolved submissions](../concepts/execution/reconciliation.md#submission-recovery) stay `SUBMITTED`
+after retries. If any remain at [shutdown](../concepts/live.md#submission-recovery-at-shutdown),
+`LiveNode` stops and returns an error listing their client order IDs.
+
+After an execution WebSocket reconnect, the adapter looks up `CreateOrder` transactions that received
+no `sendTx` response by their signed hashes. A confirmed failure emits `OrderRejected`. If an executed
+transaction's receipt identifies the order, the adapter emits `OrderAccepted` with the venue order ID.
+For post-only creates, the receipt supplies the venue order ID and the usual order updates determine
+acceptance. Grouped creates, subsequent order status, and fills recover through the usual execution paths.
+
+The adapter also rejects an unanswered create after reconnect when a transaction update or receipt
+confirms that a different order transaction executed with the same account, API key, and signed nonce.
+If every leg of a group is still unresolved, the adapter rejects the legs together.
+
+While the WebSocket stays connected, `query_order` checks the signed transaction hash of an unanswered
+market or IOC limit order without a venue order ID. It uses the receipt to find the exact terminal
+order and recover its outcome. If the terminal row or a fully filled order's trade history is still
+incomplete, the order stays in `SUBMITTED` for a later query.
+If an acknowledgement arrives after nonce recovery releases the transaction's nonce, the adapter
+uses its receipt probe to identify the order. If the probe exhausts its retries, later reports stay
+deferred until the venue order ID is known, for example from a private account update.
 
 Resolved or superseded cancels stop their probes, including requests waiting for REST quota.
 When a cancel transaction executes, recovery retries missing or nonterminal order status within the same three lookups.
@@ -945,9 +997,7 @@ own and receives no independent denial or rejection.
 Cancellation and expiry events wait until **real fills cover the venue's cumulative filled quantity**.
 Events with no missing fills publish immediately.
 
-**Recovery limits**:
-
-Recovery fetches the order's trades and skips fills already published:
+Recovery fetches the order's trades and skips fills already published.
 
 - **Normal operation**: starts two seconds after the event begins waiting, with at most three
   attempts and a two-second timeout per attempt. Interrupted requests count toward this limit.
@@ -956,10 +1006,11 @@ Recovery fetches the order's trades and skips fills already published:
   their remaining attempts for up to seven seconds. If those tasks do not stop, shutdown fails;
   events stay withheld until a later shutdown completes.
 
-While an event waits, reconciliation withholds its order and fill reports and its instrument's
-position report. When recovery exhausts its retries or shutdown deadline, the adapter logs the missing quantity
-and publishes the original terminal event **without creating fills**. Reconciliation must recover
-the missing quantity.
+For ordinary cancellations and expiries, reconciliation withholds order, fill, and instrument
+position reports during recovery. At the retry or shutdown limit, the adapter logs the missing
+quantity and publishes the terminal event without synthesizing fills. Reconciliation must recover
+the missing fills.
+[Terminal events held during an amend](#modification-confirmation) still require full trade coverage.
 
 Targeted and bulk status collection can return cancellation and expiry reports before real fills
 arrive, so native reconciliation can fetch companion fills. Other statuses, direct event publication,
@@ -1035,10 +1086,15 @@ indexes from merging unrelated lifecycles.
 
 #### Report completeness
 
-Bounded mass status uses one cutoff for inactive orders and fills. A complete result requires:
+Bounded mass status rounds the lookback start down to a whole second so that fills pair with Lighter's
+whole-second order updates. Orders, fills, and the reported `lookback_start` use this boundary, which
+can extend the window by less than one second. Separate inactive-order and fill queries keep the requested start and end,
+both inclusive.
+
+A complete result requires:
 
 - All required order, fill, and position sources to succeed.
-- Every historical fill to map to its order.
+- Every fill in the window to map to its order.
 
 Held events, unresolved modifications, or updates awaiting cache application make withheld order, fill,
 and position sources incomplete.
@@ -1281,6 +1337,9 @@ for bursts and other clients sharing the L1 address.
 For bounded Standard testing, 15 transaction requests and 5 REST calls/minute leave room for
 independent account checks.
 
+A `23000` response that echoes a `sendTx` or `sendTxBatch` request ID rejects the named request.
+A rejected submission rejects the new order. A rejected amendment or cancellation leaves the working
+order live and able to fill.
 Uncorrelated WebSocket `23000` responses log without rejecting an order or batch because they can concern
 non-transaction traffic. Reconcile pending outcomes; do not resend blindly.
 
@@ -1416,8 +1475,12 @@ Venue `shutdown` notices request immediate reconnect through the shared WebSocke
 notices are ignored. Normal subscription replay, [nonce recovery](#nonce-recovery), and
 [account stream readiness](#account-stream-readiness) apply.
 
-The old stream stops before its replacement is ready. Fresh snapshots and HTTP reconciliation recover the
-gap. Subsequent server closes, including `1012`, use the same reconnect path.
+The old stream stops before its replacement is ready. Fresh snapshots restore stream state.
+Set `open_check_interval_secs` to enable
+[periodic open-order checks](../concepts/execution/reconciliation.md#order-consistency-checks) and recover
+terminal order updates missed during the gap. In open-only mode, the checks skip missing orders whose
+last update falls outside `open_check_lookback_mins`, which defaults to 60 minutes. Subsequent server
+closes, including `1012`, use the same reconnect path.
 
 ### Private authentication
 
@@ -1427,18 +1490,23 @@ subscriptions start replaying.
 
 ### Nonce recovery
 
-Execution reconnect fetches a nonce baseline from `GET /api/v1/nextNonce`. Single submit, modify, and cancel
-commands cannot sign until refresh or its background retry installs the new connection's baseline.
-Batch commands wait for readiness, including those received during refresh.
+Automatic WebSocket reconnect and invalid-nonce recovery fetch a baseline from `GET /api/v1/nextNonce`.
+While the venue nonce overlaps an unanswered transaction, single commands that sign transactions are
+denied and batch commands wait. Recovery resumes when the venue nonce advances, a matching receipt
+confirms a failed create or account-wide cancellation, or the signed transaction expires. Expiry
+recovery waits for a clock margin before reading the venue nonce again. Keep the execution host clock
+synchronized.
 
 Within a session:
 
-- Venue confirmations advance the local nonce window.
-- Definitive rejections or pre-handoff failures may roll back its latest nonce.
+- Admission acknowledgements and applied transaction updates advance the local nonce window.
+- A definitive rejection or pre-handoff failure rolls back its nonce only while its transaction holds
+  the most recent allocation.
 - Stale state triggers a `GET /api/v1/nextNonce` resync.
 
-Outcomes that may have reached the venue retain their pending nonce and order identity for WebSocket
-or reconciliation recovery.
+Use one execution writer per API key, including maintenance tools. Nonce tracking is local to the
+execution session. After stopping the client, reconcile outstanding transactions before reusing
+the same API key.
 
 ### Account stream readiness
 
@@ -1497,7 +1565,7 @@ and the data client check field presence, including environment fallback; they d
 | `proxy_url`                        | `None`    | Optional proxy URL for HTTP and WebSocket.                      |
 | `http_timeout_secs`                | `60`      | HTTP request timeout in seconds.                                |
 | `ws_timeout_secs`                  | `30`      | WebSocket connection and reconnection timeout.                  |
-| `update_instruments_interval_mins` | `60`      | Instrument metadata refresh interval in minutes; 0 disables it. |
+| `update_instruments_interval_mins` | `60`      | Interval (minutes) between metadata refreshes. `0` disables it. |
 | `book_snapshot_timeout_secs`       | `10`      | Initial, reconnect, and recovery snapshot wait.                 |
 | `rest_quota_per_min`               | `None`    | REST quota override; unset or 0 keeps 60 req/min.               |
 | `transport_backend`                | Default   | WebSocket transport backend.                                    |
@@ -1568,7 +1636,7 @@ Set `LiveExecutionEngineConfig.reconciliation_instrument_ids` to scope reconcili
 - [Get started](https://apidocs.lighter.xyz/docs/get-started)
 - [Trading and signing](https://apidocs.lighter.xyz/docs/trading)
 - [Core concepts and nonces](https://apidocs.lighter.xyz/docs/core-concepts)
-- [Environments and endpoints](https://apidocs.lighter.xyz/docs/environments)
+- [Environments and endpoints](https://docs.lighter.xyz/developers/getting-started/environments)
 - [Lighter on Robinhood Chain](https://apidocs.lighter.xyz/docs/lighter-rh)
 - [API keys](https://apidocs.lighter.xyz/docs/api-keys)
 - [Account types](https://apidocs.lighter.xyz/docs/account-types)

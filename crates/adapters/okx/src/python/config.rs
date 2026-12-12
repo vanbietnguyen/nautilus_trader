@@ -28,8 +28,8 @@ use crate::{
     config::{OKXDataClientConfig, OKXExecutionClientConfig},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OKXDataClientConfig {
     /// Configuration for the OKX data client.
     #[new]
@@ -131,8 +131,8 @@ impl OKXDataClientConfig {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl OKXExecutionClientConfig {
     /// Configuration for the OKX execution client.
     #[new]
@@ -613,7 +613,7 @@ mod tests {
                     Py::new(py, AccountId::from("OKX-001")).unwrap(),
                 )
                 .unwrap();
-            kwargs.set_item("order_request_ttl_ms", 0u64).unwrap();
+            kwargs.set_item("order_request_ttl_ms", 0_u64).unwrap();
 
             let err = py
                 .get_type::<OKXExecutionClientConfig>()

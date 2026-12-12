@@ -35,7 +35,7 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use nautilus_core::string::secret::REDACTED;
+use nautilus_core::{consts::NAUTILUS_USER_AGENT, string::secret::REDACTED};
 use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio_rustls::{TlsConnector, client::TlsStream};
@@ -162,7 +162,7 @@ impl AsyncWrite for ProxiedStream {
 }
 
 /// Parsed components of a target WebSocket URL needed by the proxy hop.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WsTarget {
     /// Host name for DNS / SNI / `CONNECT` request line.
     pub host: String,
@@ -364,6 +364,7 @@ where
     let mut request = format!(
         "CONNECT {host_header} HTTP/1.1\r\n\
          Host: {host_header}\r\n\
+         User-Agent: {NAUTILUS_USER_AGENT}\r\n\
          Proxy-Connection: Keep-Alive\r\n"
     );
 
@@ -400,7 +401,7 @@ where
     S: AsyncRead + Unpin,
 {
     let mut buf = Vec::with_capacity(512);
-    let mut byte = [0u8; 1];
+    let mut byte = [0_u8; 1];
     loop {
         let n = stream.read(&mut byte).await.map_err(TransportError::Io)?;
         if n == 0 {
@@ -424,24 +425,19 @@ where
         TransportError::Handshake("proxy CONNECT response was not valid UTF-8".to_string())
     })?;
 
-    let status_line = text.lines().next().ok_or_else(|| {
-        TransportError::Handshake("proxy CONNECT response missing status line".to_string())
-    })?;
+    let malformed = || {
+        TransportError::Handshake("proxy CONNECT response has a malformed status line".to_string())
+    };
 
     // Expect: `HTTP/1.1 200 Connection established` (or any 2xx).
+    let status_line = text.lines().next().ok_or_else(malformed)?;
     let mut parts = status_line.splitn(3, ' ');
-
-    let version = parts.next().ok_or_else(|| {
-        TransportError::Handshake("proxy CONNECT response has a malformed status line".to_string())
-    })?;
 
     // The version gates the status branch below: without this check a malformed line such as
     // `NOT-HTTP 503 ...` would yield a retryable `ProxyConnectRejected` rather than staying a
     // permanent handshake failure.
-    if !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
-        return Err(TransportError::Handshake(
-            "proxy CONNECT response has a malformed status line".to_string(),
-        ));
+    if !matches!(parts.next(), Some("HTTP/1.0" | "HTTP/1.1")) {
+        return Err(malformed());
     }
 
     // Parsed as a `StatusCode` rather than a bare `u16` for the same reason the version is
@@ -449,11 +445,7 @@ where
     // HTTP does not, normalizing `0503` to `503`.
     let status_code = parts
         .next()
-        .ok_or_else(|| {
-            TransportError::Handshake(
-                "proxy CONNECT response has a malformed status line".to_string(),
-            )
-        })?
+        .ok_or_else(malformed)?
         .parse::<http::StatusCode>()
         .map_err(|_| {
             TransportError::Handshake(
@@ -624,6 +616,7 @@ mod tests {
             let expected = format!(
                 "CONNECT example.com:80 HTTP/1.1\r\n\
                  Host: example.com:80\r\n\
+                 User-Agent: {NAUTILUS_USER_AGENT}\r\n\
                  Proxy-Connection: Keep-Alive\r\n\
                  Proxy-Authorization: Basic {}\r\n\r\n",
                 BASE64.encode("proxytest:fixture42")
@@ -688,7 +681,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 1024];
+            let mut buf = vec![0_u8; 1024];
 
             // Read until we see the CONNECT terminator.
             loop {
@@ -905,7 +898,7 @@ mod tests {
         stream.flush().await.unwrap();
         read_connect_response(&mut stream).await.unwrap();
 
-        let mut tail = [0u8; b"LEFTOVER".len()];
+        let mut tail = [0_u8; b"LEFTOVER".len()];
         AsyncReadExt::read_exact(&mut stream, &mut tail)
             .await
             .unwrap();

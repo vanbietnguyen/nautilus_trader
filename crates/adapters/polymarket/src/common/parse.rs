@@ -248,6 +248,7 @@ pub fn determine_trade_id(
         PolymarketOrderSide::Buy => b"B",
         PolymarketOrderSide::Sell => b"S",
     };
+
     let mut h: u64 = FNV_OFFSET_BASIS;
 
     for bytes in [
@@ -282,6 +283,7 @@ mod tests {
     fn test_raw_decimal_shapes_and_twap_value() {
         let tokens: Vec<Box<RawValue>> =
             serde_json::from_str(include_str!("../../test_data/decimal_tokens.json")).unwrap();
+
         let expected = [
             Decimal::from_str_exact("0.1234567890123456789012345678").unwrap(),
             Decimal::from_str_exact("123456789.1234567890123456789").unwrap(),
@@ -355,7 +357,7 @@ mod tests {
         game_id: Option<String>,
     }
 
-    #[derive(Debug, Deserialize, Serialize)]
+    #[derive(Debug, Serialize, Deserialize)]
     struct JsonDecimalHolder {
         #[serde(
             deserialize_with = "deserialize_decimal_from_json_number",

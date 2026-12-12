@@ -36,11 +36,11 @@ use super::consts::{
     Copy,
     Debug,
     Default,
-    Display,
-    Eq,
     PartialEq,
+    Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -49,6 +49,10 @@ use super::consts::{
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.architect_ax")
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -60,10 +64,6 @@ use super::consts::{
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.architect_ax")
 )]
 pub enum AxEnvironment {
     /// Sandbox/test environment.
@@ -119,11 +119,11 @@ impl AxEnvironment {
     Clone,
     Copy,
     Debug,
-    Display,
-    Eq,
     PartialEq,
+    Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -199,11 +199,11 @@ impl From<AxInstrumentState> for MarketStatusAction {
     Clone,
     Copy,
     Debug,
-    Display,
-    Eq,
     PartialEq,
+    Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -245,11 +245,11 @@ impl From<AxCategory> for AssetClass {
     Clone,
     Copy,
     Debug,
-    Display,
-    Eq,
     PartialEq,
+    Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -318,7 +318,7 @@ impl From<OrderSide> for AxOrderSide {
 ///
 /// # References
 /// - <https://docs.architect.exchange/api-reference>
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AxFundingVariant {
     /// A single settlement at the trading-day close.
@@ -334,7 +334,7 @@ pub enum AxFundingVariant {
 ///
 /// # References
 /// - <https://docs.architect.exchange/api-reference>
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AxFundingSlotStatus {
     /// Slot funding has settled.
@@ -358,11 +358,11 @@ pub enum AxFundingSlotStatus {
     Clone,
     Copy,
     Debug,
-    Display,
-    Eq,
     PartialEq,
+    Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -445,11 +445,11 @@ impl TryFrom<AxOrderStatus> for OrderStatus {
     Clone,
     Copy,
     Debug,
-    Display,
-    Eq,
     PartialEq,
+    Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -536,11 +536,11 @@ impl TryFrom<TimeInForce> for AxTimeInForce {
     Clone,
     Copy,
     Debug,
-    Display,
-    Eq,
     PartialEq,
+    Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -548,6 +548,10 @@ impl TryFrom<TimeInForce> for AxTimeInForce {
 )]
 #[strum(ascii_case_insensitive)]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.architect_ax")
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -559,10 +563,6 @@ impl TryFrom<TimeInForce> for AxTimeInForce {
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.architect_ax")
 )]
 pub enum AxMarketDataLevel {
     /// Level 1: best bid/ask only.
@@ -591,11 +591,11 @@ pub enum AxMarketDataLevel {
     Clone,
     Copy,
     Debug,
-    Display,
-    Eq,
     PartialEq,
+    Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -661,11 +661,11 @@ impl TryFrom<&BarSpecification> for AxCandleWidth {
     Clone,
     Copy,
     Debug,
-    Display,
-    Eq,
     PartialEq,
+    Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -692,11 +692,11 @@ pub enum AxMdRequestType {
     Clone,
     Copy,
     Debug,
-    Display,
-    Eq,
     PartialEq,
+    Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -725,11 +725,11 @@ pub enum AxOrderRequestType {
     Clone,
     Copy,
     Debug,
-    Display,
-    Eq,
     PartialEq,
+    Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -786,11 +786,11 @@ pub enum AxMdWsMessageType {
     Clone,
     Copy,
     Debug,
-    Display,
-    Eq,
     PartialEq,
+    Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -859,11 +859,11 @@ pub enum AxOrderWsMessageType {
     Clone,
     Copy,
     Debug,
-    Display,
-    Eq,
     PartialEq,
+    Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -899,11 +899,11 @@ pub enum AxCancelReason {
     Clone,
     Copy,
     Debug,
-    Display,
-    Eq,
     PartialEq,
+    Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -936,7 +936,7 @@ pub enum AxCancelRejectionReason {
 /// The venue accepts the short input aliases `xi`, `xr`, and `xb` for place-order
 /// requests, and always emits the long form.
 #[derive(
-    Clone, Copy, Debug, Display, Eq, PartialEq, Hash, AsRefStr, EnumIter, Serialize, Deserialize,
+    Clone, Copy, Debug, PartialEq, Eq, Hash, AsRefStr, Display, EnumIter, Serialize, Deserialize,
 )]
 #[serde(rename_all = "PascalCase")]
 #[strum(serialize_all = "PascalCase")]

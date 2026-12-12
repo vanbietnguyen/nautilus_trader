@@ -22,6 +22,7 @@ use std::{
 
 use ahash::{AHashMap, AHashSet};
 use jiff::{
+    Timestamp,
     civil::{Date, Time},
     tz::TimeZone,
 };
@@ -67,7 +68,7 @@ fn eastern_timezone() -> &'static TimeZone {
 }
 
 /// A single interest rate data entry.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.backtest", from_py_object)
@@ -90,7 +91,7 @@ pub struct InterestRateRecord {
 ///
 /// Uses short-term interest rate data (OECD format) to compute the daily
 /// differential between base and quote currency rates.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct RolloverInterestCalculator {
     // currency code -> {time_key -> rate_percentage}
     rates: AHashMap<String, AHashMap<String, Decimal>>,
@@ -185,7 +186,7 @@ impl RolloverInterestCalculator {
 /// When holding FX positions overnight, the interest rate differential
 /// between the two currencies is credited or debited. Wednesday and Friday
 /// rollovers are tripled (Wednesday for T+2 settlement, Friday for the weekend).
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.backtest")
@@ -206,7 +207,7 @@ pub struct FXRolloverInterestModule {
     unapplied_rollover_totals: RefCell<AHashMap<Currency, Decimal>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct RolloverDayState {
     date: Date,
     warned_failures: AHashSet<(Date, InstrumentId, RolloverFailureKind)>,
@@ -216,7 +217,7 @@ struct RolloverDayState {
     attempt_time: Option<UnixNanos>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct RolloverAdjustment {
     booking_date: Date,
     amount: Money,
@@ -318,14 +319,12 @@ impl FXRolloverInterestModule {
         self.rollover_completed.set(false);
     }
 
-    fn rollover_time_ns(date: Date) -> u64 {
+    fn rollover_timestamp(date: Date) -> Timestamp {
         let rollover_eastern = date.to_datetime(Time::constant(17, 0, 0, 0));
-        let timestamp = eastern_timezone()
+        eastern_timezone()
             .to_ambiguous_timestamp(rollover_eastern)
             .unambiguous()
             .expect("unambiguous rollover time")
-            .as_nanosecond();
-        u64::try_from(timestamp).expect("rollover timestamp in range")
     }
 
     fn weekday_on_or_before(mut date: Date) -> Date {
@@ -591,7 +590,7 @@ impl FXRolloverInterestModule {
         let batch_end_date = loop {
             if booking_date > observed_date
                 || (booking_date == observed_date
-                    && ts_now.as_u64() < Self::rollover_time_ns(booking_date))
+                    && ts_now.to_datetime_utc() < Self::rollover_timestamp(booking_date))
             {
                 return SimulationModuleResult::NotReady;
             }
@@ -611,7 +610,8 @@ impl FXRolloverInterestModule {
 
             let next = Self::next_weekday(booking_date);
             if next > observed_date
-                || (next == observed_date && ts_now.as_u64() < Self::rollover_time_ns(next))
+                || (next == observed_date
+                    && ts_now.to_datetime_utc() < Self::rollover_timestamp(next))
             {
                 break booking_date;
             }
@@ -692,7 +692,7 @@ impl FXRolloverInterestModule {
         if attempt_eastern.date() != batch_end_date {
             log::warn!(
                 "Rollover batch through {batch_end_date}, scheduled through {}, booked late at {attempt_time}",
-                UnixNanos::from(Self::rollover_time_ns(batch_end_date))
+                Self::rollover_timestamp(batch_end_date).as_nanosecond()
             );
         }
     }
@@ -800,7 +800,7 @@ impl SimulationModule for FXRolloverInterestModule {
             day.date
         };
 
-        if ts_now.as_u64() < Self::rollover_time_ns(date) {
+        if ts_now.to_datetime_utc() < Self::rollover_timestamp(date) {
             return Ok(SimulationModuleResult::NotReady);
         }
 
@@ -895,6 +895,22 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[cfg(feature = "defi")]
+    #[rstest]
+    #[case("1.0000000000000001", "1.0000000000000003", dec!(1.0000000000000002))]
+    #[case("1.00000000000000001", "1.00000000000000003", dec!(1.00000000000000002))]
+    #[case("1.000000000000000001", "1.000000000000000003", dec!(1.000000000000000002))]
+    fn test_rollover_midpoint_preserves_native_precision(
+        #[case] bid: &str,
+        #[case] ask: &str,
+        #[case] expected: Decimal,
+    ) {
+        let bid = Price::from(bid);
+        let ask = Price::from(ask);
+
+        assert_eq!(rollover_midpoint(Some(bid), Some(ask)).unwrap(), expected);
+    }
 
     fn sample_records() -> Vec<InterestRateRecord> {
         vec![

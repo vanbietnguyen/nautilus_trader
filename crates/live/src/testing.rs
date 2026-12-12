@@ -24,6 +24,7 @@
     clippy::manual_let_else,
     clippy::option_if_let_else,
     clippy::or_fun_call,
+    clippy::redundant_closure_for_method_calls,
     clippy::redundant_else,
     clippy::similar_names,
     clippy::single_match_else,
@@ -506,7 +507,7 @@ impl ExecutionHarness {
 const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Classifies which branch of the live execution routing fork handles an event.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RoutedKind {
     /// Typed order-event path.
     Order,

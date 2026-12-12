@@ -19,7 +19,7 @@ use super::{position::PoolPosition, profiler::PoolProfiler};
 use crate::defi::pool_analysis::snapshot::PoolSnapshot;
 
 /// Result of comparing a replayed pool profiler against an on-chain snapshot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PoolProfilerComparison {
     /// All compared fields match.
     Match,
@@ -98,7 +98,6 @@ pub fn compare_pool_profiler_detailed(
     let comparison = compare_pool_state(profiler, snapshot);
     let ticks_match = compare_ticks(profiler, snapshot);
     let positions_match = compare_positions(profiler, snapshot);
-
     if !ticks_match || !positions_match {
         return PoolProfilerComparison::Mismatch;
     }
@@ -151,7 +150,6 @@ fn compare_pool_state(profiler: &PoolProfiler, snapshot: &PoolSnapshot) -> PoolP
     let fee_protocol_matches = compare_fee_protocol(profiler, snapshot);
 
     let protocol_fees_match = compare_protocol_fees(profiler, snapshot);
-
     if snapshot.state.liquidity == profiler.tick_map.liquidity {
         log::info!("✓ liquidity matches: {}", snapshot.state.liquidity);
     } else {

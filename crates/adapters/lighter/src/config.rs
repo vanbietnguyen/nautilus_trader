@@ -49,7 +49,7 @@ use crate::common::{
 const WS_READONLY_QUERY_PARAM: &str = "readonly";
 
 /// Configuration for the Lighter data client.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -201,11 +201,13 @@ fn ensure_readonly_ws_url(url: String) -> String {
         .collect::<Vec<_>>();
 
     parsed.set_query(None);
+
     {
         let mut query = parsed.query_pairs_mut();
         for (key, value) in pairs {
             query.append_pair(&key, &value);
         }
+
         query.append_pair(WS_READONLY_QUERY_PARAM, "true");
     }
 
@@ -213,7 +215,7 @@ fn ensure_readonly_ws_url(url: String) -> String {
 }
 
 /// Configuration for the Lighter execution client.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -770,8 +772,8 @@ mod tests {
         LighterDeployment::Lighter,
         LighterEnvironment::Testnet,
         ExpectedDeploymentSettings {
-            http_url: "https://testnet.zklighter.elliot.ai",
-            data_ws_url: "wss://testnet.zklighter.elliot.ai/stream?readonly=true",
+            http_url: "https://api.testnet.lighter.xyz",
+            data_ws_url: "wss://api.testnet.lighter.xyz/stream?readonly=true",
             chain_id: 300,
             venue: "LIGHTER",
             currency: "USDC",
@@ -783,7 +785,7 @@ mod tests {
         ExpectedDeploymentSettings {
             http_url: "https://api.rh.lighter.xyz",
             data_ws_url: "wss://api.rh.lighter.xyz/stream?readonly=true",
-            chain_id: 466_324,
+            chain_id: 466324,
             venue: "LIGHTER_ROBINHOOD",
             currency: "USDG",
         }
@@ -799,6 +801,7 @@ mod tests {
             currency: "USDG",
         }
     )]
+    #[allow(clippy::unreadable_literal, reason = "chain IDs")]
     fn configs_resolve_deployment_settings(
         #[case] deployment: LighterDeployment,
         #[case] environment: LighterEnvironment,
@@ -831,8 +834,10 @@ mod tests {
     }
 
     #[rstest]
+    #[allow(clippy::unreadable_literal, reason = "chain IDs")]
     fn configs_preserve_custom_venue() {
         let venue = Venue::from("LIGHTER_CUSTOM");
+
         let data = LighterDataClientConfig {
             deployment: LighterDeployment::Robinhood,
             venue: Some(venue),
@@ -847,7 +852,7 @@ mod tests {
 
         assert_eq!(data.resolved_venue(), venue);
         assert_eq!(execution.resolved_venue(), venue);
-        assert_eq!(execution.chain_id(), 466_324);
+        assert_eq!(execution.chain_id(), 466324);
     }
 
     #[rstest]

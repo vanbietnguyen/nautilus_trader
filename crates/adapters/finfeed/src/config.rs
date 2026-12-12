@@ -45,7 +45,7 @@ use crate::{http::client::FinFeedHttpConfig, instruments::FinFeedInstrumentSelec
 ///
 /// Creating a config does not read credentials or connect. If `api_key` is absent, the data
 /// client reads `FINFEED_API_KEY` once at client construction.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -125,9 +125,9 @@ mod tests {
                 "max_delay_ms": 10000,
                 "backoff_factor": 2.0,
                 "jitter_ms": 0,
-                "operation_timeout_ms": 330000,
+                "operation_timeout_ms": 330_000,
                 "immediate_first": false,
-                "max_elapsed_ms": 600000,
+                "max_elapsed_ms": 600_000,
             })
         );
     }

@@ -41,19 +41,19 @@ use crate::{
 
 #[repr(C)]
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
-    Display,
-    Hash,
     PartialEq,
     Eq,
     PartialOrd,
     Ord,
+    Hash,
     AsRefStr,
-    FromRepr,
+    Display,
     EnumIter,
     EnumString,
+    FromRepr,
     Serialize,
     Deserialize,
 )]

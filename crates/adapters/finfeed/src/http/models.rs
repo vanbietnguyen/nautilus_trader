@@ -27,7 +27,7 @@ use ustr::Ustr;
 use crate::common::enums::{MarketMechanism, OhlcvInterval, OhlcvUnit};
 
 /// Exchange identity and metadata, retaining identifiers verbatim.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Exchange {
     /// Provider exchange identifier, retained verbatim.
     pub exchange_id: Option<Ustr>,
@@ -38,7 +38,7 @@ pub struct Exchange {
 }
 
 /// Provider lifecycle state, without settlement inference.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MarketStatus {
     /// Provider labels the market open.
     Open,
@@ -54,7 +54,7 @@ pub enum MarketStatus {
 }
 
 /// Normalized outcome classification, without native instrument inference.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OutcomeType {
     /// Binary outcome contract.
     Binary,
@@ -68,7 +68,7 @@ pub enum OutcomeType {
 }
 
 /// Provider trade-side label, without aggressor-side inference.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 pub enum TradeSide {
     /// Provider buy-side label; does not identify the aggressor.
     Buy,
@@ -80,7 +80,7 @@ pub enum TradeSide {
 }
 
 /// Outcome metadata with source values retained as raw JSON.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct Market {
     /// Provider exchange identifier for this outcome.
     pub exchange_id: Option<Ustr>,
@@ -108,7 +108,7 @@ pub struct Market {
 }
 
 /// Cursor listing envelope; a null or omitted next cursor establishes termination.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct MarketsPage {
     /// Outcome definitions for this page; absent or null data remains `None`.
     pub data: Option<Vec<Market>>,
@@ -116,12 +116,12 @@ pub struct MarketsPage {
     pub next_cursor: Option<String>,
 }
 
-/// A provider trade with an optional opaque identifier.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+/// A provider trade with exchange and processing timestamps and optional identifiers.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Trade {
     /// Provider outcome identifier.
     pub market_id: Option<Ustr>,
-    /// Opaque provider trade ID; native conversion requires a nonempty ID.
+    /// Provider trade ID, used when both exchange ID fields are absent.
     pub id: Option<String>,
     /// Provider outcome label, when supplied.
     pub outcome: Option<String>,
@@ -133,12 +133,18 @@ pub struct Trade {
     /// Trade quantity, decoded without floating-point conversion.
     #[serde(deserialize_with = "decimal::deserialize_json")]
     pub quantity: Decimal,
-    /// Sole provider timestamp, used for both native event and initialization times.
+    /// Exchange timestamp, used as native `ts_event` and as `ts_init` if `time_coinapi` is absent.
     pub timestamp: Timestamp,
+    /// Provider processing timestamp, used as native `ts_init` when supplied.
+    pub time_coinapi: Option<Timestamp>,
+    /// Stable exchange trade GUID, which may be derived from an exchange string ID.
+    pub trade_id_exch_guid: Option<String>,
+    /// Exchange trade ID when the exchange uses integer identifiers.
+    pub trade_id_exch_int_inc: Option<i64>,
 }
 
 /// Quote prices, sizes, and both provider timestamps.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Quote {
     /// Bid price, decoded exactly.
     #[serde(deserialize_with = "decimal::deserialize_json")]
@@ -159,7 +165,7 @@ pub struct Quote {
 }
 
 /// Latest activity; absent or null trade and quote fields are valid.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct ActivityCurrent {
     /// Latest quote; absent or null values remain `None`.
     pub quote: Option<Quote>,
@@ -168,7 +174,7 @@ pub struct ActivityCurrent {
 }
 
 /// Bounded latest activity; list limits apply independently.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct ActivityBatch {
     /// Quote list, independently bounded by the activity query limit.
     pub quotes: Option<Vec<Quote>>,
@@ -177,7 +183,7 @@ pub struct ActivityBatch {
 }
 
 /// A snapshot price level with exact size.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct BookLevel {
     /// Price of the aggregated level, decoded exactly.
     #[serde(deserialize_with = "decimal::deserialize_json")]
@@ -189,7 +195,7 @@ pub struct BookLevel {
 
 /// Current snapshot; absent sides stay distinct from empty sides.
 /// No incremental continuity or book recovery is implied.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Book {
     /// Provider exchange identifier.
     pub exchange_id: Option<Ustr>,
@@ -207,10 +213,10 @@ pub struct Book {
 
 /// A raw historical book event, retaining provider identity and numeric action codes.
 ///
-/// Numeric action meanings and absolute versus delta sizes are unverified. Response order is
-/// retained by the client; these events do not establish a complete snapshot or replay boundary.
-/// The processing clock stays absent when the provider omits it.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+/// The client retains storage order. Native L2 replay interprets `0` as relative ADD, `1` as
+/// absolute SET, `2` as relative SUB, and `3` as a replacement snapshot. Replay requires a snapshot
+/// seed. The returned events do not establish snapshot completeness or venue coverage.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct BookEvent {
     /// Provider symbol identifier, retained verbatim.
     pub symbol_id: Ustr,
@@ -233,7 +239,7 @@ pub struct BookEvent {
 }
 
 /// A provider period definition.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct OhlcvPeriod {
     /// Provider identifier accepted by DB-backed OHLCV queries.
     pub period_id: Option<OhlcvInterval>,
@@ -252,7 +258,7 @@ pub struct OhlcvPeriod {
 /// A bar with nullable prices, exact aggregate volume, and an optional raw market identifier.
 ///
 /// Exchange-wide history supplies `market_id_exchange`; per-market responses can omit it.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Ohlcv {
     /// Raw outcome identifier; exchange-wide history can include unknown or missing IDs.
     pub market_id_exchange: Option<Ustr>,
@@ -370,6 +376,9 @@ mod tests {
                 price: "0.1234567890123456789012345678".parse().unwrap(),
                 quantity: "9007199254740993.125".parse().unwrap(),
                 timestamp: "2026-10-11T00:00:00.0000001Z".parse().unwrap(),
+                time_coinapi: Some("2026-10-11T00:00:00.0000007Z".parse().unwrap()),
+                trade_id_exch_guid: None,
+                trade_id_exch_int_inc: Some(9_007_199_254_740_993),
             }
         );
         assert_eq!(
@@ -381,7 +390,7 @@ mod tests {
                 price_low: Some("0.01".parse().unwrap()),
                 price_close: Some("0.5".parse().unwrap()),
                 volume_traded: "9007199254740993.125".parse().unwrap(),
-                trades_count: 9223372036854775807,
+                trades_count: 9_223_372_036_854_775_807,
                 time_period_start: "2026-10-11T00:00:00.0000001Z".parse().unwrap(),
                 time_period_end: "2026-10-11T00:01:00.0000002Z".parse().unwrap(),
                 time_open: Some("2026-10-11T00:00:02.0000003Z".parse().unwrap()),

@@ -91,6 +91,7 @@
     clippy::manual_let_else,
     clippy::option_if_let_else,
     clippy::or_fun_call,
+    clippy::redundant_closure_for_method_calls,
     clippy::redundant_else,
     clippy::similar_names,
     clippy::single_match_else,
@@ -118,6 +119,13 @@
 // pyo3's `from_py_object` generates `.clone()` on `Copy` fields that clippy flags from the
 // macro expansion; an item-level `allow` cannot reach the expansion
 #![allow(clippy::clone_on_copy)]
+
+// Cargo features are additive, so `examples` enables testkit even in Rust-only builds
+#[cfg(all(
+    feature = "examples",
+    not(any(feature = "python", feature = "test-support"))
+))]
+use nautilus_testkit as _;
 
 pub mod book;
 pub mod execution;

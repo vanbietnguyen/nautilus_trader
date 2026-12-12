@@ -26,7 +26,10 @@ use nautilus_common::{
     nautilus_actor,
     runner::{SyncDataCommandSender, set_data_cmd_sender},
 };
-use nautilus_model::identifiers::ActorId;
+use nautilus_model::{
+    enums::GreeksConvention::{BlackScholes, PriceAdjusted},
+    identifiers::ActorId,
+};
 
 use super::*;
 
@@ -531,6 +534,54 @@ fn test_subscribe_option_chain_rejects_explicit_reference(
 }
 
 #[rstest]
+#[case::local(false)]
+#[case::external(true)]
+fn test_option_chain_rejects_invalid_greeks_convention_at_dispatch(
+    #[case] external: bool,
+    _stub_msgbus: Rc<RefCell<MessageBus>>,
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+) {
+    let series_id = make_series_id();
+    let client_id = ClientId::from("DERIBIT");
+
+    let config = DataEngineConfig {
+        external_clients: external.then_some(vec![client_id]),
+        ..Default::default()
+    };
+
+    let mut engine = DataEngine::new(clock, cache, Some(config));
+    let (handler, saver) = get_any_saving_handler::<SubscribeCommand>(None);
+    let topic = format!("commands.data.{client_id}");
+    msgbus::subscribe_any(topic.as_str().into(), handler, None);
+
+    let mut command = SubscribeOptionChain::new(
+        series_id,
+        StrikeRange::Fixed(vec![Price::from("50000.000")]),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        Some(client_id),
+        Some(series_id.venue),
+        None,
+    )
+    .unwrap();
+    command.params = Some(Params::new(
+        [("greeks_convention".to_string(), json!("INDEX_PRICE"))].into(),
+    ));
+    let error = engine
+        .execute_subscribe(SubscribeCommand::OptionChain(command))
+        .unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        r#"invalid Greeks convention for 'greeks_convention', was "INDEX_PRICE""#,
+    );
+    assert!(!engine.has_option_chain_manager(&series_id));
+    assert!(saver.get_messages().is_empty());
+}
+
+#[rstest]
 fn test_subscribe_option_chain_filters_by_underlying(
     clock: Rc<RefCell<VirtualClock>>,
     cache: Rc<RefCell<Cache>>,
@@ -563,7 +614,7 @@ fn test_subscribe_option_chain_filters_by_underlying(
         "ETH",
         "3000.000",
         OptionKind::Call,
-        UnixNanos::from(1_704_067_200_000_000_000u64),
+        UnixNanos::from(1_704_067_200_000_000_000_u64),
     );
     let _ = cache.borrow_mut().add_instrument(eth_option);
 
@@ -1669,6 +1720,553 @@ fn test_option_chain_reference_price_response_bootstraps_dynamic_range(
 }
 
 #[rstest]
+#[case::raw(None, false)]
+#[case::raw_expiry(None, true)]
+#[case::snapshot(Some(1_000), false)]
+fn test_option_chain_delta_discovers_and_releases_candidates(
+    #[case] interval: Option<u64>,
+    #[case] market_data_expiry: bool,
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+) {
+    let fixture = OptionChainFixture::new(clock, &cache);
+    let series_id = make_series_id();
+    if interval.is_some() {
+        let start = series_id.expiration_ns - DurationNanos::from_secs(8);
+        fixture.clock.borrow().set_time(start);
+    }
+
+    let strikes: Vec<_> = (40..=64).map(|index| format!("{index}000.000")).collect();
+
+    let ids: Vec<_> = strikes
+        .iter()
+        .map(|strike| {
+            [OptionKind::Call, OptionKind::Put].map(|kind| {
+                let instrument = make_btc_option(strike, kind);
+                let id = instrument.id();
+                cache.borrow_mut().add_instrument(instrument).unwrap();
+                id
+            })
+        })
+        .collect();
+
+    fixture.subscribe(0, StrikeRange::delta(0.25, 0.04).unwrap(), interval);
+    fixture.resolve_reference_price(Price::from("50000.000"));
+
+    let assert_subscriptions = |expected: &[[InstrumentId; 2]]| {
+        let mut expected: Vec<_> = expected.iter().flatten().copied().collect();
+        expected.sort_unstable();
+        let engine = fixture.engine.borrow();
+        let mut quotes = engine.subscribed_quotes();
+        quotes.sort_unstable();
+        let mut statuses = engine.subscribed_instrument_status();
+        statuses.sort_unstable();
+        assert_eq!(quotes, expected);
+        assert_eq!(statuses, expected);
+
+        for id in ids.iter().flatten() {
+            let subscribers = usize::from(expected.contains(id));
+            assert_eq!(
+                msgbus::exact_subscriber_count_quotes(switchboard::get_quotes_topic(*id)),
+                subscribers
+            );
+            assert_eq!(
+                msgbus::exact_subscriber_count_option_greeks(switchboard::get_option_greeks_topic(
+                    *id
+                )),
+                subscribers
+            );
+        }
+    };
+
+    assert_subscriptions(&ids[..21]);
+
+    let feed = |id, delta, forward, ts| {
+        let quote = make_quote(id, "101.000", "103.000", ts);
+        let mut greeks = make_option_chain_greeks(id, forward);
+        greeks.greeks.delta = delta;
+        greeks.ts_event = UnixNanos::from(ts);
+        let mut engine = fixture.engine.borrow_mut();
+        engine.process_data(Data::Quote(quote));
+        engine.process_data(Data::OptionGreeks(greeks));
+    };
+
+    let assert_slice = |expected: &[&str]| {
+        if interval.is_some() {
+            advance_clock_and_dispatch(&fixture.clock, 2_000_000_000);
+        }
+
+        let actor = get_actor_unchecked::<OptionChainActor>(&fixture.actors[0]);
+        let slice = actor.slices.last().unwrap();
+        let expected: Vec<_> = expected.iter().map(|strike| Price::from(*strike)).collect();
+        assert_eq!(slice.calls.keys().copied().collect::<Vec<_>>(), expected);
+        assert_eq!(slice.puts.keys().copied().collect::<Vec<_>>(), expected);
+    };
+
+    for (index, &[call, put]) in ids.iter().enumerate() {
+        let (call_delta, put_delta) = match index {
+            1 => (0.60, -0.23),
+            2 => (0.60, -0.27),
+            3 => (0.60, -0.20),
+            4 => (0.60, -0.31),
+            17 => (0.23, -0.60),
+            18 => (0.27, -0.60),
+            19 => (0.20, -0.60),
+            20 => (0.31, -0.60),
+            _ => (0.60, -0.60),
+        };
+
+        feed(call, call_delta, 50000.0, 10);
+        feed(put, put_delta, 50000.0, 11);
+    }
+
+    assert_slice(&["41000.000", "42000.000", "57000.000", "58000.000"]);
+    assert_subscriptions(&ids[..21]);
+
+    feed(ids[10][0], 0.60, 54000.0, 12);
+    assert_slice(&["57000.000", "58000.000"]);
+    feed(ids[21][0], 0.25, 54000.0, 13);
+    feed(ids[21][1], -0.60, 54000.0, 14);
+    feed(ids[1][1], -0.25, 54000.0, 15);
+    assert_slice(&["57000.000", "58000.000", "61000.000"]);
+    assert_subscriptions(&ids[4..]);
+
+    fixture.recorder.borrow_mut().clear();
+
+    match (interval, market_data_expiry) {
+        (_, true) => {
+            let expired_quote = make_quote(
+                ids[21][0],
+                "101.000",
+                "103.000",
+                series_id.expiration_ns.as_u64(),
+            );
+            fixture
+                .engine
+                .borrow_mut()
+                .process_data(Data::Quote(expired_quote));
+        }
+        (Some(_), false) => {
+            let events = fixture
+                .clock
+                .borrow_mut()
+                .advance_time(series_id.expiration_ns, false);
+            let handlers = fixture.clock.borrow().match_handlers(events);
+            for handler in handlers {
+                handler.callback.call(handler.event);
+            }
+
+            let definition = make_btc_option("60500.000", OptionKind::Call);
+            let pipeline_definition = Box::new(definition.clone());
+            let mut engine = fixture.engine.borrow_mut();
+            engine.process_pipeline(Data::Instrument(pipeline_definition));
+            assert!(engine.has_option_chain_manager(&series_id));
+            assert!(fixture.recorder.borrow().is_empty());
+            engine.process(&definition);
+        }
+        (None, false) => {}
+    }
+
+    if interval.is_some() || market_data_expiry {
+        let recorder = fixture.recorder.borrow();
+        assert_eq!(recorder.len(), 42 * 3);
+        assert!(
+            recorder
+                .iter()
+                .all(|command| matches!(command, DataCommand::Unsubscribe(_)))
+        );
+        assert!(!fixture.engine.borrow().has_option_chain_manager(&series_id));
+    }
+
+    fixture.dispose();
+    assert_subscriptions(&[]);
+    assert_eq!(fixture.clock.borrow().timer_count(), 0);
+}
+
+#[rstest]
+fn test_option_chain_delta_series_expiry_precedes_fixed_retirement(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+) {
+    let fixture = OptionChainFixture::new(clock, &cache);
+    let mut ids = vec![make_btc_option("50000.000", OptionKind::Call).id()];
+
+    for index in 51..=61 {
+        let option = make_btc_option(&format!("{index}000.000"), OptionKind::Call);
+        ids.push(option.id());
+        cache.borrow_mut().add_instrument(option).unwrap();
+    }
+
+    let atm = Price::from("50000.000");
+    fixture.subscribe(0, StrikeRange::Fixed(vec![atm]), None);
+    fixture.subscribe(1, StrikeRange::delta(0.25, 0.04).unwrap(), None);
+    fixture.resolve_reference_price(atm);
+    let mut subscribed = fixture.engine.borrow().subscribed_quotes();
+    subscribed.sort_unstable();
+    assert_eq!(subscribed, ids[..11]);
+
+    fixture.recorder.borrow_mut().clear();
+    let series_id = make_series_id();
+    let quote = make_quote(
+        ids[0],
+        "101.000",
+        "103.000",
+        series_id.expiration_ns.as_u64(),
+    );
+    fixture.engine.borrow_mut().process_data(Data::Quote(quote));
+
+    let engine = fixture.engine.borrow();
+    assert!(!engine.has_option_chain_manager(&series_id));
+    assert!(engine.subscribed_quotes().is_empty());
+    drop(engine);
+    let commands = fixture.recorder.borrow();
+    assert_eq!(commands.len(), 33);
+    assert!(
+        commands
+            .iter()
+            .all(|cmd| matches!(cmd, DataCommand::Unsubscribe(_)))
+    );
+    drop(commands);
+    fixture.dispose();
+}
+
+#[rstest]
+fn test_option_chain_delta_expiry_preserves_direct_quotes_for_pending_candidate(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+) {
+    let fixture = OptionChainFixture::new(clock, &cache);
+    let series_id = make_series_id();
+    let start = series_id.expiration_ns - DurationNanos::from_secs(4);
+    fixture.clock.borrow().set_time(start);
+
+    for strike in 51..=61 {
+        let instrument = make_btc_option(&format!("{strike}000.000"), OptionKind::Call);
+        cache.borrow_mut().add_instrument(instrument).unwrap();
+    }
+
+    fixture.subscribe(0, StrikeRange::delta(0.25, 0.04).unwrap(), Some(1_000));
+    fixture.resolve_reference_price(Price::from("50000.000"));
+
+    let instrument_id = make_btc_option("61000.000", OptionKind::Call).id();
+
+    let direct = SubscribeQuotes::new(
+        instrument_id,
+        Some(fixture.client_id),
+        Some(instrument_id.venue),
+        UUID4::new(),
+        start,
+        None,
+        None,
+    );
+
+    fixture
+        .engine
+        .borrow_mut()
+        .execute_subscribe(SubscribeCommand::Quotes(direct))
+        .unwrap();
+    fixture.recorder.borrow_mut().clear();
+
+    let atm = make_btc_option("50000.000", OptionKind::Call).id();
+    fixture
+        .engine
+        .borrow_mut()
+        .process_data(Data::OptionGreeks(make_option_chain_greeks(atm, 51000.0)));
+    advance_clock_and_dispatch(&fixture.clock, 2_000_000_000);
+    assert_eq!(
+        msgbus::exact_subscriber_count_quotes(switchboard::get_quotes_topic(instrument_id)),
+        1
+    );
+    assert!(fixture.recorder.borrow().is_empty());
+
+    advance_clock_and_dispatch(&fixture.clock, 2_000_000_000);
+    let mut engine = fixture.engine.borrow_mut();
+    let quote = make_quote(atm, "101.000", "103.000", series_id.expiration_ns.as_u64());
+    engine.process_data(Data::Quote(quote));
+
+    assert!(!engine.has_option_chain_manager(&series_id));
+    assert_eq!(engine.subscribed_quotes(), [instrument_id]);
+    assert!(engine.subscribed_instrument_status().is_empty());
+    drop(engine);
+    let commands = fixture.recorder.borrow();
+    assert_eq!(commands.len(), 33);
+    assert!(
+        commands
+            .iter()
+            .all(|command| matches!(command, DataCommand::Unsubscribe(_)))
+    );
+    drop(commands);
+    fixture.dispose();
+}
+
+#[rstest]
+fn test_option_chain_delta_replaces_candidate_for_same_leg(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+) {
+    let fixture = OptionChainFixture::new(clock, &cache);
+    let strike = "50000.000";
+    let original = make_btc_option(strike, OptionKind::Call).id();
+    let preferred = make_crypto_option(
+        "BTC-20240101-50000.000-0.DERIBIT",
+        "BTC",
+        "BTC",
+        strike,
+        OptionKind::Call,
+        make_series_id().expiration_ns,
+    );
+    let preferred_id = preferred.id();
+    fixture.subscribe(0, StrikeRange::delta(0.25, 0.04).unwrap(), None);
+    fixture.resolve_reference_price(Price::from(strike));
+    let before = make_quote(original, "101.000", "103.000", 2);
+    let mut engine = fixture.engine.borrow_mut();
+    engine.process_data(Data::Quote(before));
+    let mut greeks = make_option_chain_greeks(original, 50000.0);
+    greeks.greeks.delta = 0.25;
+    greeks.ts_event = UnixNanos::from(3);
+    engine.process_data(Data::OptionGreeks(greeks));
+
+    fixture.recorder.borrow_mut().clear();
+    engine.process_pipeline(Data::Instrument(Box::new(preferred.clone())));
+    let unrelated = make_btc_option("54000.000", OptionKind::Call).id();
+    engine.process_data(Data::Quote(make_quote(unrelated, "1.000", "2.000", 4)));
+
+    assert!(cache.borrow().instrument(&preferred_id).is_some());
+    assert_eq!(engine.subscribed_quotes(), [original]);
+    assert_eq!(engine.subscribed_instrument_status(), [original]);
+    assert!(fixture.recorder.borrow().is_empty());
+
+    for (id, expected) in [(original, 1), (preferred_id, 0)] {
+        assert_eq!(
+            msgbus::exact_subscriber_count_quotes(switchboard::get_quotes_topic(id)),
+            expected
+        );
+        assert_eq!(
+            msgbus::exact_subscriber_count_option_greeks(switchboard::get_option_greeks_topic(id)),
+            expected
+        );
+    }
+
+    greeks.ts_event = UnixNanos::from(5);
+    engine.process_data(Data::OptionGreeks(greeks));
+    let actor = get_actor_unchecked::<OptionChainActor>(&fixture.actors[0]);
+    assert_eq!(actor.slices.len(), 3);
+    assert_eq!(actor.slices[2].calls[&Price::from(strike)].quote, before);
+    drop(actor);
+
+    engine.process(&preferred);
+    assert_eq!(engine.subscribed_quotes(), [preferred_id]);
+    let is_subscribe = |cmd: &DataCommand| matches!(cmd, DataCommand::Subscribe(_));
+    let handoff: Vec<_> = fixture.recorder.borrow().iter().map(is_subscribe).collect();
+    assert_eq!(handoff, [true, true, true, false, false, false]);
+
+    let live = make_quote(preferred_id, "201.000", "203.000", 6);
+    engine.process_data(Data::Quote(live));
+
+    fixture.recorder.borrow_mut().clear();
+    engine.process_data(Data::InstrumentStatus(InstrumentStatus::new(
+        preferred_id,
+        MarketStatusAction::Close,
+        UnixNanos::from(7),
+        UnixNanos::from(7),
+        None,
+        None,
+        Some(false),
+        Some(false),
+        None,
+    )));
+    assert_eq!(engine.subscribed_quotes(), [original]);
+    let handoff: Vec<_> = fixture.recorder.borrow().iter().map(is_subscribe).collect();
+    assert_eq!(handoff, [true, true, true, false, false, false]);
+
+    let resumed = make_quote(original, "301.000", "303.000", 8);
+    engine.process_data(Data::Quote(resumed));
+    drop(engine);
+
+    let actor = get_actor_unchecked::<OptionChainActor>(&fixture.actors[0]);
+    let visible: Vec<_> = actor.slices[3..]
+        .iter()
+        .map(|slice| &slice.calls[&Price::from(strike)])
+        .collect();
+    assert_eq!(visible.len(), 2);
+    assert_eq!(visible[0].quote, live);
+    assert_eq!(visible[0].greeks, None);
+    assert_eq!(visible[1].quote, resumed);
+    assert_eq!(visible[1].greeks, None);
+    drop(actor);
+    fixture.dispose();
+}
+
+#[rstest]
+#[case::okx_black_scholes_first("OKX", None, &[BlackScholes, PriceAdjusted], Some(BlackScholes))]
+#[case::okx_price_adjusted_first("OKX", None, &[PriceAdjusted, BlackScholes], Some(BlackScholes))]
+#[case::okx_explicit("OKX", Some(json!("price_adjusted")), &[PriceAdjusted, BlackScholes], Some(PriceAdjusted))]
+#[case::okx_both("OKX", Some(json!(["PRICE_ADJUSTED", "BLACK_SCHOLES"])), &[PriceAdjusted, BlackScholes], Some(BlackScholes))]
+#[case::okx_both_reversed("OKX", Some(json!(["BLACK_SCHOLES", "PRICE_ADJUSTED"])), &[PriceAdjusted, BlackScholes], Some(BlackScholes))]
+#[case::deribit_default("DERIBIT", None, &[BlackScholes], Some(BlackScholes))]
+#[case::deribit_unavailable("DERIBIT", Some(json!(["PRICE_ADJUSTED"])), &[BlackScholes], None)]
+fn test_option_chain_delta_greeks_convention(
+    #[case] venue: &str,
+    #[case] requested: Option<serde_json::Value>,
+    #[case] updates: &[GreeksConvention],
+    #[case] expected: Option<GreeksConvention>,
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+) {
+    let engine = make_option_chain_engine(Rc::clone(&clock), Rc::clone(&cache));
+    let client_id = ClientId::from(venue);
+    let venue = Venue::from(venue);
+    let recorder = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        Rc::clone(&clock),
+        Rc::clone(&cache),
+        client_id,
+        venue,
+        Some(venue),
+        &recorder,
+        &mut engine.borrow_mut(),
+    );
+
+    let series_id = OptionSeriesId::new_derived(
+        venue,
+        "BTC".into(),
+        "BTC".into(),
+        make_series_id().expiration_ns,
+    );
+    let strikes = ["50000.000", "51000.000"];
+
+    let ids = strikes.map(|strike| {
+        let instrument = make_crypto_option(
+            &format!("BTC-20240101-{strike}-C.{venue}"),
+            "BTC",
+            "BTC",
+            strike,
+            OptionKind::Call,
+            series_id.expiration_ns,
+        );
+        let id = instrument.id();
+        cache.borrow_mut().add_instrument(instrument).unwrap();
+        id
+    });
+
+    let feed_params = requested
+        .as_ref()
+        .map(|_| Params::new([("route".to_string(), json!(37))].into()));
+
+    let params = requested.map(|value| {
+        Params::new(
+            [
+                ("greeks_convention".to_string(), value),
+                ("route".to_string(), json!(37)),
+            ]
+            .into(),
+        )
+    });
+
+    let owner_id = UUID4::new();
+    let (handler, saver) = get_typed_message_saving_handler::<OptionChainSlice>(None);
+    msgbus::register_option_chain_owner(owner_id, handler);
+    let command = SubscribeOptionChain::new(
+        series_id,
+        StrikeRange::delta(0.25, 0.03).unwrap(),
+        Some(1_000),
+        owner_id,
+        UnixNanos::default(),
+        Some(client_id),
+        Some(venue),
+        params,
+    )
+    .unwrap();
+    engine
+        .borrow_mut()
+        .execute_subscribe(SubscribeCommand::OptionChain(command))
+        .unwrap();
+    let request_id = option_chain_reference_price_request_id(&recorder);
+    engine
+        .borrow_mut()
+        .response(DataResponse::OptionChainReferencePrice(
+            OptionChainReferencePriceResponse::new(
+                request_id,
+                client_id,
+                series_id,
+                Some(Price::from(strikes[0])),
+                UnixNanos::from(1),
+                None,
+            ),
+        ));
+
+    let make_greeks = |index: usize, convention| {
+        let (delta, forward, ts_event) = match (index, convention) {
+            (0, BlackScholes) => (0.25, 50000.0, 11),
+            (0, PriceAdjusted) => (0.45, 51000.0, 12),
+            (_, BlackScholes) => (0.15, 50000.0, 11),
+            (_, PriceAdjusted) => (0.25, 51000.0, 12),
+        };
+
+        let mut greeks = make_option_chain_greeks(ids[index], forward);
+        greeks.convention = convention;
+        greeks.greeks.delta = delta;
+        greeks.ts_event = UnixNanos::from(ts_event);
+        greeks
+    };
+
+    let [first_quote, second_quote] = ids.map(|id| make_quote(id, "101.000", "103.000", 5));
+    engine.borrow_mut().process_data(Data::Quote(first_quote));
+    for &convention in updates {
+        let mut engine = engine.borrow_mut();
+        engine.process_data(Data::OptionGreeks(make_greeks(0, convention)));
+        engine.process_data(Data::OptionGreeks(make_greeks(1, convention)));
+    }
+
+    engine.borrow_mut().process_data(Data::Quote(second_quote));
+    advance_clock_and_dispatch(&clock, 2_000_000_000);
+
+    let mut child_subscriptions: Vec<_> = recorder
+        .borrow()
+        .iter()
+        .filter_map(|command| match command {
+            DataCommand::Subscribe(SubscribeCommand::OptionGreeks(command)) => Some((
+                command.single_instrument_id().unwrap(),
+                command.client_id,
+                command.params.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+
+    child_subscriptions.sort_unstable_by_key(|(id, _, _)| *id);
+    assert_eq!(
+        child_subscriptions,
+        ids.map(|id| (id, Some(client_id), feed_params.clone())),
+    );
+
+    let messages = saver.get_messages();
+    assert_eq!(messages.len(), 1);
+    let slice = &messages[0];
+    assert!(slice.puts.is_empty());
+
+    if let Some(convention) = expected {
+        let index = usize::from(convention == PriceAdjusted);
+        let strike = Price::from(strikes[index]);
+        assert_eq!(slice.calls.keys().copied().collect::<Vec<_>>(), [strike]);
+        let greeks = make_greeks(index, convention);
+        assert_eq!(slice.get_call_greeks(&strike), Some(&greeks));
+        assert_eq!(slice.atm_strike, Some(strike));
+        assert_eq!(slice.ts_event, greeks.ts_event);
+    } else {
+        assert_eq!(
+            slice.calls.keys().copied().collect::<Vec<_>>(),
+            strikes.map(Price::from)
+        );
+        assert!(slice.calls.values().all(|leg| leg.greeks.is_none()));
+        assert_eq!(slice.atm_strike, Some(Price::from(strikes[0])));
+        assert_eq!(slice.ts_event, UnixNanos::from(5));
+    }
+
+    msgbus::unregister_option_chain_owner(owner_id);
+}
+
+#[rstest]
 fn test_option_chain_without_sample_bootstraps_from_live_data(
     clock: Rc<RefCell<VirtualClock>>,
     cache: Rc<RefCell<Cache>>,
@@ -2004,6 +2602,16 @@ fn test_option_chain_greeks_bootstrap_releases_inactive_sample(
     }
 
     let series_id = make_series_id();
+
+    let params = Params::new(
+        [
+            ("greeks_convention".to_string(), json!("PRICE_ADJUSTED")),
+            ("route".to_string(), json!(37)),
+        ]
+        .into(),
+    );
+
+    let feed_params = Params::new([("route".to_string(), json!(37))].into());
     data_engine
         .borrow_mut()
         .execute(DataCommand::Subscribe(SubscribeCommand::OptionChain(
@@ -2018,12 +2626,24 @@ fn test_option_chain_greeks_bootstrap_releases_inactive_sample(
                 UnixNanos::default(),
                 Some(client_id),
                 Some(venue),
-                None,
+                Some(params.clone()),
             )
             .unwrap(),
         )));
 
-    let request_id = option_chain_reference_price_request_id(&recorder);
+    let request_id = {
+        let recorded = recorder.borrow();
+
+        let [DataCommand::Request(RequestCommand::OptionChainReferencePrice(request))] =
+            recorded.as_slice()
+        else {
+            panic!("Expected one option-chain reference price request");
+        };
+
+        assert_eq!(request.params.as_ref(), Some(&params));
+        request.request_id
+    };
+
     recorder.borrow_mut().clear();
 
     data_engine
@@ -2044,15 +2664,21 @@ fn test_option_chain_greeks_bootstrap_releases_inactive_sample(
             cmd,
             DataCommand::Subscribe(SubscribeCommand::OptionGreeks(cmd))
                 if cmd.single_instrument_id().unwrap() == sample_id && cmd.client_id == Some(client_id)
+                    && cmd.params.as_ref() == Some(&feed_params)
         )
     }));
     recorder.borrow_mut().clear();
 
+    let greeks = make_option_chain_greeks(sample_id, 50000.0);
+    data_engine.borrow_mut().process(&greeks);
+    assert!(recorder.borrow().is_empty());
+
     data_engine
         .borrow_mut()
-        .process_data(Data::OptionGreeks(make_option_chain_greeks(
-            sample_id, 50000.0,
-        )));
+        .process_data(Data::OptionGreeks(OptionGreeks {
+            convention: PriceAdjusted,
+            ..greeks
+        }));
 
     let recorded = recorder.borrow();
     let quote_subscriptions = recorded
@@ -2060,15 +2686,13 @@ fn test_option_chain_greeks_bootstrap_releases_inactive_sample(
         .filter(|cmd| matches!(cmd, DataCommand::Subscribe(SubscribeCommand::Quotes(_))))
         .count();
 
-    let greeks_subscriptions = recorded
+    let greeks_subscriptions: Vec<_> = recorded
         .iter()
-        .filter(|cmd| {
-            matches!(
-                cmd,
-                DataCommand::Subscribe(SubscribeCommand::OptionGreeks(_))
-            )
+        .filter_map(|cmd| match cmd {
+            DataCommand::Subscribe(SubscribeCommand::OptionGreeks(cmd)) => Some(cmd),
+            _ => None,
         })
-        .count();
+        .collect();
 
     let greeks_unsubscriptions: Vec<InstrumentId> = recorded
         .iter()
@@ -2081,7 +2705,12 @@ fn test_option_chain_greeks_bootstrap_releases_inactive_sample(
         .collect();
 
     assert_eq!(quote_subscriptions, 2);
-    assert_eq!(greeks_subscriptions, 2);
+    assert_eq!(greeks_subscriptions.len(), 2);
+    assert!(
+        greeks_subscriptions
+            .iter()
+            .all(|cmd| cmd.params.as_ref() == Some(&feed_params))
+    );
     assert_eq!(greeks_unsubscriptions, vec![sample_id]);
 }
 
@@ -2412,8 +3041,8 @@ fn test_option_chain_deferred_bootstrap_from_greeks_keeps_bootstrap_event(
         Price::from("101.00"),
         Quantity::from("1.0"),
         Quantity::from("1.0"),
-        UnixNanos::from(2u64),
-        UnixNanos::from(2u64),
+        UnixNanos::from(2_u64),
+        UnixNanos::from(2_u64),
     );
     data_engine.borrow_mut().process_data(Data::Quote(quote));
 
@@ -3376,7 +4005,7 @@ fn make_btc_option(strike: &str, kind: OptionKind) -> InstrumentAny {
     };
 
     let symbol = format!("BTC-20240101-{strike}-{kind_char}.DERIBIT");
-    let expiration_ns = UnixNanos::from(1_704_067_200_000_000_000u64);
+    let expiration_ns = UnixNanos::from(1_704_067_200_000_000_000_u64);
     make_crypto_option(&symbol, "BTC", "BTC", strike, kind, expiration_ns)
 }
 
@@ -3396,8 +4025,8 @@ fn make_option_chain_greeks(instrument_id: InstrumentId, underlying_price: f64) 
         ask_iv: Some(0.67),
         underlying_price: Some(underlying_price),
         open_interest: Some(1000.0),
-        ts_event: UnixNanos::from(1u64),
-        ts_init: UnixNanos::from(1u64),
+        ts_event: UnixNanos::from(1_u64),
+        ts_init: UnixNanos::from(1_u64),
     }
 }
 
@@ -3406,7 +4035,7 @@ fn make_series_id() -> OptionSeriesId {
         Venue::new("DERIBIT"),
         ustr::Ustr::from("BTC"),
         ustr::Ustr::from("BTC"),
-        UnixNanos::from(1_704_067_200_000_000_000u64),
+        UnixNanos::from(1_704_067_200_000_000_000_u64),
     )
 }
 
@@ -3455,6 +4084,73 @@ fn test_option_chain_raw_slice_timestamps(
         .collect();
     assert_eq!(timestamps, [(10, 100), (20, 200), (20, 300), (20, 400)]);
     drop(actor);
+    fixture.dispose();
+}
+
+#[rstest]
+fn test_option_chain_greeks_expiry_applies_across_conventions(
+    #[values(false, true)] overlapping_owner: bool,
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+) {
+    let fixture = OptionChainFixture::new(clock, &cache);
+    let series = make_series_id();
+    let strike = Price::from("50000.000");
+    fixture.subscribe(0, StrikeRange::Fixed(vec![strike]), None);
+
+    if overlapping_owner {
+        let params =
+            Params::new([("greeks_convention".to_string(), json!("PRICE_ADJUSTED"))].into());
+        get_actor_unchecked::<OptionChainActor>(&fixture.actors[1])
+            .subscribe_option_chain(
+                series,
+                StrikeRange::Fixed(vec![strike]),
+                None,
+                Some(fixture.client_id),
+                Some(params),
+            )
+            .unwrap();
+    }
+
+    let instrument = make_btc_option("50000.000", OptionKind::Call);
+    let instrument_id = instrument.id();
+    let quote = make_quote(instrument_id, "101", "103", 10);
+
+    let accepted = OptionGreeks {
+        ts_event: series.expiration_ns - DurationNanos::new(1),
+        ..make_option_chain_greeks(instrument_id, 50000.0)
+    };
+
+    {
+        let mut engine = fixture.engine.borrow_mut();
+        engine.process_data(Data::Quote(quote));
+        engine.process_data(Data::OptionGreeks(OptionGreeks {
+            convention: PriceAdjusted,
+            ts_event: series.expiration_ns,
+            ..accepted
+        }));
+
+        engine.process(&instrument);
+        engine.process_data(Data::OptionGreeks(accepted));
+        let update = make_quote(instrument_id, "102", "104", 11);
+        engine.process_data(Data::Quote(update));
+
+        assert!(!engine.has_option_chain_manager(&series));
+        assert!(engine.subscribed_quotes().is_empty());
+        assert!(
+            engine.get_clients()[0]
+                .subscriptions_option_greeks
+                .is_empty()
+        );
+    }
+
+    for &id in &fixture.actors[..if overlapping_owner { 2 } else { 1 }] {
+        let actor = get_actor_unchecked::<OptionChainActor>(&id);
+        assert_eq!(actor.slices.len(), 1);
+        assert_eq!(actor.slices[0].calls[&strike].quote, quote);
+        assert_eq!(actor.slices[0].get_call_greeks(&strike), None);
+    }
+
     fixture.dispose();
 }
 
@@ -3892,6 +4588,164 @@ fn test_option_chain_actors_bootstrap_independently(
 }
 
 #[rstest]
+#[case::black_scholes_first([BlackScholes, PriceAdjusted], 0)]
+#[case::price_adjusted_first([PriceAdjusted, BlackScholes], 1)]
+fn test_option_chain_deferred_bootstrap_preserves_shared_greeks_coverage(
+    #[case] conventions: [GreeksConvention; 2],
+    #[case] first_to_bootstrap: usize,
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+) {
+    let fixture = OptionChainFixture::new(clock, &cache);
+    let sample = make_btc_option("49000.000", OptionKind::Call);
+    let instrument_id = make_btc_option("50000.000", OptionKind::Call).id();
+    fixture.engine.borrow_mut().process(&sample);
+
+    let range = StrikeRange::AtmRelative {
+        strikes_above: 0,
+        strikes_below: 0,
+    };
+
+    fixture.subscribe(0, range.clone(), None);
+    let mut params = fixture.params(1).to_shared_map();
+    params.insert(
+        "greeks_convention".to_string(),
+        Arc::new(json!("PRICE_ADJUSTED")),
+    );
+    get_actor_unchecked::<OptionChainActor>(&fixture.actors[1])
+        .subscribe_option_chain(
+            make_series_id(),
+            range,
+            None,
+            Some(fixture.client_id),
+            Some(Params::from_shared(params)),
+        )
+        .unwrap();
+
+    advance_clock_and_dispatch(&fixture.clock, 30_000_000_000);
+    for convention in conventions {
+        fixture.engine.borrow_mut().process(&OptionGreeks {
+            convention,
+            ..make_option_chain_greeks(sample.id(), 50000.0)
+        });
+    }
+
+    let recorded: Vec<_> = fixture
+        .recorder
+        .borrow()
+        .iter()
+        .filter_map(|command| match command {
+            DataCommand::Subscribe(SubscribeCommand::OptionGreeks(command)) => Some((
+                command.single_instrument_id().unwrap(),
+                command.client_id,
+                command.params.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(
+        recorded,
+        [
+            (
+                sample.id(),
+                Some(fixture.client_id),
+                Some(fixture.params(0))
+            ),
+            (
+                instrument_id,
+                Some(fixture.client_id),
+                Some(fixture.params(first_to_bootstrap)),
+            ),
+        ],
+    );
+
+    let quote = make_quote(instrument_id, "101", "103", 2);
+    fixture.engine.borrow_mut().process_data(Data::Quote(quote));
+    let strike = Price::from("50000.000");
+
+    for convention in conventions {
+        fixture.engine.borrow_mut().process(&OptionGreeks {
+            convention,
+            ..make_option_chain_greeks(instrument_id, 50000.0)
+        });
+    }
+
+    for (index, convention) in [BlackScholes, PriceAdjusted].into_iter().enumerate() {
+        let actor = get_actor_unchecked::<OptionChainActor>(&fixture.actors[index]);
+        assert_eq!(actor.slices.len(), 2);
+        assert_eq!(actor.slices[1].calls[&strike].quote, quote);
+        assert_eq!(
+            actor.slices[1].get_call_greeks(&strike),
+            Some(&OptionGreeks {
+                convention,
+                ..make_option_chain_greeks(instrument_id, 50000.0)
+            }),
+        );
+    }
+
+    fixture.dispose();
+}
+
+#[rstest]
+#[case::quote(None, false)]
+#[case::selected_greeks_typed(Some(BlackScholes), false)]
+#[case::other_greeks_typed(Some(PriceAdjusted), false)]
+#[case::selected_greeks_dynamic(Some(BlackScholes), true)]
+#[case::other_greeks_dynamic(Some(PriceAdjusted), true)]
+fn test_option_chain_queued_timer_expiry_precedes_delayed_data(
+    #[case] convention: Option<GreeksConvention>,
+    #[case] process_as_any: bool,
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+) {
+    let series = make_series_id();
+    let start = series.expiration_ns - DurationNanos::from_secs(2);
+    clock.borrow_mut().advance_time(start, true);
+    let fixture = OptionChainFixture::new(clock, &cache);
+    let strike = Price::from("50000.000");
+    let range = StrikeRange::Fixed(vec![strike]);
+    fixture.subscribe(0, range.clone(), None);
+    fixture.subscribe(1, range, Some(1_000));
+    let instrument_id = make_btc_option("50000.000", OptionKind::Call).id();
+    let quote = make_quote(instrument_id, "101", "103", start.as_u64());
+    fixture.engine.borrow_mut().process_data(Data::Quote(quote));
+
+    advance_clock_and_dispatch(&fixture.clock, 2_000_000_000);
+
+    let before_expiry = series.expiration_ns - DurationNanos::new(1);
+
+    {
+        let mut engine = fixture.engine.borrow_mut();
+
+        if let Some(convention) = convention {
+            let greeks = OptionGreeks {
+                convention,
+                ts_event: before_expiry,
+                ..make_option_chain_greeks(instrument_id, 50000.0)
+            };
+
+            if process_as_any {
+                engine.process(&greeks);
+            } else {
+                engine.process_data(Data::OptionGreeks(greeks));
+            }
+        } else {
+            let delayed_quote = make_quote(instrument_id, "102", "104", before_expiry.as_u64());
+            engine.process_data(Data::Quote(delayed_quote));
+        }
+    }
+
+    let actor = get_actor_unchecked::<OptionChainActor>(&fixture.actors[0]);
+    assert_eq!(actor.slices.len(), 1);
+    assert_eq!(actor.slices[0].calls[&strike].quote, quote);
+    assert_eq!(actor.slices[0].get_call_greeks(&strike), None);
+    assert!(!fixture.engine.borrow().has_option_chain_manager(&series));
+    drop(actor);
+    fixture.dispose();
+}
+
+#[rstest]
 #[case::status(false)]
 #[case::timer(true)]
 fn test_option_chain_expiry_releases_all_owners(
@@ -4037,7 +4891,7 @@ fn test_option_chain_retirement_preserves_direct_quotes(
     assert_eq!(command.params.as_ref(), Some(&direct_params));
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum ChainBootstrap {
     Response(Option<Price>),
     Timeout,
@@ -4633,6 +5487,22 @@ impl OptionChainFixture {
                 Some(self.params(index)),
             )
             .unwrap();
+    }
+
+    fn resolve_reference_price(&self, price: Price) {
+        let request_id = option_chain_reference_price_request_id(&self.recorder);
+        self.engine
+            .borrow_mut()
+            .response(DataResponse::OptionChainReferencePrice(
+                OptionChainReferencePriceResponse::new(
+                    request_id,
+                    self.client_id,
+                    make_series_id(),
+                    Some(price),
+                    UnixNanos::from(1),
+                    None,
+                ),
+            ));
     }
 
     fn dispose(&self) {

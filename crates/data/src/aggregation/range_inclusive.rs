@@ -132,6 +132,19 @@ impl BarAggregator for RangeInclusiveBarAggregator {
 
     impl_forming_bar!();
 
+    fn bar_forming(&self) -> Option<Bar> {
+        self.core.builder.peek()
+    }
+
+    fn updates_applied(&self) -> u64 {
+        self.core.builder.updates_applied
+    }
+
+    fn skip_update(&mut self, ts_init: UnixNanos, _completed_bar: bool) {
+        let builder = &mut self.core.builder;
+        builder.ts_last = builder.ts_last.max(ts_init);
+    }
+
     fn is_running(&self) -> bool {
         self.core.is_running
     }
@@ -142,7 +155,12 @@ impl BarAggregator for RangeInclusiveBarAggregator {
 
     /// Apply the given update to the aggregator.
     fn update(&mut self, price: Price, size: Quantity, ts_init: UnixNanos) {
-        if self.core.is_stale(ts_init) {
+        if self.core.is_stale(ts_init)
+            || !self
+                .core
+                .builder
+                .accepts_update_precision(price.precision, size.precision)
+        {
             return;
         }
 
@@ -155,7 +173,7 @@ impl BarAggregator for RangeInclusiveBarAggregator {
     }
 
     fn update_bar(&mut self, bar: Bar, volume: Quantity, ts_init: UnixNanos) {
-        if self.core.is_stale(ts_init) {
+        if self.core.is_stale(ts_init) || !self.core.builder.accepts_bar_precision(&bar, volume) {
             return;
         }
 

@@ -28,15 +28,9 @@
 //!
 //! Task preparation and collection must not change state that controls later report delivery,
 //! such as deduplication markers. This is an adapter obligation the facade cannot enforce.
-//!
-//! # Instrument updates
-//!
-//! Report collection defers instrument updates only while an inline request borrows the client.
-//! The facade flushes them before returning a receipt; the node flushes them on cancellation.
 
 use std::{
     cell::{Cell, RefCell},
-    collections::VecDeque,
     fmt::Debug,
     rc::Rc,
 };
@@ -71,7 +65,6 @@ use crate::task::{TaskJoinOutcome, TaskSlot};
 #[derive(Clone)]
 pub(crate) struct LiveExecutionClient {
     client: Rc<RefCell<Box<dyn ExecutionClient>>>,
-    pending_instruments: Rc<RefCell<VecDeque<InstrumentAny>>>,
     report_task: Rc<RefCell<TaskSlot<()>>>,
     report_collecting: Rc<Cell<bool>>,
     client_id: ClientId,
@@ -100,7 +93,6 @@ impl LiveExecutionClient {
 
         Self {
             client: Rc::new(RefCell::new(client)),
-            pending_instruments: Rc::new(RefCell::new(VecDeque::new())),
             report_task: Rc::new(RefCell::new(TaskSlot::new())),
             report_collecting: Rc::new(Cell::new(false)),
             client_id,
@@ -110,83 +102,39 @@ impl LiveExecutionClient {
         }
     }
 
-    #[expect(
-        clippy::await_holding_refcell_ref,
-        reason = "live report polling runs on the single-threaded node runtime"
-    )]
     pub(crate) async fn collect_order_status_report(
         &self,
         cmd: &GenerateOrderStatusReport,
     ) -> anyhow::Result<CollectedReport<Option<OrderStatusReport>>> {
         let task = self.client.borrow().generate_order_status_report_task(cmd);
-        if let Some(task) = task {
-            return self.collect_report(task).await;
-        }
-
-        log::debug!("{} collects single-order reports inline", self.client_id);
-        let guard = self.reserve_report_task().await?;
-        let result = { self.client.borrow().generate_order_status_report(cmd).await };
-        self.flush_pending_instruments();
-        let finish = Box::new(move || result);
-        let guard = Rc::new(guard);
-        Ok(CollectedReport::new(finish, guard))
+        self.collect_report_or_inline(task, "single-order reports", async |client| {
+            client.generate_order_status_report(cmd).await
+        })
+        .await
     }
 
-    #[expect(
-        clippy::await_holding_refcell_ref,
-        reason = "live report polling runs on the single-threaded node runtime"
-    )]
     pub(crate) async fn collect_order_status_reports(
         &self,
         cmd: &GenerateOrderStatusReports,
     ) -> anyhow::Result<CollectedReport<Vec<OrderStatusReport>>> {
         let task = self.client.borrow().generate_order_status_reports_task(cmd);
-        if let Some(task) = task {
-            return self.collect_report(task).await;
-        }
-
-        log::debug!("{} collects bulk order reports inline", self.client_id);
-        let guard = self.reserve_report_task().await?;
-
-        let result = {
-            self.client
-                .borrow()
-                .generate_order_status_reports(cmd)
-                .await
-        };
-
-        self.flush_pending_instruments();
-        let finish = Box::new(move || result);
-        let guard = Rc::new(guard);
-        Ok(CollectedReport::new(finish, guard))
+        self.collect_report_or_inline(task, "bulk order reports", async |client| {
+            client.generate_order_status_reports(cmd).await
+        })
+        .await
     }
 
-    #[expect(
-        clippy::await_holding_refcell_ref,
-        reason = "live report polling runs on the single-threaded node runtime"
-    )]
     pub(crate) async fn collect_fill_reports(
         &self,
         cmd: GenerateFillReports,
     ) -> anyhow::Result<CollectedReport<Vec<FillReport>>> {
         let task = self.client.borrow().generate_fill_reports_task(&cmd);
-        if let Some(task) = task {
-            return self.collect_report(task).await;
-        }
-
-        log::debug!("{} collects fill reports inline", self.client_id);
-        let guard = self.reserve_report_task().await?;
-        let result = { self.client.borrow().generate_fill_reports(cmd).await };
-        self.flush_pending_instruments();
-        let finish = Box::new(move || result);
-        let guard = Rc::new(guard);
-        Ok(CollectedReport::new(finish, guard))
+        self.collect_report_or_inline(task, "fill reports", async move |client| {
+            client.generate_fill_reports(cmd).await
+        })
+        .await
     }
 
-    #[expect(
-        clippy::await_holding_refcell_ref,
-        reason = "live report polling runs on the single-threaded node runtime"
-    )]
     pub(crate) async fn collect_position_status_reports(
         &self,
         cmd: &GeneratePositionStatusReports,
@@ -196,24 +144,30 @@ impl LiveExecutionClient {
             .borrow()
             .generate_position_status_reports_task(cmd);
 
+        self.collect_report_or_inline(task, "position reports", async |client| {
+            client.generate_position_status_reports(cmd).await
+        })
+        .await
+    }
+
+    #[expect(
+        clippy::await_holding_refcell_ref,
+        reason = "live report polling runs on the single-threaded node runtime"
+    )]
+    async fn collect_report_or_inline<T: 'static>(
+        &self,
+        task: Option<ExecutionReportTask<T>>,
+        kind: &str,
+        collect_inline: impl AsyncFnOnce(&dyn ExecutionClient) -> anyhow::Result<T>,
+    ) -> anyhow::Result<CollectedReport<T>> {
         if let Some(task) = task {
             return self.collect_report(task).await;
         }
 
-        log::debug!("{} collects position reports inline", self.client_id);
+        log::debug!("{} collects {kind} inline", self.client_id);
         let guard = self.reserve_report_task().await?;
-
-        let result = {
-            self.client
-                .borrow()
-                .generate_position_status_reports(cmd)
-                .await
-        };
-
-        self.flush_pending_instruments();
-        let finish = Box::new(move || result);
-        let guard = Rc::new(guard);
-        Ok(CollectedReport::new(finish, guard))
+        let result = collect_inline(self.client.borrow().as_ref()).await;
+        Ok(Self::complete_inline_report(Rc::new(guard), result))
     }
 
     async fn collect_report<T>(
@@ -221,12 +175,26 @@ impl LiveExecutionClient {
         task: ExecutionReportTask<T>,
     ) -> anyhow::Result<CollectedReport<T>> {
         let guard = self.reserve_report_task().await?;
+        let guard = Rc::new(guard);
+        self.collect_worker_report(task, guard).await
+    }
 
+    async fn collect_worker_report<T>(
+        &self,
+        task: ExecutionReportTask<T>,
+        guard: Rc<ReportTaskGuard>,
+    ) -> anyhow::Result<CollectedReport<T>> {
         self.report_task.borrow_mut().spawn(task.collection)?;
         self.join_report_task().await?;
-        self.flush_pending_instruments();
-        let guard = Rc::new(guard);
         Ok(CollectedReport::new(task.finish, guard))
+    }
+
+    fn complete_inline_report<T: 'static>(
+        guard: Rc<ReportTaskGuard>,
+        result: anyhow::Result<T>,
+    ) -> CollectedReport<T> {
+        let finish = Box::new(move || result);
+        CollectedReport::new(finish, guard)
     }
 
     async fn reserve_report_task(&self) -> anyhow::Result<ReportTaskGuard> {
@@ -277,21 +245,6 @@ impl LiveExecutionClient {
             _ => Ok(()),
         }
     }
-
-    pub(crate) fn flush_pending_instruments(&self) {
-        let mut pending = self.pending_instruments.borrow_mut();
-        if pending.is_empty() {
-            return;
-        }
-
-        let count = pending.len();
-        let mut client = self.client.borrow_mut();
-        while let Some(instrument) = pending.pop_front() {
-            client.on_instrument(instrument);
-        }
-
-        log::debug!("Flushed {count} deferred execution client instrument update(s)");
-    }
 }
 
 /// Sequential fill collections retaining admission until the collector and all receipts are dropped.
@@ -339,23 +292,15 @@ impl ReportCollector {
         cmd: GenerateFillReports,
     ) -> anyhow::Result<CollectedReport<Vec<FillReport>>> {
         let task = self.client.client.borrow().generate_fill_reports_task(&cmd);
-        let finish = if let Some(task) = task {
-            self.client
-                .report_task
-                .borrow_mut()
-                .spawn(task.collection)?;
-            self.client.join_report_task().await?;
-            task.finish
-        } else {
-            log::debug!("{} collects fill reports inline", self.client.client_id);
-            let result = { self.client.client.borrow().generate_fill_reports(cmd).await };
-            let finish: Box<dyn FnOnce() -> anyhow::Result<Vec<FillReport>>> =
-                Box::new(move || result);
-            finish
-        };
+        if let Some(task) = task {
+            let guard = Rc::clone(&self.guard);
+            return self.client.collect_worker_report(task, guard).await;
+        }
 
-        self.client.flush_pending_instruments();
-        Ok(CollectedReport::new(finish, Rc::clone(&self.guard)))
+        log::debug!("{} collects fill reports inline", self.client.client_id);
+        let result = { self.client.client.borrow().generate_fill_reports(cmd).await };
+        let guard = Rc::clone(&self.guard);
+        Ok(LiveExecutionClient::complete_inline_report(guard, result))
     }
 }
 
@@ -440,6 +385,12 @@ impl ExecutionClient for LiveExecutionClient {
 
     fn handles_order_venue(&self, venue: Venue) -> bool {
         self.client.borrow().handles_order_venue(venue)
+    }
+
+    fn supports_order_status_query(&self, instrument_id: InstrumentId) -> bool {
+        self.client
+            .borrow()
+            .supports_order_status_query(instrument_id)
     }
 
     fn provides_bulk_position_coverage(&self, instrument_id: InstrumentId) -> bool {
@@ -570,13 +521,10 @@ impl ExecutionClient for LiveExecutionClient {
         lookback_mins: Option<u64>,
     ) -> anyhow::Result<Option<ExecutionMassStatus>> {
         let _guard = self.reserve_report_task().await?;
-        let result = self
-            .client
+        self.client
             .borrow()
             .generate_mass_status(lookback_mins)
-            .await;
-        self.flush_pending_instruments();
-        result
+            .await
     }
 
     fn register_external_order(
@@ -597,20 +545,16 @@ impl ExecutionClient for LiveExecutionClient {
     }
 
     fn on_instrument(&mut self, instrument: InstrumentAny) {
-        let instrument_id = instrument.id();
+        let Ok(mut client) = self.client.try_borrow_mut() else {
+            log::warn!(
+                "Cannot seed instrument {} while execution client {} is busy",
+                instrument.id(),
+                self.client_id
+            );
+            return;
+        };
 
-        match self.client.try_borrow_mut() {
-            Ok(mut client) => {
-                client.on_instrument(instrument);
-            }
-            Err(_) => {
-                log::debug!(
-                    "Deferring execution client instrument update for {instrument_id}: \
-                     client request in progress"
-                );
-                self.pending_instruments.borrow_mut().push_back(instrument);
-            }
-        }
+        client.on_instrument(instrument);
     }
 
     fn calculate_commission(
@@ -663,9 +607,9 @@ mod tests {
         worker: bool,
         fail: bool,
         reports: Rc<Cell<u8>>,
-        instruments: Rc<RefCell<Vec<InstrumentId>>>,
         report_release: Option<Rc<tokio::sync::Notify>>,
         commission_args: Rc<RefCell<Option<CommissionArgs>>>,
+        instrument: Rc<RefCell<Option<InstrumentAny>>>,
     }
 
     type CommissionArgs = (InstrumentId, Quantity, Price, LiquiditySide);
@@ -810,7 +754,7 @@ mod tests {
         }
 
         fn on_instrument(&mut self, instrument: InstrumentAny) {
-            self.instruments.borrow_mut().push(instrument.id());
+            *self.instrument.borrow_mut() = Some(instrument);
         }
 
         fn calculate_commission(
@@ -847,6 +791,39 @@ mod tests {
         ) -> anyhow::Result<()> {
             Ok(())
         }
+    }
+
+    #[rstest]
+    fn facade_forwards_explicit_instrument_seeding() {
+        let adapter = ReportExecutionClient::default();
+        let seeded = Rc::clone(&adapter.instrument);
+        let mut client = LiveExecutionClient::new(Box::new(adapter));
+        let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+
+        client.on_instrument(instrument.clone());
+
+        assert!(
+            seeded
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .same_definition(&instrument)
+        );
+    }
+
+    #[rstest]
+    fn facade_rejects_explicit_instrument_seeding_while_borrowed() {
+        let adapter = ReportExecutionClient::default();
+        let seeded = Rc::clone(&adapter.instrument);
+        let mut client = LiveExecutionClient::new(Box::new(adapter));
+        let reader = client.clone();
+        let report_borrow = reader.client.borrow();
+        let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+
+        client.on_instrument(instrument);
+
+        assert!(seeded.borrow().is_none());
+        drop(report_borrow);
     }
 
     #[rstest]
@@ -1100,7 +1077,7 @@ mod tests {
     #[case::inline(false)]
     #[case::worker_after_inline_cancel(true)]
     #[tokio::test(flavor = "current_thread")]
-    async fn collection_flushes_deferred_instruments_before_receipt(
+    async fn collection_retains_report_admission_until_receipt_finishes(
         #[case] worker: bool,
         #[values(false, true)] fail: bool,
     ) {
@@ -1112,9 +1089,7 @@ mod tests {
             ..Default::default()
         };
 
-        let instruments = Rc::clone(&adapter.instruments);
         let client = LiveExecutionClient::new(Box::new(adapter));
-        let mut client_view = client.clone();
         let command = GenerateOrderStatusReportsBuilder::default()
             .ts_init(17.into())
             .open_only(true)
@@ -1127,11 +1102,18 @@ mod tests {
         })
         .await;
 
-        let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
-        let instrument_id = instrument.id();
-        client_view.on_instrument(instrument);
-        assert!(instruments.borrow().is_empty());
-        assert_eq!(client.pending_instruments.borrow().len(), 1);
+        let competing_command = GenerateOrderStatusReportBuilder::default()
+            .ts_init(23.into())
+            .build()
+            .unwrap();
+        let error = client
+            .generate_order_status_report(&competing_command)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "REPORT report collection is already running"
+        );
 
         let receipt = if worker {
             drop(collection);
@@ -1150,8 +1132,6 @@ mod tests {
             collection.await.unwrap()
         };
 
-        assert_eq!(*instruments.borrow(), vec![instrument_id]);
-        assert!(client.pending_instruments.borrow().is_empty());
         assert!(client.report_collecting.get());
         let result = receipt.finish();
 
@@ -1483,8 +1463,9 @@ mod tests {
 
             assert!(reservation.as_mut().poll(context).is_pending());
             assert!(client.report_collecting.get());
-            let mut overlapping =
-                Box::pin(client.collect_report(ExecutionReportTask::new(async { Ok(89) }, Ok)));
+            let mut overlapping = std::pin::pin!(
+                client.collect_report(ExecutionReportTask::new(async { Ok(89) }, Ok))
+            );
 
             let std::task::Poll::Ready(Err(rejected)) = overlapping.as_mut().poll(context) else {
                 panic!("overlapping collection was not rejected");
@@ -1520,7 +1501,7 @@ mod tests {
         let task = ExecutionReportTask {
             collection: Box::pin(async {}),
             finish: Box::new(move || {
-                let mut overlapping = Box::pin(
+                let mut overlapping = std::pin::pin!(
                     client_for_finish
                         .collect_report(ExecutionReportTask::new(async { Ok(71) }, Ok)),
                 );

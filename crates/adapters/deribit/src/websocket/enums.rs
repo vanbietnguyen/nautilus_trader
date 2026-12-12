@@ -85,11 +85,11 @@ impl Display for DeribitUpdateInterval {
     Clone,
     Copy,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -201,7 +201,7 @@ impl DeribitWsChannel {
     ///
     /// # Arguments
     ///
-    /// * `kind` - Instrument kind: "future", "option", "spot", "future_combo", "option_combo", or "any"
+    /// * `kind` - Instrument kind: `"future"`, `"option"`, `"spot"`, `"future_combo"`, `"option_combo"`, or `"any"`
     /// * `currency` - Currency: "BTC", "ETH", "USDC", "USDT", "EURR", or "any"
     #[must_use]
     pub fn format_instrument_state_channel(kind: &str, currency: &str) -> String {
@@ -288,11 +288,11 @@ impl DeribitWsChannel {
 #[derive(
     Clone,
     Debug,
-    Display,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -381,7 +381,7 @@ impl DeribitWsMethod {
 
 /// Deribit order book update action types.
 #[derive(
-    Clone, Debug, Display, PartialEq, Eq, Hash, AsRefStr, EnumString, Serialize, Deserialize,
+    Clone, Debug, PartialEq, Eq, Hash, AsRefStr, Display, EnumString, Serialize, Deserialize,
 )]
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
@@ -409,7 +409,7 @@ impl From<DeribitBookAction> for BookAction {
 
 /// Deribit order book message type.
 #[derive(
-    Clone, Copy, Debug, Display, PartialEq, Eq, Hash, AsRefStr, EnumString, Serialize, Deserialize,
+    Clone, Copy, Debug, PartialEq, Eq, Hash, AsRefStr, Display, EnumString, Serialize, Deserialize,
 )]
 #[serde(rename_all = "snake_case")]
 pub enum DeribitBookMsgType {
@@ -419,6 +419,20 @@ pub enum DeribitBookMsgType {
     /// Incremental update.
     #[serde(rename = "change")]
     Change,
+}
+
+/// Deribit heartbeat types.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Hash, AsRefStr, Display, EnumString, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum DeribitHeartbeatType {
+    /// Server heartbeat notification.
+    #[serde(rename = "heartbeat")]
+    Heartbeat,
+    /// Server requesting client response.
+    #[serde(rename = "test_request")]
+    TestRequest,
 }
 
 #[cfg(test)]
@@ -463,18 +477,4 @@ mod tests {
         assert!(!DeribitWsChannel::requires_auth("platform_state"));
         assert!(!DeribitWsChannel::requires_auth("announcements"));
     }
-}
-
-/// Deribit heartbeat types.
-#[derive(
-    Clone, Debug, Display, PartialEq, Eq, Hash, AsRefStr, EnumString, Serialize, Deserialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum DeribitHeartbeatType {
-    /// Server heartbeat notification.
-    #[serde(rename = "heartbeat")]
-    Heartbeat,
-    /// Server requesting client response.
-    #[serde(rename = "test_request")]
-    TestRequest,
 }

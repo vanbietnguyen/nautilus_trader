@@ -17,7 +17,7 @@ use core::fmt::NumBuffer;
 use std::{collections::VecDeque, ffi::c_char, num::NonZeroUsize};
 
 use ahash::AHashMap;
-use databento::dbn;
+use databento::dbn::{self, MboRec};
 use nautilus_core::{DurationNanos, UnixNanos};
 use nautilus_model::{
     data::{
@@ -107,14 +107,14 @@ pub(super) fn derive_cmbp_trade_id(
     fnv1a_mix(&mut hash, &ts_recv.to_le_bytes());
     fnv1a_mix(&mut hash, &price.to_le_bytes());
     fnv1a_mix(&mut hash, &size.to_le_bytes());
-    fnv1a_mix(&mut hash, &[side as u8]);
+    fnv1a_mix(&mut hash, &side.to_ne_bytes());
     trade_id_from_hash(hash)
 }
 
 fn trade_id_from_hash(hash: u64) -> TradeId {
     const HEX: &[u8; 16] = b"0123456789abcdef";
 
-    let mut bytes = [0u8; 16];
+    let mut bytes = [0_u8; 16];
     let mut value = hash;
     for byte in bytes.iter_mut().rev() {
         *byte = HEX[(value & 0x0f) as usize];
@@ -127,7 +127,7 @@ fn trade_id_from_hash(hash: u64) -> TradeId {
 #[inline(always)]
 #[must_use]
 pub(super) fn is_trade_msg(action: c_char) -> bool {
-    action as u8 as char == 'T'
+    action.to_ne_bytes()[0] == b'T'
 }
 
 /// Returns `true` if both bid and ask prices are defined (not `i64::MAX`).
@@ -478,8 +478,8 @@ pub fn decode_mbp10_msg(
 ) -> anyhow::Result<OrderBookDepth> {
     let mut bids = [BookOrder::default(); DEPTH10_LEN];
     let mut asks = [BookOrder::default(); DEPTH10_LEN];
-    let mut bid_counts = [0u32; DEPTH10_LEN];
-    let mut ask_counts = [0u32; DEPTH10_LEN];
+    let mut bid_counts = [0_u32; DEPTH10_LEN];
+    let mut ask_counts = [0_u32; DEPTH10_LEN];
 
     for (index, level) in msg.levels.iter().enumerate() {
         // Empty Databento levels carry the i64::MAX sentinel; leave NULL_ORDER
@@ -646,7 +646,7 @@ pub fn decode_tcbbo_msg(
     let trade = maybe_trade.ok_or_else(|| {
         anyhow::anyhow!(
             "Invalid `TcbboMsg`: expected trade action, was {}",
-            msg.action as u8 as char
+            char::from(msg.action.to_ne_bytes()[0])
         )
     })?;
 

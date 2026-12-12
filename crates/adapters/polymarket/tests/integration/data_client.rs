@@ -63,7 +63,7 @@ use nautilus_model::{
     data::{Data as NautilusData, DataType},
     enums::BookType,
     identifiers::InstrumentId,
-    instruments::InstrumentAny,
+    instruments::{Instrument, InstrumentAny},
 };
 use nautilus_network::{retry::RetryConfig, websocket::TransportBackend};
 use nautilus_polymarket::{
@@ -107,11 +107,9 @@ fn future_end_date_string() -> String {
 fn set_future_end_date(value: &mut Value) {
     let end_date = future_end_date_string();
     let end_date_iso = end_date[..10].to_string();
-
     if let Some(root) = value.as_object_mut() {
         root.insert("endDate".to_string(), Value::String(end_date.clone()));
         root.insert("endDateIso".to_string(), Value::String(end_date_iso));
-
         if let Some(events) = root.get_mut("events").and_then(Value::as_array_mut) {
             for event in events {
                 if let Some(event_obj) = event.as_object_mut() {
@@ -199,7 +197,6 @@ async fn handle_book(
 
 async fn handle_trades(State(state): State<TestServerState>) -> Response {
     state.trades_request_count.fetch_add(1, Ordering::Relaxed);
-
     if state.trades_error.load(Ordering::Relaxed) {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
@@ -241,7 +238,6 @@ async fn handle_market_upgrade(
 async fn handle_market_socket(mut socket: WebSocket, state: TestServerState) {
     while let Some(result) = socket.next().await {
         let Ok(msg) = result else { break };
-
         match msg {
             Message::Text(text) => {
                 let Ok(payload) = serde_json::from_str::<Value>(&text) else {
@@ -276,7 +272,6 @@ async fn handle_market_socket(mut socket: WebSocket, state: TestServerState) {
 async fn handle_polybolt_socket(mut socket: WebSocket, state: TestServerState) {
     while let Some(result) = socket.next().await {
         let Ok(message) = result else { break };
-
         match message {
             Message::Text(text) => {
                 if handle_polybolt_request(&mut socket, &state, &text)
@@ -322,7 +317,6 @@ async fn handle_polybolt_request(
 
 fn polybolt_replies(payload: &Value) -> Vec<Value> {
     let op = payload["op"].as_str().unwrap_or_default();
-
     let mut replies = match op {
         "auth" => vec![json!({"op": "authed", "rid": payload["rid"]})],
         "subscribe" | "unsubscribe" => payload["subscriptions"]
@@ -399,6 +393,7 @@ fn crypto_twap_data_type(symbol: &str, window_seconds: u64) -> DataType {
         ]
         .into(),
     );
+
     DataType::new("PolymarketCryptoTwap", Some(metadata), None)
 }
 
@@ -484,6 +479,7 @@ async fn test_subscribe_retries_initial_market_connection(#[case] status: Status
         None,
         None,
     );
+
     client
         .subscribe_quotes(subscription)
         .expect("subscribe quotes");
@@ -606,9 +602,9 @@ async fn test_subscribe_reference_price_authenticates_sends_exact_channel_and_em
             assert_eq!(payload.symbol, "btcusd");
             assert_eq!(payload.source, "chainlink");
             assert_eq!(payload.value, dec!(84290.833784311415570432));
-            assert_eq!(payload.price_timestamp_ms, 1791355667000);
-            assert_eq!(payload.message_timestamp_ms, 1791355667111);
-            assert_eq!(payload.ts_event, UnixNanos::from(1791355667000000000));
+            assert_eq!(payload.price_timestamp_ms, 1_791_355_667_000);
+            assert_eq!(payload.message_timestamp_ms, 1_791_355_667_111);
+            assert_eq!(payload.ts_event, UnixNanos::from(1_791_355_667_000_000_000));
         }
         "PolymarketCryptoTwap" => {
             let payload = custom
@@ -620,9 +616,9 @@ async fn test_subscribe_reference_price_authenticates_sends_exact_channel_and_em
             assert_eq!(payload.source, "chainlink");
             assert_eq!(payload.window_seconds, 60);
             assert_eq!(payload.value, dec!(84291.577380840025358336));
-            assert_eq!(payload.observation_timestamp_ms, 1791355667000);
-            assert_eq!(payload.message_timestamp_ms, 1791355667111);
-            assert_eq!(payload.ts_event, UnixNanos::from(1791355667000000000));
+            assert_eq!(payload.observation_timestamp_ms, 1_791_355_667_000);
+            assert_eq!(payload.message_timestamp_ms, 1_791_355_667_111);
+            assert_eq!(payload.ts_event, UnixNanos::from(1_791_355_667_000_000_000));
         }
         "PolymarketEquityPrice" => {
             let payload = custom
@@ -633,11 +629,11 @@ async fn test_subscribe_reference_price_authenticates_sends_exact_channel_and_em
             assert_eq!(payload.symbol, "aapl");
             assert_eq!(payload.source, "pyth");
             assert_eq!(payload.value, dec!(333.81));
-            assert_eq!(payload.price_timestamp_ms, 1791355668000);
-            assert_eq!(payload.message_timestamp_ms, 1791355668111);
-            assert_eq!(payload.received_at_ms, Some(1791355668222));
+            assert_eq!(payload.price_timestamp_ms, 1_791_355_668_000);
+            assert_eq!(payload.message_timestamp_ms, 1_791_355_668_111);
+            assert_eq!(payload.received_at_ms, Some(1_791_355_668_222));
             assert!(payload.is_carried_forward);
-            assert_eq!(payload.ts_event, UnixNanos::from(1791355668000000000));
+            assert_eq!(payload.ts_event, UnixNanos::from(1_791_355_668_000_000_000));
         }
         _ => panic!("unexpected test type {type_name}"),
     }
@@ -706,6 +702,7 @@ fn create_test_data_client_with_config(
         .expect("gamma client");
     let clob_public = PolymarketClobPublicClient::new(Some(base_url.clone()), 5).expect("clob");
     let data_api = PolymarketDataApiHttpClient::new(Some(base_url.clone()), 5).expect("data_api");
+
     let ws = PolymarketMarketConnectionPool::new(
         Some(format!("ws://{addr}/ws/market")),
         config.subscribe_new_markets,
@@ -724,6 +721,7 @@ fn create_test_data_client_with_config(
         base_url_data_api: Some(base_url),
         ..config
     };
+
     let client = PolymarketDataClient::new(
         *POLYMARKET_CLIENT_ID,
         config,
@@ -800,6 +798,7 @@ async fn test_request_instrument_fetches_fresh_definition() {
     let (client, mut rx) = create_test_data_client(addr);
 
     let request_id = UUID4::new();
+
     let request = RequestInstrument::new(
         yes_instrument_id(),
         None,
@@ -809,6 +808,7 @@ async fn test_request_instrument_fetches_fresh_definition() {
         nautilus_core::UnixNanos::default(),
         None,
     );
+
     client
         .request_instrument(request)
         .expect("request_instrument");
@@ -861,7 +861,9 @@ async fn test_request_instrument_fetches_fresh_definition() {
             .expect("second instrument response timeout")
             .expect("second instrument response"),
     ];
+
     assert_eq!(state.gamma_request_count.load(Ordering::Relaxed), 2);
+
     let response = second_events
         .iter()
         .find_map(|event| match event {
@@ -869,9 +871,11 @@ async fn test_request_instrument_fetches_fresh_definition() {
             _ => None,
         })
         .expect("second instrument response");
+
     assert_eq!(response.correlation_id, second_request_id);
     assert_eq!(response.client_id, *POLYMARKET_CLIENT_ID);
     assert_eq!(response.instrument_id, yes_instrument_id());
+
     match &response.data {
         InstrumentAny::BinaryOption(instrument) => {
             assert_eq!(instrument.description, Some(expected_description.into()));
@@ -1030,6 +1034,7 @@ async fn test_request_instrument_not_found_emits_no_publish() {
         nautilus_core::UnixNanos::default(),
         None,
     );
+
     client
         .request_instrument(request)
         .expect("request_instrument");
@@ -1045,6 +1050,59 @@ async fn test_request_instrument_not_found_emits_no_publish() {
 
 #[rstest]
 #[tokio::test]
+async fn test_bulk_request_publishes_definitions_only_when_unbounded(
+    #[values(false, true)] bounded: bool,
+) {
+    let state = TestServerState::default();
+    *state.gamma_response.lock().await = Some(serde_json::json!([gamma_market_request_fixture()]));
+    let addr = start_mock_server(state).await;
+    let (client, mut rx) = create_test_data_client(addr);
+    let request_id = UUID4::new();
+    let start = bounded.then(|| nautilus_core::UnixNanos::default().to_datetime_utc());
+    client
+        .request_instruments(RequestInstruments::new(
+            start,
+            None,
+            Some(*POLYMARKET_CLIENT_ID),
+            None,
+            request_id,
+            nautilus_core::UnixNanos::default(),
+            None,
+        ))
+        .unwrap();
+
+    let events =
+        collect_data_events_until_response(&mut rx, request_id, Duration::from_secs(5)).await;
+
+    let Some(DataEvent::Response(DataResponse::Instruments(response))) = events.last() else {
+        panic!("expected instrument response");
+    };
+
+    assert_eq!(response.data.len(), 2);
+    assert!(
+        response
+            .data
+            .iter()
+            .any(|instrument| instrument.id() == yes_instrument_id())
+    );
+
+    if bounded {
+        assert_eq!(events.len(), 1);
+    } else {
+        assert_eq!(events.len(), 3);
+
+        for (event, expected) in events.iter().zip(&response.data) {
+            let DataEvent::Data(NautilusData::Instrument(instrument)) = event else {
+                panic!("expected routed instrument before the reply");
+            };
+
+            assert!(instrument.same_definition(expected));
+        }
+    }
+}
+
+#[rstest]
+#[tokio::test]
 async fn test_request_instruments_emits_response() {
     let state = TestServerState::default();
     *state.gamma_response.lock().await = Some(serde_json::json!([gamma_market_request_fixture()]));
@@ -1052,6 +1110,7 @@ async fn test_request_instruments_emits_response() {
     let (client, mut rx) = create_test_data_client(addr);
 
     let instrument_request_id = UUID4::new();
+
     let instrument_request = RequestInstrument::new(
         yes_instrument_id(),
         None,
@@ -1061,6 +1120,7 @@ async fn test_request_instruments_emits_response() {
         nautilus_core::UnixNanos::default(),
         None,
     );
+
     client
         .request_instrument(instrument_request)
         .expect("request_instrument");
@@ -1071,6 +1131,7 @@ async fn test_request_instruments_emits_response() {
     *state.gamma_response.lock().await = Some(serde_json::json!([]));
 
     let request_id = UUID4::new();
+
     let request = RequestInstruments::new(
         None,
         None,
@@ -1080,6 +1141,7 @@ async fn test_request_instruments_emits_response() {
         nautilus_core::UnixNanos::default(),
         None,
     );
+
     client
         .request_instruments(request)
         .expect("request_instruments");
@@ -1102,8 +1164,7 @@ async fn test_request_instruments_emits_response() {
         .count();
     assert_eq!(
         publish_count, 0,
-        "request_instruments does not currently publish per-instrument events; \
-         if it ever does, update this test deliberately",
+        "an empty REST response publishes no definitions",
     );
 
     let response = events
@@ -1113,6 +1174,7 @@ async fn test_request_instruments_emits_response() {
             _ => None,
         })
         .expect("instruments response");
+
     assert_eq!(response.correlation_id, request_id);
     assert_eq!(response.client_id, *POLYMARKET_CLIENT_ID);
     assert_eq!(response.venue, *POLYMARKET_VENUE);
@@ -1140,6 +1202,7 @@ async fn test_request_book_snapshot_returns_book_response(#[case] version: &str)
     let instrument_id = yes_instrument_id();
 
     let request_id = UUID4::new();
+
     let request = RequestInstrument::new(
         instrument_id,
         None,
@@ -1149,11 +1212,13 @@ async fn test_request_book_snapshot_returns_book_response(#[case] version: &str)
         nautilus_core::UnixNanos::default(),
         None,
     );
+
     client.request_instrument(request).expect("prime cache");
     let _prime_events =
         collect_data_events_until_response(&mut rx, request_id, Duration::from_secs(5)).await;
 
     let snapshot_request_id = UUID4::new();
+
     let snapshot_request = RequestBookSnapshot::new(
         instrument_id,
         Some(NonZeroUsize::new(10).unwrap()),
@@ -1162,6 +1227,7 @@ async fn test_request_book_snapshot_returns_book_response(#[case] version: &str)
         nautilus_core::UnixNanos::default(),
         None,
     );
+
     client
         .request_book_snapshot(snapshot_request)
         .expect("request_book_snapshot");
@@ -1241,6 +1307,7 @@ async fn test_request_trades_returns_trades_response(#[case] version: &str) {
     let instrument_id = yes_instrument_id();
 
     let request_id = UUID4::new();
+
     let request = RequestInstrument::new(
         instrument_id,
         None,
@@ -1250,11 +1317,13 @@ async fn test_request_trades_returns_trades_response(#[case] version: &str) {
         nautilus_core::UnixNanos::default(),
         None,
     );
+
     client.request_instrument(request).expect("prime cache");
     let _prime_events =
         collect_data_events_until_response(&mut rx, request_id, Duration::from_secs(5)).await;
 
     let trades_request_id = UUID4::new();
+
     let trades_request = RequestTrades::new(
         instrument_id,
         None,
@@ -1265,6 +1334,7 @@ async fn test_request_trades_returns_trades_response(#[case] version: &str) {
         nautilus_core::UnixNanos::default(),
         None,
     );
+
     client
         .request_trades(trades_request)
         .expect("request_trades");
@@ -1272,6 +1342,7 @@ async fn test_request_trades_returns_trades_response(#[case] version: &str) {
     let events =
         collect_data_events_until_response(&mut rx, trades_request_id, Duration::from_secs(5))
             .await;
+
     let trades_response = events
         .iter()
         .find_map(|e| match e {
@@ -1354,6 +1425,7 @@ async fn test_request_trades_emits_no_response_on_data_api_error() {
     )
     .await;
     let events = drain_data_events(&mut rx, Duration::from_secs(1)).await;
+
     let response_count = events
         .iter()
         .filter(|event| {
@@ -1413,6 +1485,7 @@ async fn test_request_trades_emits_one_empty_response_for_empty_result() {
     let events =
         collect_data_events_until_response(&mut rx, trades_request_id, Duration::from_secs(5))
             .await;
+
     let trades_responses = events
         .iter()
         .filter_map(|event| match event {
@@ -1504,6 +1577,7 @@ async fn test_cached_resolution_subscription_replays_after_disconnect_reconnect(
                 .cloned()
         })
         .collect::<Vec<_>>();
+
     let expected_assets = vec![Value::String(TEST_TOKEN_ID_YES.to_string())];
 
     client.disconnect().await.expect("disconnect #2");
@@ -1524,6 +1598,7 @@ async fn test_reset_reconnect_does_not_replay_stale_market_subscriptions() {
     let instrument_id = yes_instrument_id();
 
     let prime_1_request_id = UUID4::new();
+
     let prime_1 = RequestInstrument::new(
         instrument_id,
         None,
@@ -1533,6 +1608,7 @@ async fn test_reset_reconnect_does_not_replay_stale_market_subscriptions() {
         UnixNanos::default(),
         None,
     );
+
     client.request_instrument(prime_1).expect("prime cache #1");
     let _ = collect_data_events_until_response(&mut rx, prime_1_request_id, Duration::from_secs(5))
         .await;
@@ -1548,6 +1624,7 @@ async fn test_reset_reconnect_does_not_replay_stale_market_subscriptions() {
         None,
         None,
     );
+
     client.subscribe_quotes(sub_1).expect("subscribe quotes #1");
 
     wait_for_market_payload_count(&state, 1, false, Duration::from_secs(5)).await;
@@ -1563,6 +1640,7 @@ async fn test_reset_reconnect_does_not_replay_stale_market_subscriptions() {
     );
 
     let prime_2_request_id = UUID4::new();
+
     let prime_2 = RequestInstrument::new(
         instrument_id,
         None,
@@ -1572,6 +1650,7 @@ async fn test_reset_reconnect_does_not_replay_stale_market_subscriptions() {
         UnixNanos::default(),
         None,
     );
+
     client.request_instrument(prime_2).expect("prime cache #2");
     let _ = collect_data_events_until_response(&mut rx, prime_2_request_id, Duration::from_secs(5))
         .await;
@@ -1585,6 +1664,7 @@ async fn test_reset_reconnect_does_not_replay_stale_market_subscriptions() {
         None,
         None,
     );
+
     client.subscribe_quotes(sub_2).expect("subscribe quotes #2");
 
     wait_for_market_payload_count(&state, 2, false, Duration::from_secs(5)).await;
@@ -1618,11 +1698,13 @@ async fn test_quote_list_admits_both_tokens_through_debounced_gamma_loader() {
         Some(UUID4::new()),
         None,
     );
+
     client.subscribe_quotes(command.clone()).unwrap();
     wait_until_async(
         || {
             let state = state.clone();
             let tokens = tokens.clone();
+
             async move {
                 let payloads = state.market_payloads.lock().await;
                 tokens.iter().all(|token| {
@@ -1661,11 +1743,13 @@ async fn test_quote_list_admits_both_tokens_through_debounced_gamma_loader() {
         command.correlation_id,
         command.params,
     );
+
     client.unsubscribe_quotes(&release).unwrap();
     wait_until_async(
         || {
             let state = state.clone();
             let tokens = tokens.clone();
+
             async move {
                 let payloads = state.market_payloads.lock().await;
                 tokens[1..].iter().all(|token| {

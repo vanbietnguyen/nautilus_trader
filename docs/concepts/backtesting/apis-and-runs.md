@@ -267,12 +267,12 @@ see [shutdown semantics](execution-flow.md#shutdown-semantics).
 
 ## Repeated runs
 
-`BacktestEngine.reset()` returns trading state and loaded component state to their initial values.
+`BacktestEngine.reset()` clears trading state and framework-owned component state.
 
 **Cleared state**:
 
 - Orders, positions, and account balances.
-- Component runtime state.
+- Framework-owned component state, including timers and sequential order ID counters.
 - Engine counters and timestamps.
 
 **Retained data and registrations**:
@@ -281,8 +281,15 @@ see [shutdown semantics](execution-flow.md#shutdown-semantics).
 - Registered instruments and venues, including venue configuration.
 - Registered actors, strategies, and execution algorithms.
 
-Instruments stay loaded because the default backtest cache configuration sets
-`drop_instruments_on_reset=False`.
+Reset restores the instrument definitions present at the start of the run and retains new
+registrations made with `add_instrument()`. It removes other definitions introduced during the run,
+including definitions from replayed data.
+
+Sequential client order IDs and order list IDs repeat when the strategy creates them at the same
+simulated times and in the same order. Explicitly seeded [built-in fill models](fill-models.md)
+restart their random sequences.
+
+Use `on_reset()` to clear state owned by your actor, strategy, or execution algorithm.
 
 ### Use fresh nodes for independent runs
 
@@ -332,3 +339,13 @@ engine.run()
 
 Call `clear_strategies()` before replacing a strategy instance. Use `clear_data()` only when the
 next run should load a different dataset.
+
+### Run backtests in worker processes
+
+For a Python process pool, select `multiprocessing.get_context("spawn")` and construct the engines
+inside the workers. If a forked child inherits an active logging thread from the parent,
+`BacktestEngine(...)` and `BacktestNode.run()` raise an error when they try to create an engine.
+
+The first logger configuration in a process applies to later engines. To run a worker without log
+output or log files, pass `BacktestEngineConfig(bypass_logging=True)` to its first engine, before
+any other code initializes logging.

@@ -139,7 +139,7 @@ pub enum Data {
 ///
 /// This is a type-level descriptor, not a decoded data value. [`Data::BookDeltas`] maps to
 /// [`NautilusDataType::OrderBookDelta`] because both share the same storage and request family.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum NautilusDataType {
     /// User-defined data type identified by `type_name`.
     Custom { type_name: String },
@@ -426,6 +426,7 @@ impl<T> BatchView<T> {
     #[must_use]
     pub fn full(data: Arc<Vec<T>>) -> Self {
         let len = data.len();
+
         Self {
             data,
             range: 0..len,
@@ -452,6 +453,7 @@ impl<T> BatchView<T> {
     pub fn slice(&self, start: usize, end: usize) -> Self {
         assert!(start <= end, "invalid batch slice range");
         assert!(end <= self.len(), "batch slice range exceeds view length");
+
         Self {
             data: Arc::clone(&self.data),
             range: (self.range.start + start)..(self.range.start + end),
@@ -880,7 +882,7 @@ impl FromDataBatch for DefiData {
 
 /// Catalog record selector used to query Arrow-backed persisted records.
 #[derive(
-    Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize, strum::Display, strum::EnumIter,
+    Clone, Copy, Debug, PartialEq, Eq, Hash, strum::Display, strum::EnumIter, Serialize, Deserialize,
 )]
 pub enum NautilusRecordType {
     AccountState,
@@ -1473,6 +1475,7 @@ mod tests {
             matches!(&batches[0], DataBatch::BookDeltas(rows) if rows.len() == 1 && rows[0].deltas == vec![delta])
         );
     }
+
     #[rstest]
     fn test_batch_view_make_mut_reuses_unshared_backing() {
         let mut view = BatchView::new(Arc::new(vec![9, 3, 1, 2, 8]), 1..4);

@@ -19,7 +19,7 @@ use std::fmt::Display;
 
 use nautilus_model::enums::{MarketStatusAction, TimeInForce, TriggerType};
 use serde::{Deserialize, Serialize};
-use strum::{AsRefStr, Display as StrumDisplay, EnumIter, EnumString};
+use strum::{AsRefStr, EnumIter, EnumString};
 
 /// Deribit product type.
 #[derive(
@@ -30,7 +30,7 @@ use strum::{AsRefStr, Display as StrumDisplay, EnumIter, EnumString};
     Eq,
     Hash,
     AsRefStr,
-    StrumDisplay,
+    strum::Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -40,6 +40,10 @@ use strum::{AsRefStr, Display as StrumDisplay, EnumIter, EnumString};
 #[strum(serialize_all = "snake_case")]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.deribit")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         eq,
         eq_int,
@@ -47,10 +51,6 @@ use strum::{AsRefStr, Display as StrumDisplay, EnumIter, EnumString};
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.deribit")
 )]
 pub enum DeribitProductType {
     /// Future contract
@@ -75,6 +75,10 @@ pub enum DeribitProductType {
 #[strum(serialize_all = "UPPERCASE")]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.deribit")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         eq,
         eq_int,
@@ -82,10 +86,6 @@ pub enum DeribitProductType {
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.deribit")
 )]
 pub enum DeribitCurrency {
     /// Bitcoin
@@ -133,7 +133,7 @@ impl Display for DeribitCurrency {
     Eq,
     Hash,
     AsRefStr,
-    StrumDisplay,
+    strum::Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -157,7 +157,7 @@ pub enum DeribitOptionType {
     Eq,
     Hash,
     AsRefStr,
-    StrumDisplay,
+    strum::Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -239,15 +239,15 @@ impl TryFrom<TimeInForce> for DeribitTimeInForce {
 
 /// Deribit API environment.
 #[derive(
-    Copy,
     Clone,
+    Copy,
     Debug,
     Default,
-    StrumDisplay,
     PartialEq,
     Eq,
     Hash,
     AsRefStr,
+    strum::Display,
     EnumIter,
     EnumString,
     Serialize,
@@ -257,6 +257,10 @@ impl TryFrom<TimeInForce> for DeribitTimeInForce {
 #[strum(ascii_case_insensitive, serialize_all = "lowercase")]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.deribit")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         eq,
         eq_int,
@@ -264,10 +268,6 @@ impl TryFrom<TimeInForce> for DeribitTimeInForce {
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.deribit")
 )]
 pub enum DeribitEnvironment {
     /// Live trading environment.

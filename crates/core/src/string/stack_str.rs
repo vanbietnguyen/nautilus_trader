@@ -148,7 +148,7 @@ impl StackStr {
             });
         }
 
-        let mut value = [0u8; STACKSTR_BUFFER_SIZE];
+        let mut value = [0_u8; STACKSTR_BUFFER_SIZE];
         value[..s.len()].copy_from_slice(bytes);
         // Null terminator is already set (array initialized to 0)
 
@@ -168,11 +168,7 @@ impl StackStr {
     /// - `bytes` exceeds 36 bytes (excluding trailing null terminator).
     pub fn from_bytes(bytes: &[u8]) -> CorrectnessResult<Self> {
         // Strip trailing null terminator if present
-        let bytes = if bytes.last() == Some(&0) {
-            &bytes[..bytes.len() - 1]
-        } else {
-            bytes
-        };
+        let bytes = bytes.strip_suffix(&[0]).unwrap_or(bytes);
 
         let s = std::str::from_utf8(bytes).map_err(|e| CorrectnessError::PredicateViolation {
             message: format!("Invalid UTF-8: {e}"),
@@ -369,7 +365,7 @@ impl Default for StackStr {
     /// an empty placeholder. Use [`is_empty`](StackStr::is_empty) to check for this state.
     fn default() -> Self {
         Self {
-            value: [0u8; STACKSTR_BUFFER_SIZE],
+            value: [0_u8; STACKSTR_BUFFER_SIZE],
             len: 0,
         }
     }
@@ -499,7 +495,7 @@ mod tests {
     #[rstest]
     #[should_panic(expected = "Invalid UTF-8 in C string")]
     fn test_from_c_ptr_invalid_utf8_panics() {
-        let bytes = vec![0xFF];
+        let bytes = vec![0xff];
         let cstring = unsafe { std::ffi::CString::from_vec_unchecked(bytes) };
         let _ = unsafe { StackStr::from_c_ptr(cstring.as_ptr()) };
     }

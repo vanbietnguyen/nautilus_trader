@@ -49,6 +49,9 @@ use crate::{
 
 pub(crate) const TX_BATCH_ID_PREFIX: &str = "tx-batch:";
 
+/// Request ID prefix of a single `jsonapi/sendtx`, followed by the signed transaction hash.
+pub(crate) const TX_ID_PREFIX: &str = "tx:";
+
 /// Inbound message produced by the Lighter feed handler and consumed by the
 /// data and execution clients.
 ///
@@ -57,7 +60,7 @@ pub(crate) const TX_BATCH_ID_PREFIX: &str = "tx-batch:";
 /// `account_orders` (as the embedded fill quantity) and `account_all_trades`
 /// (as discrete trade prints); the handler emits both untouched and the
 /// execution-side consumer is responsible for cross-source dedup.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum NautilusWsMessage {
     Trades(Vec<TradeTick>),
     Quote(QuoteTick),
@@ -82,6 +85,7 @@ pub enum NautilusWsMessage {
         connection_epoch: u64,
         tx_hash: Option<String>,
         code: i64,
+        metadata: SendTxResponseMetadata,
     },
     SendTxRejected {
         connection_epoch: u64,
@@ -96,6 +100,7 @@ pub enum NautilusWsMessage {
         code: i64,
         message: String,
         tx_hashes: Vec<String>,
+        metadata: SendTxResponseMetadata,
     },
     AccountTx {
         connection_epoch: u64,
@@ -115,50 +120,50 @@ pub enum NautilusWsMessage {
 
 impl NautilusWsMessage {
     #[must_use]
-    pub(crate) fn with_connection_epoch(self, connection_epoch: u64) -> Self {
-        match self {
-            Self::AccountTx { txs, .. } => Self::AccountTx {
-                connection_epoch,
-                txs,
-            },
-            Self::SendTxAck { tx_hash, code, .. } => Self::SendTxAck {
-                connection_epoch,
-                tx_hash,
-                code,
-            },
-            Self::SendTxRejected {
-                source,
-                code,
-                message,
-                tx_hash,
+    pub(crate) fn with_connection_epoch(mut self, connection_epoch: u64) -> Self {
+        match &mut self {
+            Self::AccountTx {
+                connection_epoch: epoch,
                 ..
-            } => Self::SendTxRejected {
-                connection_epoch,
-                source,
-                code,
-                message,
-                tx_hash,
-            },
-            Self::SendTxBatchResult {
-                id,
-                code,
-                message,
-                tx_hashes,
+            }
+            | Self::SendTxAck {
+                connection_epoch: epoch,
                 ..
-            } => Self::SendTxBatchResult {
-                connection_epoch,
-                id,
-                code,
-                message,
-                tx_hashes,
-            },
-            other => other,
+            }
+            | Self::SendTxRejected {
+                connection_epoch: epoch,
+                ..
+            }
+            | Self::SendTxBatchResult {
+                connection_epoch: epoch,
+                ..
+            } => *epoch = connection_epoch,
+            _ => {}
+        }
+
+        self
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SendTxResponseMetadata {
+    pub predicted_execution_time_ms: Option<i64>,
+    pub volume_quota_remaining: Option<i64>,
+    pub remaining_send_tx: Option<i64>,
+}
+
+impl SendTxResponseMetadata {
+    pub(super) fn from_json(value: &serde_json::Value) -> Self {
+        Self {
+            predicted_execution_time_ms: value["predicted_execution_time_ms"].as_i64(),
+            volume_quota_remaining: value["volume_quota_remaining"].as_i64(),
+            remaining_send_tx: value["remaining_send_tx"].as_i64(),
         }
     }
 }
 
 /// Account snapshot stream used to establish execution readiness.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AccountStream {
     Orders,
     Trades,
@@ -170,12 +175,12 @@ pub enum AccountStream {
 /// Origin of a Lighter `sendTx` rejection signal.
 ///
 /// `Ack` is a direct non-200 response to our own `jsonapi/sendtx` request,
-/// attributable via the echoed `tx_hash` when present and the FIFO head
-/// otherwise. `BareError` is a standalone error frame that carries no
-/// correlation field, so attribution relies on the FIFO pending queue plus a
-/// short attribution window; only codes in the venue's transaction range are
-/// routed here at all.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// attributable via the transaction hash it echoes, as `tx_hash` or in our
+/// request ID, when present and the FIFO head otherwise. `BareError` is a
+/// standalone error frame that carries no correlation field, so attribution
+/// relies on the FIFO pending queue plus a short attribution window; only
+/// codes in the venue's transaction range are routed here at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SendTxRejectionSource {
     Ack,
     BareError,
@@ -193,7 +198,7 @@ pub enum SendTxRejectionSource {
 ///
 /// The handler produces these in batches per frame so that all reports
 /// observed in one venue update are delivered atomically to the consumer.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[allow(
     clippy::large_enum_variant,
     reason = "payload variants are short-lived and consumed once on the venue-message channel"
@@ -203,7 +208,7 @@ pub enum ExecutionReport {
     Fill(LighterTrade),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum LighterWsRequest {
     #[serde(rename = "subscribe")]
@@ -259,8 +264,13 @@ impl LighterWsRequest {
 /// exec command. The outer [`LighterWsRequest`] serialization emits the raw
 /// source bytes inline. `PartialEq` is not derived because [`RawValue`]
 /// doesn't implement it.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// `id` correlates the response: the venue echoes it in acknowledgements and
+/// rejections alike.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LighterWsSendTx {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub tx_type: u8,
     pub tx_info: Box<RawValue>,
 }
@@ -270,7 +280,7 @@ pub struct LighterWsSendTx {
 /// `tx_types` encodes transaction type numbers; `tx_infos` encodes signed
 /// transaction JSON strings. Their positions correspond within the batch.
 /// `id` correlates the response. The venue permits at most 15 transactions.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LighterWsSendTxBatch {
     pub id: String,
     pub tx_types: String,
@@ -282,7 +292,7 @@ pub struct LighterWsSendTxBatch {
 /// Centralizes the channel name strings (`"order_book"`, `"trade"`, ...) so
 /// outbound subscription payloads, topic keys, and inbound topic parsing all
 /// share one source of truth.
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LighterWsChannelKind {
     OrderBook,
     Ticker,
@@ -348,7 +358,7 @@ impl LighterWsChannelKind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LighterWsChannel {
     OrderBook(i64),
     Ticker(i64),
@@ -455,7 +465,7 @@ impl LighterWsChannel {
     }
 }
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LighterMarketSelection {
     All,
     Market(i64),
@@ -471,17 +481,52 @@ impl LighterMarketSelection {
 }
 
 /// Transaction status update published by the authenticated `account_tx` stream.
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LighterWsTx {
     pub hash: String,
     pub status: LighterTxStatus,
     pub event_info: String,
+    #[serde(
+        rename = "type",
+        default,
+        deserialize_with = "deserialize_tx_number",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tx_type: Option<u8>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_tx_number",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub account_index: Option<i64>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_tx_number",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub api_key_index: Option<u8>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_tx_number",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub nonce: Option<i64>,
+}
+
+fn deserialize_tx_number<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: TryFrom<i64>,
+{
+    Ok(serde_json::Value::deserialize(deserializer)?
+        .as_i64()
+        .and_then(|value| T::try_from(value).ok()))
 }
 
 /// A venue WebSocket data or account frame.
 ///
 /// Account `transaction_time` fields preserve raw microseconds, including zero.
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum LighterWsFrame {
     #[serde(rename = "shutdown")]
@@ -657,7 +702,7 @@ pub enum LighterWsFrame {
     },
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterWsCandle {
     pub t: i64,
     #[serde(deserialize_with = "deserialize_decimal")]
@@ -676,7 +721,7 @@ pub struct LighterWsCandle {
     pub i: i64,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LighterWsOrderBook {
     pub code: i32,
     pub asks: Vec<LighterPriceLevel>,
@@ -687,7 +732,7 @@ pub struct LighterWsOrderBook {
     pub begin_nonce: i64,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LighterTicker {
     pub s: Ustr,
     pub a: LighterPriceLevel,
@@ -695,14 +740,14 @@ pub struct LighterTicker {
     pub last_updated_at: u64,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum LighterMarketStatsPayload {
     All(AHashMap<Ustr, LighterMarketStats>),
     One(Box<LighterMarketStats>),
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterMarketStats {
     pub symbol: Ustr,
     pub market_id: i64,
@@ -739,14 +784,14 @@ pub struct LighterMarketStats {
     pub daily_price_change: Decimal,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum LighterSpotMarketStatsPayload {
     All(AHashMap<Ustr, LighterSpotMarketStats>),
     One(Box<LighterSpotMarketStats>),
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterSpotMarketStats {
     pub symbol: Ustr,
     pub market_id: i64,
@@ -768,7 +813,7 @@ pub struct LighterSpotMarketStats {
     pub daily_price_change: Decimal,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterPosition {
     pub market_id: i64,
     pub symbol: Ustr,
@@ -799,7 +844,7 @@ pub struct LighterPosition {
     pub total_discount: Option<Decimal>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterPoolShares {
     pub public_pool_index: i64,
     pub shares_amount: i64,
@@ -813,7 +858,7 @@ pub struct LighterPoolShares {
 /// Inner shape of the `user_stats.stats.cross_stats` and `.total_stats`
 /// substructs. Every field is a stringified decimal on the wire and
 /// denominated in the deployment settlement currency.
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterUserStatsScoped {
     #[serde(deserialize_with = "deserialize_decimal_from_str")]
     pub available_balance: Decimal,
@@ -831,7 +876,7 @@ pub struct LighterUserStatsScoped {
 
 /// Body of the `user_stats` frame. Top-level equity numbers mirror
 /// `total_stats`; `cross_stats` reports cross-margin equity only.
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterUserStats {
     #[serde(default)]
     pub account_trading_mode: i32,
@@ -851,7 +896,7 @@ pub struct LighterUserStats {
     pub total_stats: Option<LighterUserStatsScoped>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterAsset {
     pub symbol: Ustr,
     pub asset_id: i16,
@@ -912,6 +957,7 @@ where
             while let Some(trade) = seq.next_element::<LighterTrade>()? {
                 trades.push(trade);
             }
+
             Ok(trades)
         }
 
@@ -922,6 +968,7 @@ where
             {
                 trades.append(&mut market_trades);
             }
+
             Ok(trades)
         }
     }
@@ -991,7 +1038,7 @@ mod tests {
             "type": kind,
             "channel": "account_all_positions:7",
             "positions": {},
-            "last_funding_round": {"1": 9007199254740993u64, "3": 1.25},
+            "last_funding_round": {"1": 9_007_199_254_740_993_u64, "3": 1.25},
             "last_funding_discount": {
                 "2": "0.1234567890123456789012345678",
                 "4": "0.12345678901234567890123456789"
@@ -1007,7 +1054,7 @@ mod tests {
             assert_eq!(
                 round.unwrap(),
                 AHashMap::from_iter([
-                    (Ustr::from("1"), Decimal::from(9_007_199_254_740_993u64)),
+                    (Ustr::from("1"), Decimal::from(9_007_199_254_740_993_u64)),
                     (Ustr::from("3"), Decimal::new(125, 2))
                 ])
             );
@@ -1094,6 +1141,7 @@ mod tests {
             account_index: 1234,
         }
         .subscription_channel();
+
         let request = LighterWsRequest::subscribe_auth(channel, "token");
 
         let json = serde_json::to_string(&request).unwrap();
@@ -1161,7 +1209,6 @@ mod tests {
     #[rstest]
     fn test_order_book_frame_deserializes() {
         let frame: LighterWsFrame = serde_json::from_str(WS_ORDER_BOOK_UPDATE).unwrap();
-
         match frame {
             LighterWsFrame::OrderBook {
                 channel,
@@ -1184,7 +1231,6 @@ mod tests {
     #[rstest]
     fn test_trade_frame_deserializes() {
         let frame: LighterWsFrame = serde_json::from_str(WS_TRADE_UPDATE).unwrap();
-
         match frame {
             LighterWsFrame::Trade { trades, nonce, .. } => {
                 assert_eq!(nonce, 8_630_448_841);
@@ -1206,7 +1252,6 @@ mod tests {
         });
 
         let frame: LighterWsFrame = serde_json::from_value(payload).unwrap();
-
         match frame {
             LighterWsFrame::Trade {
                 liquidation_trades,
@@ -1227,7 +1272,6 @@ mod tests {
         payload["trades"] = serde_json::json!({ "0": trades });
 
         let frame: LighterWsFrame = serde_json::from_value(payload).unwrap();
-
         match frame {
             LighterWsFrame::Trade { trades, .. } => {
                 assert_eq!(trades.len(), 1);
@@ -1240,7 +1284,6 @@ mod tests {
     #[rstest]
     fn test_ticker_frame_deserializes() {
         let frame: LighterWsFrame = serde_json::from_str(WS_TICKER_UPDATE).unwrap();
-
         match frame {
             LighterWsFrame::Ticker {
                 channel,
@@ -1267,7 +1310,6 @@ mod tests {
     #[rstest]
     fn test_order_book_snapshot_frame_deserializes() {
         let frame: LighterWsFrame = serde_json::from_str(WS_ORDER_BOOK_SUBSCRIBED).unwrap();
-
         match frame {
             LighterWsFrame::OrderBookSnapshot {
                 channel,
@@ -1296,7 +1338,6 @@ mod tests {
     #[rstest]
     fn test_empty_order_book_snapshot_frame_deserializes() {
         let frame: LighterWsFrame = serde_json::from_str(WS_ORDER_BOOK_SUBSCRIBED_EMPTY).unwrap();
-
         match frame {
             LighterWsFrame::OrderBookSnapshot {
                 channel,
@@ -1320,7 +1361,6 @@ mod tests {
     #[rstest]
     fn test_ticker_snapshot_frame_deserializes() {
         let frame: LighterWsFrame = serde_json::from_str(WS_TICKER_SUBSCRIBED).unwrap();
-
         match frame {
             LighterWsFrame::TickerSnapshot {
                 channel,
@@ -1343,7 +1383,6 @@ mod tests {
     #[rstest]
     fn test_empty_ticker_snapshot_frame_deserializes() {
         let frame: LighterWsFrame = serde_json::from_str(WS_TICKER_SUBSCRIBED_EMPTY).unwrap();
-
         match frame {
             LighterWsFrame::TickerSnapshot {
                 channel,
@@ -1370,7 +1409,6 @@ mod tests {
     #[rstest]
     fn test_trade_snapshot_frame_deserializes() {
         let frame: LighterWsFrame = serde_json::from_str(WS_TRADE_SUBSCRIBED).unwrap();
-
         match frame {
             LighterWsFrame::TradeSnapshot {
                 channel,
@@ -1390,7 +1428,6 @@ mod tests {
     #[rstest]
     fn test_market_stats_frame_deserializes_single_payload() {
         let frame: LighterWsFrame = serde_json::from_str(WS_MARKET_STATS_UPDATE_SINGLE).unwrap();
-
         match frame {
             LighterWsFrame::MarketStats {
                 channel,
@@ -1435,7 +1472,6 @@ mod tests {
     #[rstest]
     fn test_market_stats_frame_deserializes_all_payload() {
         let frame: LighterWsFrame = serde_json::from_str(WS_MARKET_STATS_UPDATE_ALL).unwrap();
-
         match frame {
             LighterWsFrame::MarketStats {
                 market_stats: LighterMarketStatsPayload::All(stats),
@@ -1563,7 +1599,6 @@ mod tests {
     #[rstest]
     fn test_spot_market_stats_frame_deserializes_all_payload() {
         let frame: LighterWsFrame = serde_json::from_str(WS_SPOT_MARKET_STATS_UPDATE_ALL).unwrap();
-
         match frame {
             LighterWsFrame::SpotMarketStats {
                 spot_market_stats: LighterSpotMarketStatsPayload::All(stats),
@@ -1587,7 +1622,6 @@ mod tests {
         // sits at asset_id=3, balance=10 on spot, margin_balance=40 on
         // perp, margin_mode="disabled", no spot-order reservation.
         let frame: LighterWsFrame = serde_json::from_str(WS_ACCOUNT_ALL_ASSETS_UPDATE).unwrap();
-
         match frame {
             LighterWsFrame::AccountAllAssets {
                 assets,
@@ -1618,7 +1652,7 @@ mod tests {
         let payload = serde_json::json!({
             "type": "subscribed/account_all_assets",
             "channel": "account_all_assets:1234",
-            "timestamp": 1778751230509u64,
+            "timestamp": 1_778_751_230_509_u64,
             "assets": {
                 "3": {
                     "asset_id": 3,
@@ -1632,7 +1666,6 @@ mod tests {
         });
 
         let frame: LighterWsFrame = serde_json::from_value(payload).unwrap();
-
         match frame {
             LighterWsFrame::AccountAllAssets { assets, .. } => {
                 assert_eq!(
@@ -1647,7 +1680,6 @@ mod tests {
     #[rstest]
     fn test_account_orders_frame_deserializes() {
         let frame: LighterWsFrame = serde_json::from_str(WS_ACCOUNT_ORDERS_UPDATE).unwrap();
-
         match frame {
             LighterWsFrame::AccountOrders {
                 account,
@@ -1745,7 +1777,6 @@ mod tests {
     #[rstest]
     fn test_account_all_trades_frame_deserializes() {
         let frame: LighterWsFrame = serde_json::from_str(WS_ACCOUNT_ALL_TRADES_UPDATE).unwrap();
-
         match frame {
             LighterWsFrame::AccountAllTrades { channel, trades } => {
                 assert_eq!(channel, Ustr::from("account_all_trades:1234"));
@@ -1761,7 +1792,6 @@ mod tests {
     #[rstest]
     fn test_account_all_positions_frame_deserializes() {
         let frame: LighterWsFrame = serde_json::from_str(WS_ACCOUNT_ALL_POSITIONS_UPDATE).unwrap();
-
         match frame {
             LighterWsFrame::AccountAllPositions {
                 channel, positions, ..
@@ -1782,7 +1812,6 @@ mod tests {
             serde_json::from_str(WS_ACCOUNT_ALL_POSITIONS_UPDATE).unwrap();
         value["type"] = serde_json::json!("subscribed/account_all_positions");
         let frame: LighterWsFrame = serde_json::from_value(value).unwrap();
-
         match frame {
             LighterWsFrame::AccountAllPositionsSnapshot {
                 channel, positions, ..
@@ -1867,7 +1896,6 @@ mod tests {
     #[rstest]
     fn test_height_frame_deserializes() {
         let frame: LighterWsFrame = serde_json::from_str(WS_HEIGHT_UPDATE).unwrap();
-
         match frame {
             LighterWsFrame::Height {
                 channel,
@@ -1925,7 +1953,6 @@ mod tests {
     #[rstest]
     fn test_candle_snapshot_frame_deserializes() {
         let frame: LighterWsFrame = serde_json::from_str(WS_CANDLE_SUBSCRIBED).unwrap();
-
         match frame {
             LighterWsFrame::CandleSnapshot {
                 channel,
@@ -1967,7 +1994,6 @@ mod tests {
     #[rstest]
     fn test_candle_update_frame_deserializes() {
         let frame: LighterWsFrame = serde_json::from_str(WS_CANDLE_UPDATE).unwrap();
-
         match frame {
             LighterWsFrame::Candle {
                 channel,

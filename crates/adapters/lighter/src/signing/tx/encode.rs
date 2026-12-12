@@ -90,6 +90,7 @@ fn hash_attributes(pairs: &[(u8, u64); NB_ATTRIBUTES_PER_TX]) -> Fp5 {
         elems[i * 2] = Fp::from_u64_reduce(u64::from(*ty));
         elems[i * 2 + 1] = Fp::from_u64_reduce(*val);
     }
+
     hash_to_quintic_extension(&elems)
 }
 
@@ -138,14 +139,16 @@ impl SignedTx {
     #[must_use]
     pub fn tx_hash_hex(&self) -> String {
         let mut s = String::with_capacity(TX_HASH_BYTES * 2);
+
         for b in &self.tx_hash {
             write!(&mut s, "{b:02x}").expect("writing into String never fails");
         }
+
         s
     }
 }
 
-/// JSON renderer for the L2 tx_info wire payload.
+/// JSON renderer for the L2 `tx_info` wire payload.
 ///
 /// Field order and base64-encoded `Sig` match upstream Go marshaling for `sendTx`.
 /// Unlike the official signer, explicit nil-valued attributes remain in JSON.
@@ -405,6 +408,7 @@ fn write_attributes_skip_nonce_only(out: &mut String, attrs: &L2TxAttributes) {
         out.push_str("\"L2TxAttributes\":null");
         return;
     }
+
     out.push_str("\"L2TxAttributes\":{\"4\":");
     write_u64(out, u64::from(attrs.skip_nonce));
     out.push('}');
@@ -414,6 +418,7 @@ fn write_attr_pair(out: &mut String, first: &mut bool, key: &str, value: u64) {
     if !*first {
         out.push(',');
     }
+
     *first = false;
     out.push('"');
     out.push_str(key);
@@ -452,12 +457,15 @@ mod tests {
     use serde::Deserialize;
 
     use super::*;
-    use crate::signing::{
-        curve::{ORDER, SCALAR_BYTES, Scalar},
-        field::Fp,
-        fixtures::{arb_scalar_nonzero, bytes_to_hex, decode_scalar_bytes, hex_to_bytes},
-        schnorr::InvalidSigningNonce,
-        tx::types::{NB_ATTRIBUTES_PER_TX, OrderInfo, TxContext},
+    use crate::{
+        common::enums::{LighterSelfTradeBehaviorMode, LighterSelfTradeEqualityMode},
+        signing::{
+            curve::{ORDER, SCALAR_BYTES, Scalar},
+            field::Fp,
+            fixtures::{arb_scalar_nonzero, bytes_to_hex, decode_scalar_bytes, hex_to_bytes},
+            schnorr::InvalidSigningNonce,
+            tx::types::{NB_ATTRIBUTES_PER_TX, OrderInfo, TxContext},
+        },
     };
 
     const ORACLE_JSON: &str = include_str!(concat!(
@@ -580,8 +588,8 @@ mod tests {
             .unwrap();
 
         let mut tx = expect_create_order(vector);
-        tx.attributes.self_trade_behavior_mode = Some(Default::default());
-        tx.attributes.self_trade_equality_mode = Some(Default::default());
+        tx.attributes.self_trade_behavior_mode = Some(LighterSelfTradeBehaviorMode::default());
+        tx.attributes.self_trade_equality_mode = Some(LighterSelfTradeEqualityMode::default());
         let sk = PrivateKey::from_le_bytes_reduce(decode_scalar_bytes(&vector.sk));
         let signed = signed_with_fixture_k(vector, &sk, |k| {
             sign_tx(&tx, vector.chain_id, &sk, k).unwrap()
@@ -666,6 +674,7 @@ mod tests {
 
     fn expect_create_order(v: &OracleVector) -> CreateOrderTxInfo {
         let f = &v.fields;
+
         CreateOrderTxInfo {
             context: ctx_for(v),
             order: OrderInfo {
@@ -686,6 +695,7 @@ mod tests {
 
     fn expect_cancel_order(v: &OracleVector) -> CancelOrderTxInfo {
         let f = &v.fields;
+
         CancelOrderTxInfo {
             context: ctx_for(v),
             market_index: f["market_index"].as_i64().unwrap(),
@@ -696,6 +706,7 @@ mod tests {
 
     fn expect_modify_order(v: &OracleVector) -> ModifyOrderTxInfo {
         let f = &v.fields;
+
         ModifyOrderTxInfo {
             context: ctx_for(v),
             market_index: f["market_index"].as_i64().unwrap(),
@@ -709,6 +720,7 @@ mod tests {
 
     fn expect_cancel_all_orders(v: &OracleVector) -> CancelAllOrdersTxInfo {
         let f = &v.fields;
+
         CancelAllOrdersTxInfo {
             context: ctx_for(v),
             time_in_force: f["time_in_force"].as_u64().unwrap() as u8,
@@ -719,6 +731,7 @@ mod tests {
 
     fn expect_update_leverage(v: &OracleVector) -> UpdateLeverageTxInfo {
         let f = &v.fields;
+
         UpdateLeverageTxInfo {
             context: ctx_for(v),
             market_index: f["market_index"].as_i64().unwrap(),
@@ -730,6 +743,7 @@ mod tests {
 
     fn expect_approve_integrator(v: &OracleVector) -> ApproveIntegratorTxInfo {
         let f = &v.fields;
+
         ApproveIntegratorTxInfo {
             context: ctx_for(v),
             integrator_account_index: f["integrator_account_index"].as_i64().unwrap(),
@@ -755,7 +769,7 @@ mod tests {
     fn assert_oracle_sig_verifies<T: LighterTx>(tx: &T, v: &OracleVector) {
         let sig_bytes = hex_to_bytes(&v.sig);
         assert_eq!(sig_bytes.len(), SIG_BYTES);
-        let mut buf = [0u8; SIG_BYTES];
+        let mut buf = [0_u8; SIG_BYTES];
         buf.copy_from_slice(&sig_bytes);
         let sig = Signature::from_le_bytes_reduce(buf);
 
@@ -1101,12 +1115,12 @@ mod tests {
 
     fn stub_signed() -> SignedTx {
         SignedTx {
-            tx_hash: [0u8; TX_HASH_BYTES],
+            tx_hash: [0_u8; TX_HASH_BYTES],
             sig: Signature {
-                s: Scalar::from_le_bytes_reduce([0u8; SCALAR_BYTES]),
-                e: Scalar::from_le_bytes_reduce([0u8; SCALAR_BYTES]),
+                s: Scalar::from_le_bytes_reduce([0_u8; SCALAR_BYTES]),
+                e: Scalar::from_le_bytes_reduce([0_u8; SCALAR_BYTES]),
             },
-            sig_bytes: [0u8; SIG_BYTES],
+            sig_bytes: [0_u8; SIG_BYTES],
         }
     }
 
@@ -1198,6 +1212,7 @@ mod tests {
             scheduled_time_ms: 1_800_000_000_000,
             skip_nonce: 1,
         };
+
         let json = TxInfoJson::cancel_all_orders(&tx, &stub_signed());
         let expected = concat!(
             r#"{"AccountIndex":12345,"ApiKeyIndex":5,"#,
@@ -1386,16 +1401,18 @@ mod tests {
                 elems[i * 2] = Fp::from_u64_reduce(u64::from(*ty));
                 elems[i * 2 + 1] = Fp::from_u64_reduce(*val);
             }
+
             let attr_digest = hash_to_quintic_extension(&elems);
             hash_two_to_quintic(body_digest, attr_digest)
         };
+
         result.to_le_bytes()
     }
 
     /// Mutator selector for `prop_field_change_changes_hash`. Each variant
     /// names a body, attribute, or context field that participates in the
     /// signed hash; mutating it MUST change the hash.
-    #[derive(Debug, Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     enum CreateOrderField {
         ChainId,
         AccountIndex,
@@ -1504,6 +1521,7 @@ mod tests {
                 alt.attributes.skip_nonce = alt.attributes.skip_nonce.wrapping_add(1);
             }
         }
+
         (alt, chain)
     }
 
@@ -1547,7 +1565,7 @@ mod tests {
         }
 
         /// `sign_tx` followed by `verify` succeeds for any well-formed
-        /// CreateOrder body and any non-zero canonical nonce / secret key.
+        /// `CreateOrder` body and any non-zero canonical nonce / secret key.
         #[rstest]
         fn prop_sign_then_verify_for_arbitrary_tx(
             tx in arb_create_order(),
@@ -1583,6 +1601,7 @@ mod tests {
             index: 1,
             skip_nonce: 1,
         };
+
         let sk = PrivateKey::from_le_bytes_reduce([0x42; SCALAR_BYTES]);
         let signed = sign_tx(&tx, 300, &sk, Scalar::ONE).unwrap();
         let json = TxInfoJson::cancel_order(&tx, &signed);

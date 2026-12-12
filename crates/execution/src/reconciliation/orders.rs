@@ -26,11 +26,14 @@ use nautilus_model::{
     enums::{LiquiditySide, OrderStatus, OrderType},
     events::{
         OrderAccepted, OrderCanceled, OrderEventAny, OrderExpired, OrderFillVoided, OrderFilled,
-        OrderRejected, OrderTriggered, OrderUpdated,
+        OrderInitialized, OrderRejected, OrderTriggered, OrderUpdated,
     },
     identifiers::{AccountId, PositionId, TradeId},
     instruments::{Instrument, InstrumentAny},
-    orders::{LIMIT_ORDER_TYPES, Order, OrderAny, TRIGGERABLE_ORDER_TYPES},
+    orders::{
+        LIMIT_ORDER_TYPES, Order, OrderAny, RECONCILIATION_PRICE_UNKNOWN_TAG,
+        TRIGGERABLE_ORDER_TYPES,
+    },
     reports::{FillReport, OrderStatusReport},
     types::{Money, Price, Quantity},
 };
@@ -77,7 +80,8 @@ pub fn generate_reconciliation_order_events(
 /// Unlike [`generate_reconciliation_order_events`], a material decrease in cumulative filled
 /// quantity is treated as evidence that previously applied fills were voided. The caller establishes
 /// snapshot freshness and applies any companion fills before generating corrections. A snapshot can
-/// correct retained fills even when it contains no new trades.
+/// correct retained fills even when it contains no new trades. `PendingCancel` reports defer fill
+/// decreases until the venue confirms a subsequent status.
 #[must_use]
 pub fn generate_reconciliation_order_snapshot_events(
     order: &OrderAny,
@@ -85,11 +89,15 @@ pub fn generate_reconciliation_order_snapshot_events(
     instrument: Option<&InstrumentAny>,
     ts_now: UnixNanos,
 ) -> Vec<OrderEventAny> {
-    generate_reconciliation_order_events_inner(order, report, instrument, ts_now, true, None)
+    generate_reconciliation_order_snapshot_events_with_commission(
+        order, report, instrument, ts_now, None,
+    )
 }
 
 /// Generates reconciliation events for an authoritative venue snapshot with an inferred-fill
 /// commission supplied by the responsible execution client.
+///
+/// Uses the same fill correction rules as [`generate_reconciliation_order_snapshot_events`].
 #[must_use]
 pub fn generate_reconciliation_order_snapshot_events_with_commission(
     order: &OrderAny,
@@ -98,7 +106,14 @@ pub fn generate_reconciliation_order_snapshot_events_with_commission(
     ts_now: UnixNanos,
     commission: Option<Money>,
 ) -> Vec<OrderEventAny> {
-    generate_reconciliation_order_events_inner(order, report, instrument, ts_now, true, commission)
+    generate_reconciliation_order_events_inner(
+        order,
+        report,
+        instrument,
+        ts_now,
+        report.order_status != OrderStatus::PendingCancel,
+        commission,
+    )
 }
 
 fn generate_reconciliation_order_events_inner(
@@ -477,6 +492,39 @@ fn is_unchanged_accepted_report_during_pending_command(
         && !should_reconciliation_update(order, report)
 }
 
+/// Sets a zero placeholder price tagged [`RECONCILIATION_PRICE_UNKNOWN_TAG`] on an external
+/// limit order initialized without a price.
+///
+/// Applies only when the report is canceled, rejected, or expired with zero filled quantity
+/// and `has_fills` is false.
+pub fn initialize_external_order_price(
+    initialized: &mut OrderInitialized,
+    report: &OrderStatusReport,
+    has_fills: bool,
+) {
+    if initialized.price.is_none()
+        && initialized.order_type == OrderType::Limit
+        && !has_fills
+        && needs_external_order_price_placeholder(report)
+    {
+        initialized.price = Some(Price::zero(0));
+        initialized
+            .tags
+            .get_or_insert_with(Vec::new)
+            .push(Ustr::from(RECONCILIATION_PRICE_UNKNOWN_TAG));
+    }
+}
+
+pub(crate) fn needs_external_order_price_placeholder(report: &OrderStatusReport) -> bool {
+    report.price.is_none()
+        && report.order_type == OrderType::Limit
+        && matches!(
+            report.order_status,
+            OrderStatus::Canceled | OrderStatus::Rejected | OrderStatus::Expired
+        )
+        && report.filled_qty.is_zero()
+}
+
 /// Generates the appropriate order events for an external order and order status report.
 ///
 /// After creating an external order, we need to transition it to its actual state
@@ -519,7 +567,10 @@ pub fn generate_external_order_status_events_with_commission(
     ));
 
     match report.order_status {
-        OrderStatus::Accepted | OrderStatus::Triggered => vec![accepted],
+        // A pending venue cancel establishes acceptance without a local cancel command
+        OrderStatus::Accepted | OrderStatus::Triggered | OrderStatus::PendingCancel => {
+            vec![accepted]
+        }
         OrderStatus::PartiallyFilled | OrderStatus::Filled => {
             let mut events = vec![accepted];
 
@@ -649,6 +700,7 @@ fn create_reconciliation_fill_voids(
         if effective.is_zero() {
             continue;
         }
+
         let removed = remaining.min(effective);
         let voided_qty = prior_qty + removed;
         let commission_voided = fill.commission.and_then(|commission| {
@@ -903,7 +955,8 @@ pub fn should_reconciliation_update(order: &OrderAny, report: &OrderStatusReport
         return true;
     }
 
-    let price_drift = report.price.is_some() && report.price != order.price();
+    let price = reported_update_price(order, report);
+    let price_drift = price.is_some() && price != order.price();
     let trigger_drift =
         report.trigger_price.is_some() && report.trigger_price != order.trigger_price();
 
@@ -1097,7 +1150,7 @@ pub(super) fn create_reconciliation_updated(
     let price = if LIMIT_ORDER_TYPES.contains(&order.order_type())
         || order.order_type() == OrderType::MarketToLimit
     {
-        report.price
+        reported_update_price(order, report)
     } else {
         None
     };
@@ -1691,8 +1744,23 @@ fn resolve_fill_price(
                 })
                 .ok()
         })
-        .or(report.price)
-        .or_else(|| order.price())
+        .or_else(|| {
+            report
+                .price
+                .filter(|price| !price.is_zero() || !has_unknown_price(order))
+        })
+        .or_else(|| order.price().filter(|_| !has_unknown_price(order)))
+}
+
+fn reported_update_price(order: &OrderAny, report: &OrderStatusReport) -> Option<Price> {
+    report.price.filter(|_| !has_unknown_price(order))
+}
+
+fn has_unknown_price(order: &OrderAny) -> bool {
+    order.tags().is_some_and(|tags| {
+        tags.iter()
+            .any(|tag| tag.as_str() == RECONCILIATION_PRICE_UNKNOWN_TAG)
+    })
 }
 
 /// Caps an inferred fill price at the instrument's maximum price.

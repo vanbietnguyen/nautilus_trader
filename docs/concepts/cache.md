@@ -155,7 +155,7 @@ For queued backings, persistence attempts can fail at writer-channel admission o
 worker. Both failures are logged. Cache success confirms the cache operation, not queue admission or
 durable storage. Restored state can therefore differ from the running cache.
 
-:::note Shut down on persistence errors
+:::note[Shut down on persistence errors]
 To request a normal shutdown when a persistence error is logged, set `shutdown_on_error=True` in
 [`LiveNodeConfig`](live.md#shutdown-on-error) or
 [`BacktestEngineConfig`](backtesting/apis-and-runs.md#shutdown-on-error). This setting responds to Rust error
@@ -169,6 +169,7 @@ the best-effort persistence policy, so their persistence failures are logged wit
 
 - Startup restores supported, successfully persisted general data, currencies, instruments,
   instrument closes, synthetics, accounts, orders, and positions. Postgres also restores Greeks and yield curves.
+- `Cache::add` rejects keys starting with `position_oms:`. The prefix is reserved for position OMS metadata.
 - Loading replaces Greeks and yield curves already in memory; Redis loads empty maps.
 - Instrument closes persist whenever a backing is configured, regardless of `save_market_data`:
   they are recovery snapshots rather than bounded history.
@@ -205,16 +206,34 @@ Deletions and heartbeats follow the [persistence failure policy](#persistence-fa
   [persistence failure policy](#persistence-failure-policy); the adapter logs later database write failures.
 - Order-book and funding-rate persistence are unsupported. With `save_market_data = true`, order-book
   and bulk funding-rate additions log an `ERROR` and update memory only.
-- Orders, positions, their snapshots, and accounts belong to a trader. Two traders can reuse client order
-  or position IDs.
-- Flushes, including `flush_on_start`, delete only the trader's rows. Currencies, instruments,
-  instrument closes, synthetics, market data (including Greeks and yield curves), and user general data stay shared.
-  The trader's saved actor and strategy state and heartbeat are also deleted.
+- Orders, positions, their database snapshots, position OMS metadata, and accounts belong to a
+  trader. Two traders can reuse client order IDs and hold the same position ID with different OMS types.
+- User entries added with `Cache::add` belong to the trader. Old shared user entries remain in
+  PostgreSQL. Save the values again under the intended trader to restore them on later starts.
+- Position deletes and flushes remove the trader's position OMS metadata. Legacy OMS rows remain.
+- Flushes, including `flush_on_start`, process existing queued writes on the backing before deleting
+  the trader's rows, including general entries, saved actor and strategy state, and heartbeat.
+  Currencies, instruments, instrument closes, synthetics, and market data stay shared.
+- Trader flushes preserve cache-owned position archive blobs. Event-store recovery reads these blobs
+  from the trader's general entries and verifies the content hash against the original bytes.
 - Actor and strategy state persistence supports `load_state` and `save_state`.
 - The `cache-database:` key prefix is reserved for backing data. User entries with this prefix do not restore.
 
-Run `nautilus database init` to create the `greeks` and `yield_curve` tables before connecting,
-even with `save_market_data = false`.
+Run [`nautilus database init`](../developer_guide/environment_setup.md#database-commands) before
+connecting to a new cache database or using an existing one after upgrading NautilusTrader.
+The schema includes the `greeks` and `yield_curve` tables, which are required even with
+`save_market_data = false`.
+
+:::warning[Legacy position OMS metadata]
+Legacy keys omit the trader ID. Postgres skips unscoped `position_oms:` keys when loading application
+data. A position with only a matching legacy key restores as
+`UNSPECIFIED`, even in a single-trader database or when the ID would normally imply `NETTING`.
+Postgres logs the count for the trader. Reconciliation, realized PnL, and
+[`HEDGING` virtual flip routing](positions.md#hedging) use the restored type when selecting OMS-specific behavior.
+Adding or replacing a position with a known OMS type persists it for future recovery.
+
+Upgrade nodes sharing the database together. Older and upgraded nodes use different OMS keys.
+:::
 
 :::warning
 Account events saved before trader scoping have no trader, and ownership cannot be inferred.
@@ -227,6 +246,22 @@ nautilus database assign-account --account-id <ACCOUNT_ID> --trader-id <TRADER_I
 
 :::
 
+:::warning[Legacy betting instruments]
+Earlier versions stored betting instruments without their event, market, or selection metadata.
+Recovery stops with `Invalid betting instrument row <ID>` if the matching `betting_instrument`
+row is missing or its metadata is invalid.
+
+1. Stop older nodes that write betting instruments to this database. Upgrade them before restarting
+   so new writes include betting metadata.
+1. Connect with `PostgresCacheDatabase::connect` from Rust. Get the complete definition for the
+   instrument ID from an authoritative source, such as the venue. Pass it to
+   `CacheDatabaseAdapter::add_instrument` and call `close()` to drain pending writes.
+1. Reconnect and verify that `load_instrument` returns the repaired definition before restarting the node.
+
+Keep the instrument row during repair. Deleting it affects all traders sharing the database and
+cascades to its betting metadata, orders, positions, order and position events, trades, quotes, and bars.
+:::
+
 #### Redis
 
 - Does not persist quotes, trades, bars, order books, funding rates, Greeks, or yield curves.
@@ -235,6 +270,21 @@ nautilus database assign-account --account-id <ACCOUNT_ID> --trader-id <TRADER_I
 - Direct `load_greeks` and `load_yield_curves` calls return errors; `load_all` returns empty maps for them.
 - Disable `save_market_data` with Redis to avoid unsupported writes. Postgres supports quotes, trades,
   bars, Greeks, and yield curves; neither built-in backing persists order books or funding rates.
+
+Use one writer per Redis cache namespace. A purge can discard an event appended by another writer.
+The writer skips events that match the last stored ID. Grant account writers `LRANGE` access for
+this check, even when `purge_from_database=False`. The cache ignores existing duplicate IDs on
+reload and removes them on the next persisted purge. A purge replaces the list in a single
+transaction. If an account uses a currency that the process has yet to register, a purge also
+needs `SCAN` and `MGET` access to the stored currency definitions.
+
+Keep `purge_from_database=False` until all readers of the Redis cache run NautilusTrader 2.0.0
+or later. If the setting is already enabled, disable it before a rolling upgrade. This pauses
+all database purges while the upgrade is in progress.
+
+After a purge removes distinct account events, the first list element is a recovery checkpoint
+marked by the prefix `\x00nautilus-account-checkpoint-v1\x00`. Older readers cannot load a list
+that contains this checkpoint.
 
 #### Connect a backing
 
@@ -317,8 +367,12 @@ Direct connections and the factory use the same native configuration path.
 :::warning
 
 - `LiveExecutionEngineConfig.load_cache = true` (default) restores persisted state and rebuilds indexes
-  before connecting clients or reconciling execution state.
-- `CacheConfig.flush_on_start = true` clears the backing instead. Postgres clears only the node's trader rows.
+  before connecting clients or reconciling execution state. The node stops startup if recovery
+  returns a read or replay error. If the underlying error identifies an unreadable record, repair
+  the record before restarting.
+- `CacheConfig.flush_on_start = true` clears the backing instead. Redis clears the selected
+  database. Stop any other writers to that database before running the flush. Postgres clears
+  only the node's trader rows. The node stops startup if the flush fails.
 
 :::
 
@@ -389,7 +443,7 @@ second_last_quote = self.cache.quote(instrument_id, index=1)
 
 # Check quote availability
 quote_count = self.cache.quote_count(instrument_id)
-has_quotes = self.cache.has_quote_ticks(instrument_id)
+has_quotes = self.cache.has_quotes(instrument_id)
 ```
 
 #### Trade ticks
@@ -406,7 +460,7 @@ second_last_trade = self.cache.trade(instrument_id, index=1)
 
 # Check trade availability
 trade_count = self.cache.trade_count(instrument_id)
-has_trades = self.cache.has_trade_ticks(instrument_id)
+has_trades = self.cache.has_trades(instrument_id)
 ```
 
 Quotes and trades accumulate all ticks, including those sharing a timestamp.
@@ -706,12 +760,14 @@ Long-running sessions accumulate closed orders, closed positions, account events
 unused instruments. The cache exposes targeted and bulk purge methods so strategies and
 the live trading engine can keep memory bounded without restarting the system.
 
-Purges change memory only by default. Pass `purge_from_database=True` to order and position purge methods
-in Python to queue deletion of their persisted histories and routine snapshots. Rust callers pass the
+Purges change memory only by default. Pass `purge_from_database=True` in Python to queue deletion of
+persisted order and position histories, routine snapshots, and Redis account events. Rust callers pass the
 boolean explicitly. Persistence failures follow the [persistence failure policy](#persistence-failure-policy),
 so a successful return does not confirm queue admission or database deletion. Encoded position snapshots
 used to replay corrections remain persisted as general data.
 Instrument purges change memory only.
+
+Order purges remove an affected order list when none of its member orders remain cached.
 
 #### Targeted purges
 
@@ -746,10 +802,15 @@ lookback window in seconds.
   older than `buffer_secs`.
 - `cache.purge_closed_positions(ts_now, buffer_secs)`: closed positions whose close timestamp
   is older than `buffer_secs`.
-- `cache.purge_account_events(ts_now, lookback_secs)`: account state events older than
-  `lookback_secs`. The latest event always remains, including when the lookback is `0`.
-  With `purge_from_database=True`, Redis and Postgres log deletion requests and retain the full account
-  history for incremental balance, margin, and starting-balance replay.
+- `cache.purge_account_events(ts_now, lookback_secs)`: account state events whose `ts_event` is at
+  or before the cutoff, `lookback_secs` seconds before `ts_now`. If all expire, the last appended
+  event remains.
+
+With `purge_from_database=True`, Redis ignores duplicate IDs before applying the cutoff. If all
+distinct events expire, it keeps the last distinct event in append order. When a purge removes
+distinct events, a checkpoint preserves the balances, starting balances, and margins produced by
+replaying the stored history. PostgreSQL retains the full event history. See
+[Redis cache requirements](#redis).
 
 :::warning
 Keep the closed source position of a virtual `HEDGING` flip while its order can still receive fills.
@@ -760,9 +821,9 @@ Purging it removes the history needed to route later fills and can cause the eng
 
 `LiveExecutionEngineConfig` schedules the bulk purges on a timer. All purge intervals default to `None`, which
 disables the corresponding loop. Set an interval to enable a loop and set its buffer or lookback to control
-how recent entries stay protected. Set `purge_from_database=True` to also delete persisted closed orders
-and positions. Redis and Postgres retain persisted account-event history. This example uses the recommended starting values
-from the live-trading configuration guide and keeps purges in memory:
+how recent entries stay protected. Set `purge_from_database=True` to also purge persisted closed
+orders and positions, and Redis account events. This example uses the recommended starting values from
+the live-trading configuration guide and keeps purges in memory:
 
 ```python
 from nautilus_trader.config import LiveExecutionEngineConfig

@@ -125,10 +125,10 @@ writers.
 
 ```python
 catalog.write_instruments([instrument])
-catalog.write_quote_ticks(quote_ticks)
+catalog.write_quotes(quotes)
 
-catalog.write_trade_ticks(
-    trade_ticks,
+catalog.write_trades(
+    trades,
     start=1704067200000000000,
     end=1704153600000000000,
 )
@@ -140,8 +140,8 @@ The built-in market-data writers are:
 
 - `write_order_book_deltas`
 - `write_order_book_depths`
-- `write_quote_ticks`
-- `write_trade_ticks`
+- `write_quotes`
+- `write_trades`
 - `write_bars`
 - `write_mark_price_updates`
 - `write_index_price_updates`
@@ -198,13 +198,13 @@ Set `skip_disjoint_check=True` only when the overlap is intentional.
 Use a typed query when the expected return type is known. `start` and `end` are UNIX nanoseconds:
 
 ```python
-quotes = catalog.query_quote_ticks(
+quotes = catalog.query_quotes(
     identifiers=["EUR/USD.SIM"],
     start=1704067200000000000,
     end=1704153600000000000,
 )
 
-trades = catalog.query_trade_ticks(
+trades = catalog.query_trades(
     identifiers=["BTC/USD.BINANCE"],
     start=1704067200000000000,
     end=1704153600000000000,
@@ -239,6 +239,14 @@ Write-back applies these coverage rules:
 
 Catalog write failures and batches outside the request fail the request without discarding the
 returned data.
+
+### Parquet read limits
+
+Instrument queries without SQL filters, migration, and verification of existing deletion targets
+load individual Parquet files into memory. These reads accept up to 256 MiB of stored data and
+512 MiB of decoded Arrow array data per file. Reads for schema or timestamp statistics fetch only
+the footer and accept up to 16 MiB of footer metadata. These reads require HTTP and WebDAV servers
+to support byte ranges.
 
 ## `BacktestDataConfig`: backtest data
 
@@ -425,7 +433,7 @@ All of these query methods use UNIX nanosecond time bounds and accept a DataFusi
 `where_clause`:
 
 - `query` provides the generic interface.
-- Typed methods such as `query_quote_ticks`, `query_trade_ticks`, and `query_bars` return the
+- Typed methods such as `query_quotes`, `query_trades`, and `query_bars` return the
   concrete model type.
 - `query_custom_data` resolves custom decoders through the runtime registry.
 
@@ -435,8 +443,8 @@ transitive `chrono-tz` 0.10.4 database (IANA 2025b). Rust core time-zone operati
 with its bundled IANA 2026e database. Zone results can differ when zone rules change or historical
 data is corrected after 2025b until DataFusion migrates.
 
-If RustSec files unmaintained advisories for `chrono` or `chrono-tz`, maintain matching documented
-ignores in `.cargo/audit.toml` and `deny.toml` until DataFusion migrates.
+Maintain the `chrono` and `chrono-tz` unmaintained advisory exceptions in `.cargo/audit.toml` and
+`osv-scanner.toml` until DataFusion migrates.
 :::
 
 ## Catalog operations
@@ -507,6 +515,15 @@ validation, earlier directories stay consolidated and later ones are not process
 full span as covered, including gaps. Instrument snapshots can contain gaps, so a strict catalog-wide
 call can stop at an instrument directory.
 
+When these methods merge Parquet files directly, each directory merge accepts up to 256 MiB of
+stored source data and 512 MiB of decoded Arrow array data. Sorting and deduplication reserve
+space for estimated copies and check the resulting arrays before publishing. The combined file can store up to
+256 MiB, including up to 16 MiB of footer metadata. Its `.consolidation.json` marker can store up
+to 8 MiB. If a merge exceeds a limit, it fails before replacing files in that directory. Pass
+narrower `start` and `end` bounds and repeat for the remaining range.
+
+Consolidation verifies source identity before it publishes the combined file. The storage backend
+must return matching metadata, including a strong ETag or an object version, for HEAD and GET.
 Consolidation writes the combined file before deleting its source files. If source deletion fails,
 queries use the combined file and exclude its superseded sources, so the error does not duplicate data.
 Catalog writes, deletions, and renames finish pending cleanup before changing files.
@@ -635,3 +652,6 @@ configuration, query visibility, and recovery.
 
 `StreamingFeatherWriter` stays available for direct staging. Its completed sessions can be converted manually
 with `ParquetDataCatalog.convert_stream_to_data()`.
+
+Run replay, conversion, and promotion accept up to 256 MiB of stored data and 512 MiB of decoded
+Arrow buffers per Feather file.

@@ -55,8 +55,9 @@ use crate::{
             BybitOrderSide, BybitOrderStatus, BybitPositionSide, BybitProductType, BybitTimeInForce,
         },
         parse::{
-            bybit_rejection_due_post_only, get_currency, make_hedge_venue_position_id,
-            parse_book_level, parse_bybit_order_type, parse_millis_timestamp,
+            bybit_rejection_due_post_only, get_currency, is_portfolio_margin,
+            make_hedge_venue_position_id, parse_book_level, parse_bybit_order_type,
+            parse_millis_timestamp, parse_order_report_quantity, parse_portfolio_margin,
             parse_price_with_precision, parse_quantity_with_precision,
         },
     },
@@ -68,24 +69,28 @@ use crate::{
 /// Returns `Unknown(value)` if no specific type matches.
 pub fn parse_bybit_ws_frame(value: serde_json::Value) -> BybitWsFrame {
     if let Some(op_val) = value.get("op") {
-        if let Ok(op) = serde_json::from_value::<BybitWsOperation>(op_val.clone())
-            && op == BybitWsOperation::Auth
-            && let Ok(auth) = serde_json::from_value::<BybitWsAuthResponse>(value.clone())
+        if op_val
+            .as_str()
+            .is_some_and(|op| op.eq_ignore_ascii_case("auth"))
         {
-            let is_success = auth.success.unwrap_or(false) || auth.ret_code.unwrap_or(-1) == 0;
-            if is_success {
-                return BybitWsFrame::Auth(auth);
+            if let Ok(auth) = serde_json::from_value::<BybitWsAuthResponse>(value.clone()) {
+                let is_success = auth.success.unwrap_or(false) || auth.ret_code.unwrap_or(-1) == 0;
+                if is_success {
+                    return BybitWsFrame::Auth(auth);
+                }
+
+                return BybitWsFrame::ErrorResponse(BybitWsResponse {
+                    op: Some(auth.op),
+                    topic: None,
+                    success: auth.success,
+                    conn_id: auth.conn_id,
+                    req_id: None,
+                    ret_code: auth.ret_code,
+                    ret_msg: auth.ret_msg,
+                });
             }
-            let resp = BybitWsResponse {
-                op: Some(auth.op.clone()),
-                topic: None,
-                success: auth.success,
-                conn_id: auth.conn_id.clone(),
-                req_id: None,
-                ret_code: auth.ret_code,
-                ret_msg: auth.ret_msg,
-            };
-            return BybitWsFrame::ErrorResponse(resp);
+
+            return BybitWsFrame::ErrorResponse(malformed_auth_response());
         }
 
         if let Some(op_str) = op_val.as_str()
@@ -183,6 +188,18 @@ pub fn parse_bybit_ws_frame(value: serde_json::Value) -> BybitWsFrame {
     }
 
     BybitWsFrame::Unknown(value)
+}
+
+fn malformed_auth_response() -> BybitWsResponse {
+    BybitWsResponse {
+        op: Some(BybitWsOperation::Auth),
+        topic: None,
+        success: Some(false),
+        conn_id: None,
+        req_id: None,
+        ret_code: None,
+        ret_msg: Some("malformed authentication response".to_string()),
+    }
 }
 
 /// Parses a Bybit WebSocket topic string into its components.
@@ -531,7 +548,7 @@ pub fn parse_ticker_linear_funding(
 ///
 /// # Errors
 ///
-/// Returns an error if the mark_price field is missing or cannot be parsed.
+/// Returns an error if the `mark_price` field is missing or cannot be parsed.
 pub fn parse_ticker_linear_mark_price(
     data: &BybitWsTickerLinear,
     instrument: &InstrumentAny,
@@ -558,7 +575,7 @@ pub fn parse_ticker_linear_mark_price(
 ///
 /// # Errors
 ///
-/// Returns an error if the index_price field is missing or cannot be parsed.
+/// Returns an error if the `index_price` field is missing or cannot be parsed.
 pub fn parse_ticker_linear_index_price(
     data: &BybitWsTickerLinear,
     instrument: &InstrumentAny,
@@ -585,7 +602,7 @@ pub fn parse_ticker_linear_index_price(
 ///
 /// # Errors
 ///
-/// Returns an error if the mark_price field cannot be parsed.
+/// Returns an error if the `mark_price` field cannot be parsed.
 pub fn parse_ticker_option_mark_price(
     msg: &BybitWsTickerOptionMsg,
     instrument: &InstrumentAny,
@@ -611,7 +628,7 @@ pub fn parse_ticker_option_mark_price(
 ///
 /// # Errors
 ///
-/// Returns an error if the index_price field cannot be parsed.
+/// Returns an error if the `index_price` field cannot be parsed.
 pub fn parse_ticker_option_index_price(
     msg: &BybitWsTickerOptionMsg,
     instrument: &InstrumentAny,
@@ -770,13 +787,17 @@ pub fn parse_ws_order_status_report(
         BybitTimeInForce::PostOnly | BybitTimeInForce::Rpi => TimeInForce::Gtc,
     };
 
-    let quantity =
-        parse_quantity_with_precision(&order.qty, instrument.size_precision(), "order.qty")?;
-
     let filled_qty = parse_quantity_with_precision(
         &order.cum_exec_qty,
         instrument.size_precision(),
         "order.cumExecQty",
+    )?;
+    let quantity = parse_order_report_quantity(
+        &order.qty,
+        instrument.size_precision(),
+        order.market_unit,
+        order.order_status,
+        filled_qty,
     )?;
 
     // Map Bybit order status to Nautilus order status
@@ -1215,15 +1236,32 @@ pub fn parse_ws_account_state(
 ) -> anyhow::Result<AccountState> {
     let mut balances = Vec::new();
     let mut margins = Vec::new();
+    let portfolio_margin = is_portfolio_margin(
+        wallet
+            .coin
+            .iter()
+            .map(|coin| coin.total_position_mm.as_deref()),
+    );
 
     for coin_data in &wallet.coin {
         let currency = get_currency(coin_data.coin.as_str());
         let total_dec = coin_data.wallet_balance - coin_data.spot_borrow;
-        let locked_dec = coin_data.total_order_im + coin_data.total_position_im;
+
+        // Portfolio margin has no per-coin initial margin, so only spot orders lock coin balance
+        let locked_dec = if portfolio_margin {
+            coin_data.locked
+        } else {
+            coin_data.total_order_im + coin_data.total_position_im
+        };
 
         balances.push(AccountBalance::from_total_and_locked(
             total_dec, locked_dec, currency,
         )?);
+
+        // Portfolio margin reports margin only through the account totals
+        if portfolio_margin {
+            continue;
+        }
 
         // Sum position IM (reserved by open positions) and order IM (reserved by
         // pending orders) so the reported initial margin reflects either source.
@@ -1242,6 +1280,20 @@ pub fn parse_ws_account_state(
         }
     }
 
+    let mut info = None;
+
+    if portfolio_margin {
+        let (margin, portfolio_info) = parse_portfolio_margin(
+            &wallet.total_initial_margin,
+            &wallet.total_maintenance_margin,
+            &wallet.total_available_balance,
+            &wallet.account_im_rate,
+            &wallet.account_mm_rate,
+        )?;
+        margins.extend(margin);
+        info = portfolio_info;
+    }
+
     Ok(AccountState::new(
         account_id,
         AccountType::Margin, // Bybit unified account
@@ -1252,7 +1304,8 @@ pub fn parse_ws_account_state(
         ts_event,
         ts_init,
         None, // base_currency
-    ))
+    )
+    .with_info(info))
 }
 
 #[cfg(test)]
@@ -1291,6 +1344,26 @@ mod tests {
     };
 
     const TS: UnixNanos = UnixNanos::new(1_700_000_000_000_000_000);
+
+    #[rstest]
+    fn auth_frame_with_unparsed_args_does_not_retain_credentials() {
+        let value = serde_json::json!({
+            "op": "Auth",
+            "success": "no",
+            "args": ["SECRETKEY12345678", "signature-secret"]
+        });
+
+        let frame = parse_bybit_ws_frame(value);
+        let debug = format!("{frame:?}");
+
+        assert!(matches!(
+            frame,
+            BybitWsFrame::ErrorResponse(ref response)
+                if response.op == Some(BybitWsOperation::Auth)
+        ));
+        assert!(!debug.contains("SECRETKEY12345678"));
+        assert!(!debug.contains("signature-secret"));
+    }
 
     use ustr::Ustr;
 
@@ -2339,6 +2412,78 @@ mod tests {
 
         assert_eq!(state.ts_event, ts_event);
         assert_eq!(state.ts_init, TS);
+    }
+
+    #[rstest]
+    fn parse_ws_wallet_portfolio_margin_into_account_state() {
+        let json = load_test_json("ws_account_wallet_portfolio_margin.json");
+        let mut msg: crate::websocket::messages::BybitWsAccountWalletMsg =
+            serde_json::from_str(&json).unwrap();
+        let wallet = &mut msg.data[0];
+        wallet.account_im_rate = "0.0123".to_string();
+        wallet.account_mm_rate = "0.0045".to_string();
+        // Per-coin initial margin must not add entries beside the account totals
+        wallet.coin[0].total_position_im = dec!(1.5);
+        wallet.coin[0].total_order_im = dec!(0.25);
+        let account_id = AccountId::new("BYBIT-001");
+        let ts_event = UnixNanos::new(1_796_208_271_100_000_000);
+
+        let state = parse_ws_account_state(wallet, account_id, ts_event, TS).unwrap();
+
+        let expected_balance = AccountBalance::new(
+            Money::from("49908.37595981 USDT"),
+            Money::from("5.5 USDT"),
+            Money::from("49902.87595981 USDT"),
+        );
+
+        let expected_margin = MarginBalance::new(
+            Money::from_decimal_exact(dec!(4.37964126), Currency::USD()).unwrap(),
+            Money::from_decimal_exact(dec!(3.64970105), Currency::USD()).unwrap(),
+            None,
+        );
+
+        let expected_info = nautilus_core::Params::new(indexmap::IndexMap::from([
+            (
+                "total_available_balance".to_string(),
+                serde_json::json!("99829.92183174"),
+            ),
+            ("account_im_rate".to_string(), serde_json::json!("0.0123")),
+            ("account_mm_rate".to_string(), serde_json::json!("0.0045")),
+        ]));
+
+        assert_eq!(state.account_id, account_id);
+        assert_eq!(state.account_type, AccountType::Margin);
+        assert_eq!(state.balances, vec![expected_balance]);
+        assert_eq!(state.margins, vec![expected_margin]);
+        assert_eq!(state.info, Some(expected_info));
+        assert!(state.is_reported);
+        assert_eq!(state.base_currency, None);
+        assert_eq!(state.ts_event, ts_event);
+        assert_eq!(state.ts_init, TS);
+    }
+
+    #[rstest]
+    fn parse_ws_wallet_regular_margin_ignores_coin_locked_and_account_totals() {
+        let json = load_test_json("ws_account_wallet.json");
+        let mut msg: crate::websocket::messages::BybitWsAccountWalletMsg =
+            serde_json::from_str(&json).unwrap();
+        let wallet = &mut msg.data[0];
+        wallet.coin[0].locked = dec!(0.0005);
+        let account_id = AccountId::new("BYBIT-001");
+
+        let state = parse_ws_account_state(wallet, account_id, TS, TS).unwrap();
+
+        let expected_margins = vec![
+            MarginBalance::new(Money::from("0.0001 BTC"), Money::from("0 BTC"), None),
+            MarginBalance::new(
+                Money::from("127.8573161 USDT"),
+                Money::from("12.78573161 USDT"),
+                None,
+            ),
+        ];
+        assert_eq!(state.balances[0].locked, Money::from("0.0001 BTC"));
+        assert_eq!(state.margins, expected_margins);
+        assert_eq!(state.info, None);
     }
 
     #[rstest]

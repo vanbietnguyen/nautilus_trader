@@ -39,7 +39,7 @@ use nautilus_model::{
 ///    `parent_instrument_id`, using `parent_order_id` and `quantity`.
 ///
 /// Each engine keeps its own book, pending fills, and fee evaluation.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct MatchingOrders {
     pub(super) pending_updates: Rc<RefCell<IndexMap<ClientOrderId, Vec<OrderUpdated>>>>,
     pub(super) cached_filled_qty: Rc<RefCell<IndexMap<ClientOrderId, Quantity>>>,
@@ -51,7 +51,7 @@ pub struct MatchingOrders {
 }
 
 /// A contingent command delivered to the order's instrument engine.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum OtoCommand {
     /// Releases a child; a parent quantity requests a sibling sizing recount after delivery.
     Release {
@@ -95,17 +95,6 @@ impl MatchingOrders {
     /// Removes the next command without holding a borrow during matching.
     pub fn pop_command(&self) -> Option<OtoCommand> {
         self.commands.borrow_mut().pop_front()
-    }
-
-    /// Returns whether no order holds work here that an engine's iteration would purge or a
-    /// venue would drain: no unapplied update, cached fill quantity, rejected OTO parent or
-    /// closed OTO order, and no queued contingent command.
-    pub(super) fn is_idle(&self) -> bool {
-        self.pending_updates.borrow().is_empty()
-            && self.cached_filled_qty.borrow().is_empty()
-            && self.rejected_oto_parent_ids.borrow().is_empty()
-            && self.closed_oto_order_ids.borrow().is_empty()
-            && self.commands.borrow().is_empty()
     }
 
     pub(super) fn reset(&self, instrument_id: InstrumentId, cache: &Cache) {

@@ -194,7 +194,6 @@ fn test_default_and_custom_callbacks() {
 
     let events = clock.advance_time(clock.timestamp_ns() + DurationNanos::new(1000), true);
     let handlers = clock.match_handlers(events);
-
     for handler in handlers {
         handler.callback.call(handler.event);
     }
@@ -227,7 +226,6 @@ fn test_timer_with_rust_local_callback() {
 
     let events = clock.advance_time(clock.timestamp_ns() + DurationNanos::new(1000), true);
     let handlers = clock.match_handlers(events);
-
     for handler in handlers {
         handler.callback.call(handler.event);
     }
@@ -1354,7 +1352,6 @@ fn test_cancel_and_reschedule_same_name(mut test_clock: VirtualClock) {
 #[rstest]
 fn test_multiple_timers_same_timestamp_all_fire(mut test_clock: VirtualClock) {
     let fire_time = test_clock.timestamp_ns() + DurationNanos::new(1000);
-
     for i in 0..5 {
         test_clock
             .set_time_alert_ns(&format!("timer_{i}"), fire_time, None, None)
@@ -1845,9 +1842,9 @@ struct TimerModel {
 fn clock_operation_strategy() -> impl Strategy<Value = ClockOperation> {
     prop_oneof![
         5 => (
-            0usize..CLOCK_TIMER_NAMES.len(),
-            1u64..=15,
-            prop::option::of(1u64..=60),
+            0_usize..CLOCK_TIMER_NAMES.len(),
+            1_u64..=15,
+            prop::option::of(1_u64..=60),
             prop::bool::ANY,
         )
             .prop_map(
@@ -1860,16 +1857,16 @@ fn clock_operation_strategy() -> impl Strategy<Value = ClockOperation> {
                     }
                 },
             ),
-        2 => (0usize..CLOCK_TIMER_NAMES.len()).prop_map(ClockOperation::Cancel),
-        5 => (0u64..=30, prop::bool::ANY)
+        2 => (0_usize..CLOCK_TIMER_NAMES.len()).prop_map(ClockOperation::Cancel),
+        5 => (0_u64..=30, prop::bool::ANY)
             .prop_map(|(delta_ns, set_time)| ClockOperation::Advance { delta_ns, set_time }),
     ]
 }
 
 fn clock_time_strategy() -> impl Strategy<Value = u64> {
     prop_oneof![
-        6 => 0u64..=u64::MAX - CLOCK_TIME_HEADROOM,
-        2 => 0u64..=1_000_000,
+        6 => 0_u64..=u64::MAX - CLOCK_TIME_HEADROOM,
+        2 => 0_u64..=1_000_000,
         1 => Just(1_700_000_000_000_000_000),
         1 => Just(u64::MAX - CLOCK_TIME_HEADROOM),
     ]
@@ -2383,6 +2380,7 @@ fn test_timer_schedule_shared_source_has_independent_occurrence_indices(
         )
         .unwrap(),
     );
+
     test_clock
         .set_timer_schedule("one", schedule.clone(), None, None, None, None)
         .unwrap();

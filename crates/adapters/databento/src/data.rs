@@ -122,7 +122,7 @@ const RANGE_FETCH_ATTEMPTS: u32 = 3;
 const RANGE_FETCH_RETRY_DELAY: Duration = Duration::from_secs(60);
 
 /// Configuration for the Databento data client.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.adapters.databento", from_py_object)

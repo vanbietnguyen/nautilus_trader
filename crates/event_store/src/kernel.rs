@@ -1517,7 +1517,7 @@ mod tests {
         registry
     }
 
-    #[derive(Debug, Clone)]
+    #[derive(Clone, Debug)]
     struct SharedMemoryBackend(Arc<Mutex<MemoryBackend>>);
 
     impl EventStore for SharedMemoryBackend {
@@ -1691,9 +1691,7 @@ mod tests {
         assert_eq!(manifest.start_ts_init, UnixNanos::from(1_000));
         assert_eq!(manifest.end_ts_init, None);
         assert!(
-            manifest
-                .feature_flags
-                .contains(&"retention=full".to_string()),
+            manifest.feature_flags.iter().any(|i| i == "retention=full"),
             "feature_flags must record the retention mode, was {:?}",
             manifest.feature_flags,
         );
@@ -2682,7 +2680,7 @@ mod tests {
     /// hold the writer's high-watermark at zero so the boot path's wait loop can
     /// exercise its timeout and halt branches deterministically.
     #[cfg(not(madsim))]
-    #[derive(Debug, Default, Clone)]
+    #[derive(Clone, Debug, Default)]
     struct StallBackend {
         inner: Arc<Mutex<StallInner>>,
         gate: Arc<(Mutex<bool>, parking_lot::Condvar)>,

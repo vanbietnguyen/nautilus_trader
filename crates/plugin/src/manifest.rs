@@ -34,7 +34,7 @@ pub type PluginInitFn = unsafe extern "C" fn(host: *const HostVTable) -> *const 
 /// changes model type layout across the plug-in boundary. Other build fields
 /// remain diagnostic.
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct PluginBuildId {
     /// Build identifier schema version. Must equal
     /// [`PLUGIN_BUILD_ID_VERSION`] for the fields below.
@@ -369,7 +369,7 @@ mod tests {
 
     #[rstest]
     fn validate_rejects_invalid_utf8() {
-        static INVALID_UTF8: [u8; 1] = [0xFF];
+        static INVALID_UTF8: [u8; 1] = [0xff];
         let mut plugin_name = BorrowedStr::empty();
         plugin_name.ptr = INVALID_UTF8.as_ptr();
         plugin_name.len = INVALID_UTF8.len();

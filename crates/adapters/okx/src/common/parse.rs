@@ -56,7 +56,10 @@ use nautilus_model::{
     types::{AccountBalance, Currency, MarginBalance, Money, Price, Quantity},
 };
 use rust_decimal::Decimal;
-use serde::{Deserialize, Deserializer, de::DeserializeOwned};
+use serde::{
+    Deserialize, Deserializer,
+    de::{DeserializeOwned, IntoDeserializer},
+};
 use ustr::Ustr;
 
 use super::enums::OKXContractType;
@@ -77,6 +80,9 @@ use crate::{
     },
     websocket::{enums::OKXWsChannel, messages::OKXFundingRateMsg},
 };
+
+pub(crate) const INST_ID_CODE_INFO_KEY: &str = "inst_id_code";
+pub(crate) const TRADE_QUOTE_CCY_LIST_INFO_KEY: &str = "okx_trade_quote_ccy_list";
 
 pub(crate) fn prefer_rpi_response_fields(value: &mut serde_json::Value) {
     match value {
@@ -176,6 +182,18 @@ where
     } else {
         s.parse().map(Some).map_err(serde::de::Error::custom)
     }
+}
+
+pub(crate) fn deserialize_optional_order_enum<'de, D, T>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    deserialize_empty_string_as_none(deserializer)?
+        .map(|value| T::deserialize(value.into_deserializer()))
+        .transpose()
 }
 
 /// Deserializes an OKX VIP level string into [`OKXVipLevel`].
@@ -1358,12 +1376,23 @@ where
     F: Fn(&T) -> anyhow::Result<R>,
     W: Fn(R) -> Data,
 {
-    let messages: Vec<T> =
-        serde_json::from_value(data).map_err(|e| anyhow::anyhow!("Expected array payload: {e}"))?;
+    let messages = decode_messages(data)?;
+    parse_decoded_messages(&messages, parser, wrapper)
+}
 
+pub(crate) fn decode_messages<T: DeserializeOwned>(
+    data: serde_json::Value,
+) -> anyhow::Result<Vec<T>> {
+    serde_json::from_value(data).map_err(|e| anyhow::anyhow!("Expected array payload: {e}"))
+}
+
+pub(crate) fn parse_decoded_messages<T, R>(
+    messages: &[T],
+    parser: impl Fn(&T) -> anyhow::Result<R>,
+    wrapper: impl Fn(R) -> Data,
+) -> anyhow::Result<Vec<Data>> {
     let mut results = Vec::with_capacity(messages.len());
-
-    for message in &messages {
+    for message in messages {
         let parsed = parser(message)?;
         results.push(wrapper(parsed));
     }
@@ -2005,7 +2034,7 @@ impl InstrumentParser for SpotInstrumentParser {
 
         // Parse multiplier as product of ct_mult and ct_val
         let multiplier = parse_multiplier_product(definition)?;
-        let info = build_price_limit_info(definition).map(Params::new);
+        let info = build_instrument_info(definition).map(Params::new);
 
         let instrument = CurrencyPair::builder()
             .instrument_id(common.instrument_id)
@@ -2166,7 +2195,7 @@ pub fn parse_swap_instrument(
     let min_notional: Option<Money> = None;
     let max_price = None; // TBD
     let min_price = None; // TBD
-    let info = build_price_limit_info(definition).map(Params::new);
+    let info = build_instrument_info(definition).map(Params::new);
 
     let instrument = CryptoPerpetual::builder()
         .instrument_id(instrument_id)
@@ -2348,8 +2377,7 @@ pub fn is_xperp_rule_type(rule_type: &str) -> bool {
 }
 
 fn build_futures_info(definition: &OKXInstrument) -> Option<Params> {
-    let mut info = build_price_limit_info(definition).unwrap_or_default();
-
+    let mut info = build_instrument_info(definition).unwrap_or_default();
     if !definition.rule_type.is_empty() {
         info.insert(
             "rule_type".to_string(),
@@ -2360,10 +2388,13 @@ fn build_futures_info(definition: &OKXInstrument) -> Option<Params> {
     (!info.is_empty()).then(|| Params::new(info))
 }
 
-fn build_price_limit_info(
+fn build_instrument_info(
     definition: &OKXInstrument,
 ) -> Option<IndexMap<String, serde_json::Value>> {
     let mut info = IndexMap::new();
+    if let Some(code) = definition.inst_id_code {
+        info.insert(INST_ID_CODE_INFO_KEY.to_owned(), code.into());
+    }
 
     insert_non_empty_info(
         &mut info,
@@ -2392,7 +2423,7 @@ fn build_price_limit_info(
 
     if !definition.trade_quote_ccy_list.is_empty() {
         info.insert(
-            "okx_trade_quote_ccy_list".to_string(),
+            TRADE_QUOTE_CCY_LIST_INFO_KEY.to_owned(),
             serde_json::json!(
                 definition
                     .trade_quote_ccy_list
@@ -2433,13 +2464,18 @@ pub fn parse_option_instrument(
     validate_underlying(definition.inst_id, definition.uly)?;
 
     let context = format!("OPTION instrument {}", definition.inst_id);
-    let (underlying_str, quote_ccy_str) = definition.uly.split_once('-').ok_or_else(|| {
-        anyhow::anyhow!(
-            "Invalid underlying '{}' for {}: expected format 'BASE-QUOTE'",
-            definition.uly,
-            definition.inst_id
-        )
-    })?;
+
+    let (underlying_str, quote_ccy_str) = definition
+        .uly
+        .split_once('-')
+        .filter(|(base, quote)| !base.trim().is_empty() && !quote.trim().is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Invalid underlying '{}' for {}: expected format 'BASE-QUOTE'",
+                definition.uly,
+                definition.inst_id
+            )
+        })?;
 
     let instrument_id = parse_instrument_id(definition.inst_id);
     let raw_symbol = Symbol::from_ustr_unchecked(definition.inst_id);
@@ -2457,7 +2493,9 @@ pub fn parse_option_instrument(
             definition.inst_id
         )
     })?;
-    let quote_currency = Currency::get_or_create_crypto_with_context(quote_ccy_str, Some(&context));
+
+    let strike_currency =
+        Currency::get_or_create_crypto_with_context(quote_ccy_str, Some(&context));
     let settlement_currency =
         Currency::get_or_create_crypto_with_context(definition.settle_ccy, Some(&context));
 
@@ -2500,13 +2538,17 @@ pub fn parse_option_instrument(
     })?;
     let multiplier = parse_multiplier_product(definition)?;
     let lot_size = size_increment;
-    let max_quantity = if definition.max_mkt_sz.is_empty() {
+    let (field, raw) = if definition.max_lmt_sz.is_empty() {
+        ("max_mkt_sz", definition.max_mkt_sz.as_str())
+    } else {
+        ("max_lmt_sz", definition.max_lmt_sz.as_str())
+    };
+    let max_quantity = if raw.is_empty() {
         None
     } else {
-        Some(Quantity::from_str(&definition.max_mkt_sz).map_err(|e| {
+        Some(Quantity::from_str(raw).map_err(|e| {
             anyhow::anyhow!(
-                "Failed to parse `max_mkt_sz` '{}' for {}: {e}",
-                definition.max_mkt_sz,
+                "Failed to parse `{field}` '{raw}' for {}: {e}",
                 definition.inst_id
             )
         })?)
@@ -2531,7 +2573,12 @@ pub fn parse_option_instrument(
         .instrument_id(instrument_id)
         .raw_symbol(raw_symbol)
         .underlying(underlying)
-        .quote_currency(quote_currency)
+        .quote_currency(if is_inverse {
+            settlement_currency
+        } else {
+            strike_currency
+        })
+        .strike_currency(strike_currency)
         .settlement_currency(settlement_currency)
         .is_inverse(is_inverse)
         .option_kind(option_kind)
@@ -2554,6 +2601,7 @@ pub fn parse_option_instrument(
         .maybe_margin_maint(margin_maint)
         .exercise_style(ExerciseStyle::European)
         .settlement_type(SettlementType::Cash)
+        .maybe_info(build_instrument_info(definition).map(Params::new))
         .ts_event(ts_init)
         .ts_init(ts_init)
         .build()
@@ -2614,7 +2662,7 @@ fn build_event_contract_info(definition: &OKXInstrument) -> anyhow::Result<Param
 
     if let Some(inst_id_code) = definition.inst_id_code {
         map.insert(
-            "inst_id_code".to_string(),
+            INST_ID_CODE_INFO_KEY.to_owned(),
             serde_json::Value::Number(inst_id_code.into()),
         );
     }
@@ -2827,34 +2875,6 @@ pub(crate) fn parse_account_state_with_completeness(
 /// Converts an optional `UnixNanos` to an optional `Timestamp`.
 pub fn nanos_to_datetime(value: Option<UnixNanos>) -> Option<jiff::Timestamp> {
     value.map(|nanos| nanos.to_datetime_utc())
-}
-
-/// Returns `true` when two instruments carry the same tradable definition,
-/// ignoring event timestamps.
-///
-/// Comparison runs on the serialized form so every venue field, including
-/// the free-form `info` metadata, participates without listing each field.
-pub(crate) fn instrument_definitions_match(a: &InstrumentAny, b: &InstrumentAny) -> bool {
-    fn normalized(instrument: &InstrumentAny) -> Option<serde_json::Value> {
-        let mut value = serde_json::to_value(instrument).ok()?;
-
-        if let Some(definition) = value
-            .as_object_mut()
-            .and_then(|obj| obj.values_mut().next())
-            .and_then(serde_json::Value::as_object_mut)
-        {
-            definition.remove("ts_event");
-            definition.remove("ts_init");
-        }
-
-        Some(value)
-    }
-
-    // A serialization failure compares as changed so updates are never suppressed
-    match (normalized(a), normalized(b)) {
-        (Some(a), Some(b)) => a == b,
-        _ => false,
-    }
 }
 
 #[cfg(test)]
@@ -3963,7 +3983,8 @@ mod tests {
             Symbol::from("BTC-USD-241217-92000-C")
         );
         assert_eq!(instrument.base_currency(), Some(Currency::BTC()));
-        assert_eq!(instrument.quote_currency(), Currency::USD());
+        assert_eq!(instrument.quote_currency(), Currency::BTC());
+        assert_eq!(option.strike_currency, Currency::USD());
         assert_eq!(instrument.settlement_currency(), Currency::BTC());
         assert!(instrument.is_inverse());
         assert_eq!(instrument.price_precision(), 4);
@@ -3973,7 +3994,7 @@ mod tests {
         assert_eq!(instrument.multiplier(), Quantity::from("0.01"));
         assert_eq!(instrument.lot_size(), Some(Quantity::from(1)));
         assert_eq!(instrument.min_quantity(), Some(Quantity::from(1)));
-        assert_eq!(instrument.max_quantity(), Some(Quantity::from(5000)));
+        assert_eq!(instrument.max_quantity(), Some(Quantity::from(1_000_000)));
         assert_eq!(instrument.max_notional(), None);
         assert_eq!(instrument.min_notional(), None);
         assert_eq!(instrument.max_price(), None);
@@ -3981,6 +4002,37 @@ mod tests {
         assert_eq!(option.option_kind, OptionKind::Call);
         assert_eq!(option.exercise_style, Some(ExerciseStyle::European));
         assert_eq!(option.settlement_type, Some(SettlementType::Cash));
+    }
+
+    #[rstest]
+    #[case::fallback_to_max_mkt_sz("", "5000", Some(5000), None)]
+    #[case::both_empty("", "", None, None)]
+    #[case::prefers_max_lmt_sz("2", "5000", Some(2), None)]
+    #[case::ignores_invalid_max_mkt_sz_when_max_lmt_sz_present("2", "bad", Some(2), None)]
+    #[case::invalid_max_lmt_sz("bad", "5000", None, Some("max_lmt_sz"))]
+    #[case::invalid_max_mkt_sz_fallback("", "bad", None, Some("max_mkt_sz"))]
+    fn test_parse_option_instrument_max_quantity(
+        #[case] limit: &str,
+        #[case] market: &str,
+        #[case] expected: Option<u64>,
+        #[case] error_field: Option<&str>,
+    ) {
+        let json_data = load_test_json("http_get_instruments_option.json");
+        let mut response: OKXResponse<OKXInstrument> = serde_json::from_str(&json_data).unwrap();
+        let definition = response.data.first_mut().unwrap();
+        definition.max_lmt_sz = limit.to_string();
+        definition.max_mkt_sz = market.to_string();
+
+        let result = parse_option_instrument(definition, None, None, UnixNanos::default());
+        if let Some(field) = error_field {
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("Failed to parse `{field}`")),
+                "{error}"
+            );
+        } else {
+            assert_eq!(result.unwrap().max_quantity(), expected.map(Quantity::from));
+        }
     }
 
     #[rstest]
@@ -5542,6 +5594,28 @@ mod tests {
         assert!(
             err_msg.contains("Unsupported") && err_msg.contains("optType"),
             "expected Unsupported optType error, was: {err_msg}"
+        );
+    }
+
+    #[rstest]
+    #[case("BTC-")]
+    #[case("BTC- ")]
+    #[case("-USD")]
+    fn test_parse_option_instrument_incomplete_underlying(#[case] underlying: &str) {
+        let json = load_test_json("http_get_instruments_option.json");
+        let mut response: OKXResponse<OKXInstrument> = serde_json::from_str(&json).unwrap();
+        let definition = &mut response.data[0];
+        definition.uly = Ustr::from(underlying);
+
+        let error =
+            parse_option_instrument(definition, None, None, UnixNanos::default()).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Invalid underlying '{underlying}' for {}: expected format 'BASE-QUOTE'",
+                definition.inst_id
+            )
         );
     }
 

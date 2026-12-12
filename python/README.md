@@ -59,8 +59,8 @@ make build-debug
 This compiles the Rust extension and installs it into the project environment (`python/.venv`). Run
 it again after Rust changes.
 
-For Python 3.15, follow the [environment setup](../docs/developer_guide/environment_setup.md#1-install-dependencies)
-to exclude documentation dependencies from sync, build, and test targets. Documentation builds use Python 3.14.
+To select a Python version or install documentation dependencies, see
+[environment setup](../docs/developer_guide/environment_setup.md#1-install-dependencies).
 
 ## How it works
 
@@ -131,9 +131,8 @@ Importable test fixtures (actors, strategies, algorithms) live in `tests/unit/co
 
 ## Type stubs
 
-Type stubs (`.pyi` files) are auto-generated using
-[`pyo3-stub-gen`](https://github.com/Jij-Inc/pyo3-stub-gen). To regenerate after modifying
-Rust bindings:
+[`nautilus-pyo3-stubgen`](../crates/pyo3-stubgen/README.md) generates type stubs (`.pyi` files).
+To regenerate them after modifying Rust bindings, run:
 
 ```bash
 make py-stubs

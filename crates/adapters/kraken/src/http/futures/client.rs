@@ -549,7 +549,7 @@ impl KrakenFuturesRawHttpClient {
         self.send_authenticated_post(endpoint, post_data).await
     }
 
-    /// Core authenticated POST request - takes raw post_data string.
+    /// Core authenticated POST request - takes raw `post_data` string.
     async fn send_authenticated_post<T: DeserializeOwned>(
         &self,
         endpoint: &str,
@@ -2005,7 +2005,7 @@ impl KrakenFuturesHttpClient {
             // trigger fired, which the snapshot misses too.
             let mut open_time_in_force: AHashMap<VenueOrderId, (i64, TimeInForce, bool)> =
                 AHashMap::new();
-            let mut skipped_in_scope = 0usize;
+            let mut skipped_in_scope = 0_usize;
 
             for row in &response.skipped_rows {
                 let snapshot_covers = row
@@ -2821,7 +2821,7 @@ impl KrakenFuturesHttpClient {
     ///
     /// Returns an error if:
     /// - Credentials are missing.
-    /// - Neither client_order_id nor venue_order_id is provided.
+    /// - Neither `client_order_id` nor `venue_order_id` is provided.
     /// - The request fails.
     /// - The order cancellation is rejected.
     pub async fn cancel_order(
@@ -4753,9 +4753,9 @@ mod tests {
         // placement at T0.
         let page = format!(
             r#"{{"elements":[{{"uid":"e3","timestamp":1680877400000,"event":{{"OrderEditRejected":{{"oldOrder":{},"reason":"order_for_edit_not_found"}}}}}},{{"uid":"e2","timestamp":1680877300000,"event":{{"OrderCancelled":{{"order":{},"reason":"cancelled_by_user"}}}}}},{{"uid":"e1","timestamp":1680876930250,"event":{{"OrderPlaced":{{"order":{},"reason":"new_user_order"}}}}}}]}}"#,
-            order(1680876930250),
-            order(1680877300000),
-            order(1680876930250),
+            order(1_680_876_930_250),
+            order(1_680_877_300_000),
+            order(1_680_876_930_250),
         );
         let client = history_test_client(Arc::new(RwLock::new(page)), None).await;
         cache_test_futures_instrument(&client);

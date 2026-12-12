@@ -75,6 +75,7 @@ pub(super) fn execution_config_with_retries(
         base_url_http: Some(format!("http://{addr}")),
         base_url_ws: Some(format!("ws://{addr}/ws")),
         base_url_data_api: Some(format!("http://{addr}")),
+        base_url_gamma: Some(format!("http://{addr}")),
         http_timeout_secs: 5,
         max_retries,
         retry_delay_initial_ms: 1,
@@ -103,6 +104,10 @@ impl Default for RequestGate {
 impl RequestGate {
     pub(super) fn enable(&self) {
         self.enabled.store(true, Ordering::Release);
+    }
+
+    pub(super) fn disable(&self) {
+        self.enabled.store(false, Ordering::Release);
     }
 
     pub(super) fn release(&self) {
@@ -140,6 +145,7 @@ pub(super) struct TestServerState {
     pub(super) trade_queries: Arc<tokio::sync::Mutex<Vec<HashMap<String, String>>>>,
     pub(super) balance_queries: Arc<tokio::sync::Mutex<Vec<HashMap<String, String>>>>,
     pub(super) gamma_response: Arc<tokio::sync::Mutex<Option<Value>>>,
+    pub(super) gamma_queries: Arc<tokio::sync::Mutex<Vec<HashMap<String, String>>>>,
     pub(super) version_response: Arc<tokio::sync::Mutex<Value>>,
     pub(super) market_responses: Arc<tokio::sync::Mutex<HashMap<String, (StatusCode, Value)>>>,
     pub(super) market_queries: Arc<tokio::sync::Mutex<Vec<String>>>,
@@ -226,6 +232,7 @@ impl Default for TestServerState {
             trade_queries: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             balance_queries: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             gamma_response: Arc::new(tokio::sync::Mutex::new(None)),
+            gamma_queries: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             version_response: Arc::new(tokio::sync::Mutex::new(load_json(
                 "http_version_response.json",
             ))),
@@ -306,7 +313,8 @@ impl Default for TestServerState {
                     {"price": "0.51", "size": "120.00"},
                     {"price": "0.52", "size": "80.00"},
                     {"price": "0.53", "size": "90.00"}
-                ]
+                ],
+                "tick_size": "0.0001"
             })))),
             user_frames,
             user_socket_count: Arc::new(AtomicUsize::new(0)),
@@ -347,6 +355,7 @@ impl TestServerState {
         } else {
             "order"
         };
+
         message["event_type"] = Value::String(event_type.to_string());
         self.send_user(message).await;
     }
@@ -458,6 +467,7 @@ async fn handle_get_trades(
 
         return Json(page).into_response();
     }
+
     Json(load_json("http_trades_page.json")).into_response()
 }
 
@@ -525,7 +535,6 @@ async fn handle_post_order(
     *state.order_post_count.lock().await += 1;
 
     let request = serde_json::from_slice::<Value>(&body).ok();
-
     if let Some(request) = &request {
         *state.last_body.lock().await = Some(request.clone());
     }
@@ -541,6 +550,7 @@ async fn handle_post_order(
         )
             .into_response();
     }
+
     drop(remaining_500);
 
     let status = *state.order_response_status.lock().await;
@@ -592,6 +602,7 @@ async fn handle_post_orders(
         .iter()
         .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
         .collect();
+
     let post_count = {
         let mut count = state.batch_order_post_count.lock().await;
         *count += 1;
@@ -612,6 +623,7 @@ async fn handle_post_orders(
 
     let status = *state.batch_order_response_status.lock().await;
     let resp = state.batch_order_response.lock().await;
+
     let body = resp.clone().unwrap_or_else(|| {
         // Namespace by POST count so order IDs are globally unique across chunks, matching the
         // venue (each order receives a distinct ID); a per-chunk index alone would collide.
@@ -624,12 +636,14 @@ async fn handle_post_orders(
                 })
             })
             .collect();
+
         Value::Array(entries)
     });
 
     if let Some(responses) = body.as_array() {
         record_open_order_ids(&state, responses).await;
     }
+
     (status, Json(body)).into_response()
 }
 
@@ -640,7 +654,6 @@ async fn handle_delete_order(
 ) -> Response {
     *state.last_path.lock().await = uri.path().to_string();
     *state.cancel_delete_count.lock().await += 1;
-
     if let Ok(v) = serde_json::from_slice::<Value>(&body) {
         *state.last_body.lock().await = Some(v);
     }
@@ -671,7 +684,6 @@ async fn handle_delete_orders(
     }
 
     state.batch_cancel_request_gate.wait().await;
-
     let status = if let Some(status) = state
         .batch_cancel_response_statuses
         .lock()
@@ -682,6 +694,7 @@ async fn handle_delete_orders(
     } else {
         *state.batch_cancel_response_status.lock().await
     };
+
     let body = if state.batch_cancel_echo_rejections.load(Ordering::Acquire) {
         let not_canceled = request
             .as_ref()
@@ -705,6 +718,7 @@ async fn handle_delete_orders(
             .clone()
             .unwrap_or_else(|| load_json("http_batch_cancel_response.json"))
     };
+
     record_canceled_order_ids(&state, &body).await;
     let mut response = (status, Json(body)).into_response();
     response.headers_mut().extend(
@@ -798,7 +812,6 @@ async fn handle_cancel_market_orders(
 ) -> Response {
     *state.last_path.lock().await = uri.path().to_string();
     *state.market_cancel_delete_count.lock().await += 1;
-
     if let Ok(value) = serde_json::from_slice::<Value>(&body) {
         *state.last_body.lock().await = Some(value);
     }
@@ -824,13 +837,32 @@ async fn handle_gamma_markets(State(state): State<TestServerState>) -> Response 
     }
 }
 
-async fn handle_gamma_markets_keyset(State(state): State<TestServerState>) -> Response {
-    let markets = state
+async fn handle_gamma_markets_keyset(
+    State(state): State<TestServerState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    state.gamma_queries.lock().await.push(query.clone());
+    let mut markets = state
         .gamma_response
         .lock()
         .await
         .clone()
         .unwrap_or_else(|| json!([]));
+
+    let closed = query.get("closed").is_some_and(|value| value == "true");
+    markets
+        .as_array_mut()
+        .unwrap()
+        .retain(|market| market["closed"].as_bool().unwrap_or(false) == closed);
+
+    if let Some(end_date_min) = query.get("end_date_min") {
+        markets.as_array_mut().unwrap().retain(|market| {
+            market["endDate"]
+                .as_str()
+                .is_some_and(|end_date| end_date >= end_date_min.as_str())
+        });
+    }
+
     Json(json!({"markets": markets, "next_cursor": null})).into_response()
 }
 
@@ -888,6 +920,7 @@ async fn handle_heartbeat(
     if let Ok(value) = serde_json::from_slice::<Value>(&body) {
         *state.last_body.lock().await = Some(value);
     }
+
     state
         .heartbeat_post_times
         .lock()
@@ -895,7 +928,6 @@ async fn handle_heartbeat(
         .push(tokio::time::Instant::now());
     state.heartbeat_post_count.fetch_add(1, Ordering::AcqRel);
     state.heartbeat_request_gate.wait().await;
-
     if state
         .heartbeat_resynchronize_remaining
         .try_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
@@ -915,6 +947,7 @@ async fn handle_heartbeat(
     } else {
         *state.heartbeat_response_status.lock().await
     };
+
     let response = state.heartbeat_response.lock().await.clone();
     let mut response = (status, Json(response)).into_response();
     response

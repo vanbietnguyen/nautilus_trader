@@ -69,14 +69,14 @@ pub fn get_global_cache_database_factory_registry() -> &'static CacheDatabaseFac
 /// This wrapper holds an `Rc<RefCell<Cache>>` allowing actors to share
 /// the same cache instance. All methods delegate to the underlying cache.
 #[allow(non_camel_case_types)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.common")]
 #[pyo3::pyclass(
     module = "nautilus_trader.common",
     name = "Cache",
     unsendable,
     from_py_object
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.common")]
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PyCache(Rc<RefCell<Cache>>);
 
 impl PyCache {
@@ -93,8 +93,8 @@ impl PyCache {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyCache {
     #[new]
     #[pyo3(signature = (config=None))]
@@ -521,14 +521,14 @@ impl PyCache {
         self.0.borrow().book_update_count(&instrument_id)
     }
 
-    #[pyo3(name = "has_quote_ticks")]
-    fn py_has_quote_ticks(&self, instrument_id: InstrumentId) -> bool {
-        self.0.borrow().has_quote_ticks(&instrument_id)
+    #[pyo3(name = "has_quotes")]
+    fn py_has_quotes(&self, instrument_id: InstrumentId) -> bool {
+        self.0.borrow().has_quotes(&instrument_id)
     }
 
-    #[pyo3(name = "has_trade_ticks")]
-    fn py_has_trade_ticks(&self, instrument_id: InstrumentId) -> bool {
-        self.0.borrow().has_trade_ticks(&instrument_id)
+    #[pyo3(name = "has_trades")]
+    fn py_has_trades(&self, instrument_id: InstrumentId) -> bool {
+        self.0.borrow().has_trades(&instrument_id)
     }
 
     #[pyo3(name = "has_mark_prices")]
@@ -662,6 +662,7 @@ impl PyCache {
                 }
             }
         }
+
         Ok(py_instruments)
     }
 
@@ -1509,6 +1510,7 @@ mod tests {
         if let Some(side) = side {
             book.add(book_order(side, "0.70000", "10", 1), 0, 1, 1.into());
         }
+
         let mut cache = Cache::default();
         cache.add_order_book(book).unwrap();
         let cache = PyCache::from_rc(Rc::new(RefCell::new(cache)));
@@ -1542,12 +1544,14 @@ mod tests {
             let original = py_cache
                 .call_method1(py, "top_of_book", (instrument_id,))
                 .unwrap();
+
             let expected = (
                 Price::from("0.70000"),
                 Quantity::from("10"),
                 Price::from("0.70010"),
                 Quantity::from("20"),
             );
+
             assert_eq!(
                 original
                     .extract::<(Price, Quantity, Price, Quantity)>(py)
@@ -1571,6 +1575,7 @@ mod tests {
                     4.into(),
                 );
             }
+
             let updated = py_cache
                 .call_method1(py, "top_of_book", (instrument_id,))
                 .unwrap()
@@ -1646,6 +1651,7 @@ mod tests {
             book.delete(first_bid, 0, 5, 5.into());
             book.delete(first_ask, 0, 6, 6.into());
         }
+
         assert_eq!(
             cache.py_top_of_book(instrument_id),
             Some((
@@ -1691,6 +1697,7 @@ mod tests {
     #[rstest]
     fn test_add_instrument_close_replaces_existing() {
         let first = stub_instrument_close();
+
         let replacement = InstrumentClose::new(
             first.instrument_id,
             Price::from("0.00000"),
@@ -1698,6 +1705,7 @@ mod tests {
             UnixNanos::from(3_u64),
             UnixNanos::from(4_u64),
         );
+
         let mut py_cache = PyCache::from_rc(Rc::new(RefCell::new(Cache::default())));
 
         py_cache.py_add_instrument_close(first).unwrap();
@@ -1712,6 +1720,7 @@ mod tests {
     #[rstest]
     fn test_py_cache_constructor_returns_value_error_for_invalid_config() {
         Python::initialize();
+
         let config = CacheConfig {
             data_capacity: 0,
             ..Default::default()
@@ -1725,6 +1734,7 @@ mod tests {
     #[rstest]
     fn test_native_cache_binding_returns_value_error_for_invalid_config() {
         Python::initialize();
+
         let config = CacheConfig {
             bar_capacity: 0,
             ..Default::default()
@@ -1737,8 +1747,8 @@ mod tests {
 }
 
 #[cfg(feature = "defi")]
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyCache {
     #[pyo3(name = "pool")]
     fn py_pool(&self, instrument_id: InstrumentId) -> Option<Pool> {
@@ -1757,8 +1767,8 @@ impl PyCache {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl CacheConfig {
     /// Configuration for `Cache` instances.
     #[new]
@@ -1805,6 +1815,7 @@ impl CacheConfig {
             persist_account_events: persist_account_events.unwrap_or(true),
             save_market_data: save_market_data.unwrap_or(false),
         };
+
         config.validate().map_err(config_error_to_pyvalue_err)?;
         Ok(config)
     }
@@ -1895,8 +1906,8 @@ impl Cache {
     /// All stateful fields are reset to their initial value. Instruments,
     /// currencies, and synthetics are retained when `drop_instruments_on_reset`
     /// is `false` so that repeated backtest runs can reuse the same dataset. External order claims
-    /// and execution client account, route, and external client registrations are retained so
-    /// registered strategy and client routing remain configured across resets.
+    /// and execution client account, route, external client, and OMS registrations are retained
+    /// along with strategy OMS overrides.
     #[pyo3(name = "reset")]
     fn py_reset(&mut self) {
         self.reset();
@@ -1912,9 +1923,9 @@ impl Cache {
 
     /// Purges all closed orders from the cache that are older than `buffer_secs`.
     ///
-    ///
     /// Only orders that have been closed for at least this amount of time will be purged.
     /// A value of 0 means purge all closed orders regardless of when they were closed.
+    /// Applies the spawn order retention rule in `Self.purge_order`.
     ///
     /// When `purge_from_database` is true, also requests deletion from the backing database.
     ///
@@ -2024,7 +2035,10 @@ impl Cache {
 
     /// Purges the order with the `client_order_id` from the cache (if found).
     ///
-    /// For safety, an order is prevented from being purged if it's open.
+    /// Skips open orders with a warning. Purging an order retains its fills in cached positions.
+    ///
+    /// Retains a spawn order with fills while another order in the spawn has a nonterminal OTO
+    /// child that uses the spawn's filled quantity.
     ///
     /// When `purge_from_database` is true, also requests deletion from the backing database.
     ///
@@ -2045,7 +2059,8 @@ impl Cache {
 
     /// Purges the position with the `position_id` from the cache (if found).
     ///
-    /// For safety, a position is prevented from being purged if it's open.
+    /// Skips open positions with a warning. Clears `Self.position_id` lookups that point to the
+    /// purged position. Preserves pre-fill assignments when the position has yet to be created.
     ///
     /// When `purge_from_database` is true, also requests deletion from the backing database.
     ///
@@ -2079,7 +2094,8 @@ impl Cache {
     /// A value of 0 purges all but the latest account state event.
     ///
     /// When `purge_from_database` is true, also requests deletion from the backing database.
-    /// Redis and PostgreSQL log the request and retain the full account history for replay.
+    /// Redis purges expired events and stores a replay checkpoint when it removes distinct events.
+    /// PostgreSQL retains the full history.
     ///
     /// Persistence failures are logged without failing the operation.
     ///
@@ -2179,9 +2195,10 @@ impl Cache {
     ///
     /// # Errors
     ///
-    /// Returns an error if the client order ID exists and `replace_existing` is false, a
-    /// replacement claims another order's venue order ID, or the backing reports a DeFi currency
-    /// integrity error.
+    /// Returns an error if:
+    /// - The client order ID exists and `replace_existing` is false.
+    /// - The order claims a venue order ID that belongs to another order.
+    /// - The backing reports a DeFi currency integrity error.
     #[pyo3(name = "add_order")]
     fn py_add_order(
         &mut self,
@@ -2345,8 +2362,8 @@ impl Cache {
 
     /// Adds the `position` to the cache.
     ///
-    /// For `OmsType.Unspecified`, IDs matching `{instrument_id}-{strategy_id}` resolve to
-    /// `OmsType.Netting`. Other IDs retain the supplied OMS type.
+    /// With `OmsType.Unspecified`, the cache infers `OmsType.Netting` for IDs matching
+    /// `{instrument_id}-{strategy_id}` or the account-scoped EXTERNAL NETTING ID.
     ///
     /// Persistence failures are logged without failing the operation.
     ///
@@ -2559,15 +2576,15 @@ impl Cache {
     }
 
     /// Returns whether the cache contains quotes for the `instrument_id`.
-    #[pyo3(name = "has_quote_ticks")]
-    fn py_has_quote_ticks(&self, instrument_id: InstrumentId) -> bool {
-        self.has_quote_ticks(&instrument_id)
+    #[pyo3(name = "has_quotes")]
+    fn py_has_quotes(&self, instrument_id: InstrumentId) -> bool {
+        self.has_quotes(&instrument_id)
     }
 
     /// Returns whether the cache contains trades for the `instrument_id`.
-    #[pyo3(name = "has_trade_ticks")]
-    fn py_has_trade_ticks(&self, instrument_id: InstrumentId) -> bool {
-        self.has_trade_ticks(&instrument_id)
+    #[pyo3(name = "has_trades")]
+    fn py_has_trades(&self, instrument_id: InstrumentId) -> bool {
+        self.has_trades(&instrument_id)
     }
 
     /// Returns whether the cache contains mark price updates for the `instrument_id`.

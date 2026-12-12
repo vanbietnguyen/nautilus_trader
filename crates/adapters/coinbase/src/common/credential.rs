@@ -119,7 +119,7 @@ impl CoinbaseCredential {
             .as_secs();
 
         let nonce = {
-            let mut buf = [0u8; 16];
+            let mut buf = [0_u8; 16];
             lc_rand::fill(&mut buf)
                 .map_err(|e| Error::auth(format!("Failed to generate nonce: {e}")))?;
             nautilus_core::hex::encode(buf)
@@ -152,14 +152,12 @@ impl CoinbaseCredential {
         let pem_str = Zeroizing::new(self.api_secret.trim().replace("\\n", "\n"));
 
         let pem_obj = pem::parse(&pem_str).map_err(|_| Error::auth("Failed to parse PEM key"))?;
+        let der = Zeroizing::new(pem_obj.into_contents());
 
         // Coinbase issues SEC1 (EC PRIVATE KEY) PEMs; from_private_key_der
         // handles both SEC1 and PKCS#8 formats
-        let key_pair = EcdsaKeyPair::from_private_key_der(
-            &ECDSA_P256_SHA256_FIXED_SIGNING,
-            pem_obj.contents(),
-        )
-        .map_err(|e| Error::auth(format!("Failed to load EC private key: {e}")))?;
+        let key_pair = EcdsaKeyPair::from_private_key_der(&ECDSA_P256_SHA256_FIXED_SIGNING, &der)
+            .map_err(|e| Error::auth(format!("Failed to load EC private key: {e}")))?;
 
         let rng = lc_rand::SystemRandom::new();
         let sig = key_pair

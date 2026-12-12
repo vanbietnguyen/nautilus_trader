@@ -3,7 +3,7 @@ description: Common environment setup
 
 inputs:
   python-version:
-    description: The Python version to setup
+    description: The Python version to set up
     required: true
   free-disk-space:
     description: Free disk space
@@ -52,10 +52,6 @@ inputs:
       auto (enabled on GitHub-hosted runners, disabled on self-hosted runners).
     required: false
     default: "auto"
-  capnp-cache-enabled:
-    description: Whether to restore/save the Cap'n Proto compiler cache
-    required: false
-    default: "true"
 
 runs:
   using: "composite"
@@ -129,8 +125,9 @@ runs:
       shell: bash
       run: bash scripts/ci/configure-linux-swap.bash
 
+    # Managed runners get these packages during host bootstrap
     - name: Install runner dependencies
-      if: runner.os == 'Linux'
+      if: runner.os == 'Linux' && !startsWith(runner.name, 'nautilus-ci-runner-')
       shell: bash
       run: |
         sudo apt-get update -o Acquire::Retries=5
@@ -139,21 +136,8 @@ runs:
         sudo apt-get clean
         sudo rm -rf /var/lib/apt/lists/*
 
-    - name: Install Cap'n Proto
-      # Depot Windows/ARM runners need ./ until they support runner >=2.336.0
-      uses: ./.github/actions/install-capnp # zizmor: ignore[self-repository]
-      with:
-        cache-enabled: ${{ inputs.capnp-cache-enabled }}
-
     # > --------------------------------------------------
     # > Rust
-    # GitHub runners come with a pre-installed Rust toolchain, this step forces an update
-    # to ensure we have the latest version before setting our specific toolchain.
-    # setup-rust-toolchain should handle this with override: true, but doesn't seem to work.
-    - name: Reset and update Rust toolchain
-      shell: bash
-      run: bash scripts/ci/install-rust.sh
-
     - name: Get Rust toolchain version
       id: rust-toolchain
       shell: bash
@@ -169,7 +153,8 @@ runs:
         components: clippy,rustfmt
         cache: false
         override: true
-        rustflags: -D warnings
+        # Use the repository target flags on Linux and runner defaults on macOS and Windows
+        rustflags: ${{ runner.os != 'Linux' && '-Dwarnings' || '' }}
         build-warnings: ""
 
     - name: Rust cache
@@ -193,7 +178,7 @@ runs:
     - name: Install cargo-nextest
       if: inputs.build-type != 'pre-commit' && runner.os != 'macOS'
       # https://github.com/taiki-e/install-action
-      uses: taiki-e/install-action@b80e2bb2635f28eb98b9fce1e2f0887e1535c6b2 # v2.90.0
+      uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
       with:
         tool: cargo-nextest@${{ steps.nextest-version.outputs.version }}
 
@@ -273,7 +258,7 @@ runs:
 
     - name: Install uv
       # https://github.com/astral-sh/setup-uv
-      uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       with:
         version: ${{ steps.uv-version.outputs.version }}
         enable-cache: >-
@@ -312,7 +297,6 @@ runs:
         && (inputs.prek-cache-enabled == 'true'
             || (inputs.prek-cache-enabled == 'auto'
                 && runner.environment != 'self-hosted'))
-      id: cached-prek
       # https://github.com/actions/cache
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:

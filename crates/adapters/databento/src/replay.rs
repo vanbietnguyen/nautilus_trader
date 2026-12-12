@@ -46,7 +46,7 @@ use std::{
 use ahash::AHashMap;
 use databento::{
     LiveClient,
-    dbn::{self, SType, Schema},
+    dbn::{self, ErrorRec, SType, Schema, SystemRec},
     live::Subscription,
 };
 use nautilus_core::{DurationNanos, UnixNanos, consts::NAUTILUS_USER_AGENT};

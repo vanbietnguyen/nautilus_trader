@@ -1029,11 +1029,18 @@ impl NautilusKernel {
         self.order_emulator.reset();
         self.portfolio.borrow_mut().reset();
 
+        self.reset_run_state();
+
+        log::info!("Reset");
+    }
+
+    /// Clears kernel metadata and shutdown state from the previous run.
+    pub fn reset_run_state(&mut self) {
         self.ts_started = None;
         self.ts_shutdown = None;
         self.state_save_armed = false;
-
-        log::info!("Reset");
+        self.event_store_replay = false;
+        self.reset_shutdown_flag();
     }
 
     /// Disposes of the Nautilus system kernel, releasing resources.
@@ -1402,7 +1409,10 @@ mod streaming_tests {
                 UnixNanos::from(2),
             ),
         ];
-        let catalog = ParquetDataCatalog::new(directory.path(), None, None, None, None);
+        let catalog = ParquetDataCatalog::builder()
+            .uri(directory.path())
+            .build()
+            .unwrap();
         catalog.write_to_parquet(&quotes, None, None, None).unwrap();
         let config = KernelConfig {
             catalogs: vec![
@@ -1669,10 +1679,11 @@ mod streaming_tests {
         msgbus::publish_quote(MStr::from("data.quotes.SIM.AUD/USD"), &quote);
         kernel.close_streaming_writer().unwrap();
 
-        let mut catalog = ParquetDataCatalog::new(&catalog_path, None, None, None, None);
-        let promoted = catalog
-            .query::<QuoteTick>(None, None, None, None, None, true)
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(&catalog_path)
+            .build()
             .unwrap();
+        let promoted = catalog.query::<QuoteTick>().execute().unwrap();
         let run_directory = writer_directory
             .path()
             .join("backtest")

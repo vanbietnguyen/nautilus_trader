@@ -28,6 +28,7 @@ use std::{
 };
 
 use ahash::AHashMap;
+use dashmap::DashMap;
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use nautilus_core::{
     AtomicTime,
@@ -59,7 +60,7 @@ use super::{
         AccountStream, ExecutionReport, LighterAsset, LighterPosition, LighterUserStats,
         LighterWsCandle, LighterWsChannel, LighterWsChannelKind, LighterWsFrame,
         LighterWsOrderBook, LighterWsRequest, LighterWsTx, NautilusWsMessage,
-        SendTxRejectionSource, TX_BATCH_ID_PREFIX,
+        SendTxRejectionSource, SendTxResponseMetadata, TX_BATCH_ID_PREFIX, TX_ID_PREFIX,
     },
     parse::{
         parse_ws_bar, parse_ws_funding_rate_update, parse_ws_index_price_update,
@@ -156,8 +157,9 @@ pub enum HandlerCommand {
     ///
     /// The handler serializes a [`LighterWsRequest::SendTx`] frame; the venue
     /// confirms acceptance via the `account_*` streams (and reports any
-    /// rejection via a control-plane `error` frame).
+    /// rejection via a control-plane `error` frame, which echoes `id`).
     SendTx {
+        id: Option<String>,
         tx_type: u8,
         tx_info: Box<serde_json::value::RawValue>,
         connection_epoch: u64,
@@ -257,7 +259,7 @@ pub(super) struct FeedHandler {
     subscription_retries: FuturesUnordered<SubscriptionRetry>,
     ignored_completions: AHashMap<Ustr, CompletionKind>,
     next_subscription_generation: u64,
-    instruments: AHashMap<i64, InstrumentAny>,
+    instruments: Arc<DashMap<i64, InstrumentAny>>,
     book: BookSyncTracker,
     book_snapshot_timeout: Duration,
     last_candles: AHashMap<(i64, LighterCandleResolution), LighterWsCandle>,
@@ -278,6 +280,43 @@ struct SubscriptionAttempt {
 }
 
 impl SubscriptionAttempt {
+    fn update_auth(
+        &mut self,
+        auth: Option<SecretString>,
+        response_tx: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
+        inflight: bool,
+    ) {
+        let effective_auth = self
+            .pending_auth
+            .as_ref()
+            .or(self.auth.as_ref())
+            .map(SecretString::expose_secret);
+        let auth_changed = auth
+            .as_ref()
+            .map(SecretString::expose_secret)
+            .is_some_and(|auth| Some(auth) != effective_auth);
+
+        let wait_for_pending = match (auth_changed, inflight) {
+            (true, true) => {
+                self.pending_auth = auth;
+                true
+            }
+            (true, false) => {
+                debug_assert!(self.pending_auth.is_none());
+                debug_assert!(self.pending_response_txs.is_empty());
+                self.auth = auth;
+                false
+            }
+            (false, _) => auth.is_some() && self.pending_auth.is_some(),
+        };
+
+        if wait_for_pending {
+            self.pending_response_txs.extend(response_tx);
+        } else {
+            self.response_txs.extend(response_tx);
+        }
+    }
+
     fn fold_pending_auth(&mut self) {
         if let Some(auth) = self.pending_auth.take() {
             self.auth = Some(auth);
@@ -329,7 +368,7 @@ impl FeedHandler {
             subscription_retries: FuturesUnordered::new(),
             ignored_completions: AHashMap::new(),
             next_subscription_generation: 1,
-            instruments: AHashMap::new(),
+            instruments: Arc::default(),
             book: BookSyncTracker::default(),
             book_snapshot_timeout,
             last_candles: AHashMap::new(),
@@ -338,6 +377,14 @@ impl FeedHandler {
                 settlement_currency,
             ),
         }
+    }
+
+    pub(super) fn with_instruments(
+        mut self,
+        instruments: Arc<DashMap<i64, InstrumentAny>>,
+    ) -> Self {
+        self.instruments = instruments;
+        self
     }
 
     pub(super) fn send(&self, msg: NautilusWsMessage) -> Result<(), String> {
@@ -369,6 +416,7 @@ impl FeedHandler {
                     "websocket_send",
                     || {
                         let payload = payload.clone();
+
                         async move {
                             client
                                 .send_text(
@@ -439,6 +487,7 @@ impl FeedHandler {
                 // Avoid logging the serialized payload for authenticated channels;
                 // it embeds a live Lighter L2 bearer token.
                 log::debug!("Sending Lighter subscribe: topic={topic} authed={authed}");
+
                 let result = if authed {
                     self.send_secret_with_retry(SecretString::from(payload))
                         .await
@@ -462,12 +511,17 @@ impl FeedHandler {
 
     async fn dispatch_send_tx(
         &self,
+        id: Option<String>,
         tx_type: u8,
         tx_info: Box<serde_json::value::RawValue>,
         connection_epoch: u64,
     ) -> Result<(), LighterWsError> {
         let request = LighterWsRequest::SendTx {
-            data: super::messages::LighterWsSendTx { tx_type, tx_info },
+            data: super::messages::LighterWsSendTx {
+                id,
+                tx_type,
+                tx_info,
+            },
         };
 
         match serde_json::to_string(&request) {
@@ -502,6 +556,7 @@ impl FeedHandler {
         match serde_json::to_string(&request) {
             Ok(payload) => {
                 log::debug!("Sending Lighter unsubscribe ({} bytes)", payload.len());
+
                 if let Err(e) = self.send_with_retry(payload).await {
                     log::error!("Error unsubscribing from {topic}: {e}");
                 }
@@ -589,7 +644,7 @@ impl FeedHandler {
                             if subscribed {
                                 let inserted = self.book.delta_subs.insert(market_index);
                                 if inserted
-                                    && let Some(first) = self.instruments.get(&market_index).and_then(|instrument| self.book.emit_cached_order_book_deltas_snapshot(market_index, instrument, self.clock.get_time_ns()))
+                                    && let Some(first) = self.instruments.get(&market_index).and_then(|instrument| self.book.emit_cached_order_book_deltas_snapshot(market_index, instrument.value(), self.clock.get_time_ns()))
                                 {
                                     return Some(first);
                                 }
@@ -603,7 +658,7 @@ impl FeedHandler {
                                 let inserted = self.book.depth_subs.insert(market_index);
                                 if inserted
                                     && let Some(first) =
-                                        self.instruments.get(&market_index).and_then(|instrument| self.book.emit_cached_order_book_depth_snapshot(market_index, instrument, self.clock.get_time_ns()))
+                                        self.instruments.get(&market_index).and_then(|instrument| self.book.emit_cached_order_book_depth_snapshot(market_index, instrument.value(), self.clock.get_time_ns()))
                                 {
                                     return Some(first);
                                 }
@@ -623,13 +678,14 @@ impl FeedHandler {
                             let _ = response_tx.send(result);
                         }
                         HandlerCommand::SendTx {
+                            id,
                             tx_type,
                             tx_info,
                             connection_epoch,
                             response_tx,
                         } => {
                             let result = self
-                                .dispatch_send_tx(tx_type, tx_info, connection_epoch)
+                                .dispatch_send_tx(id, tx_type, tx_info, connection_epoch)
                                 .await;
 
                             if response_tx.send(result).is_err() {
@@ -745,10 +801,12 @@ impl FeedHandler {
         if messages.is_empty() {
             return None;
         }
+
         let first = messages.remove(0);
         for extra in messages {
             self.pending_messages.push_back(extra);
         }
+
         Some(first)
     }
 
@@ -786,7 +844,6 @@ impl FeedHandler {
         response_tx: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
     ) {
         let topic = Ustr::from(channel.topic_key().as_str());
-
         if let LighterWsChannel::OrderBook(market_index) = channel
             && !self.book.writes.contains_key(&market_index)
             && self
@@ -811,38 +868,9 @@ impl FeedHandler {
                 self.pending_subs.push_back((topic, attempt.generation));
             }
 
-            let effective_auth = attempt
-                .pending_auth
-                .as_ref()
-                .or(attempt.auth.as_ref())
-                .map(SecretString::expose_secret);
-            let auth_changed = auth
-                .as_ref()
-                .map(SecretString::expose_secret)
-                .is_some_and(|auth| Some(auth) != effective_auth);
+            let inflight = self.inflight_subs.get(&topic) == Some(&attempt.generation);
+            attempt.update_auth(auth, response_tx, inflight);
 
-            if auth_changed {
-                let is_inflight = self.inflight_subs.get(&topic) == Some(&attempt.generation);
-                if is_inflight {
-                    attempt.pending_auth = auth;
-                    if let Some(response_tx) = response_tx {
-                        attempt.pending_response_txs.push(response_tx);
-                    }
-                } else {
-                    debug_assert!(attempt.pending_auth.is_none());
-                    debug_assert!(attempt.pending_response_txs.is_empty());
-                    attempt.auth = auth;
-                    if let Some(response_tx) = response_tx {
-                        attempt.response_txs.push(response_tx);
-                    }
-                }
-            } else if let Some(response_tx) = response_tx {
-                if auth.is_some() && attempt.pending_auth.is_some() {
-                    attempt.pending_response_txs.push(response_tx);
-                } else {
-                    attempt.response_txs.push(response_tx);
-                }
-            }
             return;
         }
 
@@ -858,6 +886,7 @@ impl FeedHandler {
             if let Some(response_tx) = response_tx {
                 let _ = response_tx.send(Ok(()));
             }
+
             return;
         }
 
@@ -874,6 +903,7 @@ impl FeedHandler {
                 pending_response_txs: Vec::new(),
             },
         );
+
         self.pending_subs.push_back((topic, generation));
     }
 
@@ -943,6 +973,7 @@ impl FeedHandler {
             self.ignored_completions
                 .insert(topic, CompletionKind::Typed);
         }
+
         let mut attempt = self
             .subscription_attempts
             .remove(&topic)
@@ -963,6 +994,7 @@ impl FeedHandler {
         } else {
             debug_assert!(attempt.pending_response_txs.is_empty());
         }
+
         true
     }
 
@@ -973,7 +1005,6 @@ impl FeedHandler {
             .map(|(topic, generation)| (*topic, *generation))
             .collect();
         inflight.sort_unstable_by_key(|(topic, _)| *topic);
-
         for (topic, generation) in inflight {
             self.schedule_subscription_retry(topic, generation, message);
         }
@@ -1031,7 +1062,6 @@ impl FeedHandler {
         self.pending_subs.retain(|(pending, _)| *pending != topic);
         self.subscriptions.mark_unsubscribe(topic.as_str());
         self.subscriptions.confirm_unsubscribe(topic.as_str());
-
         if let Some(attempt) = self.subscription_attempts.remove(&topic) {
             let attempts = attempt.retries + 1;
             for response_tx in attempt
@@ -1065,6 +1095,7 @@ impl FeedHandler {
         for topic in self.subscriptions.all_topics() {
             self.subscriptions.mark_failure(&topic);
         }
+
         self.pending_subs.clear();
         self.inflight_subs.clear();
         // Completion frames from the old connection must not be applied to -
@@ -1104,37 +1135,43 @@ impl FeedHandler {
         &mut self,
         value: &serde_json::Value,
     ) -> (bool, Option<NautilusWsMessage>) {
-        if value.get("type").and_then(|v| v.as_str()) == Some("jsonapi/sendtxbatch")
-            || value
-                .get("id")
-                .and_then(|v| v.as_str())
-                .is_some_and(|id| id.starts_with(TX_BATCH_ID_PREFIX))
+        let kind = value.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let id = value.get("id").and_then(|v| v.as_str());
+        if kind == "jsonapi/sendtxbatch" || id.is_some_and(|id| id.starts_with(TX_BATCH_ID_PREFIX))
         {
-            let body = value.get("error").unwrap_or(value);
-            let id = value.get("id").and_then(|v| v.as_str());
-            let code = body.get("code").and_then(|v| v.as_i64());
+            return (true, parse_send_tx_batch_response(value, id));
+        }
 
-            let (Some(id), Some(code)) = (id, code) else {
-                log::warn!("Ignoring malformed Lighter sendTxBatch response");
-                return (true, None);
-            };
+        // A rejection that echoes a sendTx request ID names the signed transaction.
+        // A nested error must carry a failure code: successful ACKs can include `error: null`.
+        // Resolve either error shape before applying the subscription and bare-error filters.
+        let is_failure = |body: &serde_json::Value| {
+            body.get("code")
+                .and_then(serde_json::Value::as_i64)
+                .is_some_and(|code| code != 200)
+        };
+
+        let named_error = value
+            .get("error")
+            .filter(|body| is_failure(body))
+            .or_else(|| (kind == CTRL_TYPE_ERROR && is_failure(value)).then_some(value));
+
+        if let Some(error) = named_error
+            && let Some(tx_hash) = request_tx_hash(value)
+        {
+            if error.get("code").and_then(|v| v.as_u64())
+                == Some(LIGHTER_ERROR_CODE_INTEGRATOR_NOT_APPROVED)
+            {
+                log_integrator_not_approved();
+            }
 
             return (
                 true,
-                Some(NautilusWsMessage::SendTxBatchResult {
-                    connection_epoch: 0,
-                    id: id.to_string(),
-                    code,
-                    message: body
-                        .get("message")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("batch rejected")
-                        .to_string(),
-                    tx_hashes: value
-                        .get("tx_hash")
-                        .and_then(|v| serde_json::from_value(v.clone()).ok())
-                        .unwrap_or_default(),
-                }),
+                Some(send_tx_rejected_from_error_body(
+                    error,
+                    SendTxRejectionSource::Ack,
+                    Some(tx_hash),
+                )),
             );
         }
 
@@ -1142,8 +1179,8 @@ impl FeedHandler {
             self.confirm_already_subscribed(error);
             return (true, None);
         }
-        let subscription_code = subscription_error_code(value);
 
+        let subscription_code = subscription_error_code(value);
         if subscription_code == Some(LIGHTER_ERROR_CODE_WS_RATE_LIMITED) {
             self.retry_inflight_subscriptions(&format!(
                 "venue rejected the WebSocket subscribe with code \
@@ -1157,118 +1194,50 @@ impl FeedHandler {
             return (true, None);
         }
 
-        let kind = value.get("type").and_then(|v| v.as_str()).unwrap_or("");
-
         match kind {
             CTRL_TYPE_CONNECTED => {
                 log::debug!("Lighter WebSocket handshake complete");
                 (true, None)
             }
             CTRL_TYPE_PING | CTRL_TYPE_PONG => (true, None),
-            CTRL_TYPE_SEND_TX => {
-                let raw_code = value.get("code").and_then(|v| v.as_u64());
-                match raw_code {
-                    Some(LIGHTER_ERROR_CODE_INTEGRATOR_NOT_APPROVED) => {
-                        log_integrator_not_approved();
-                        (
-                            true,
-                            Some(send_tx_rejected_from_value(
-                                value,
-                                SendTxRejectionSource::Ack,
-                            )),
-                        )
-                    }
-                    Some(200) => {
-                        log::debug!("Lighter WebSocket sendTx ack: {value}");
-                        let tx_hash = value
-                            .get("tx_hash")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string);
-                        (
-                            true,
-                            Some(NautilusWsMessage::SendTxAck {
-                                connection_epoch: 0,
-                                tx_hash,
-                                code: 200,
-                            }),
-                        )
-                    }
-                    Some(_) => (
-                        true,
-                        Some(send_tx_rejected_from_value(
-                            value,
-                            SendTxRejectionSource::Ack,
-                        )),
-                    ),
-                    None => {
-                        log::warn!(
-                            "Ignoring malformed Lighter sendTx response without numeric code: {value}",
-                        );
-                        (true, None)
-                    }
-                }
-            }
-            CTRL_TYPE_SUBSCRIBED | CTRL_TYPE_UNSUBSCRIBED => {
+            CTRL_TYPE_SEND_TX => (true, parse_send_tx_response(value)),
+            CTRL_TYPE_SUBSCRIBED => {
                 if let Some(topic) = value.get("channel").and_then(|v| v.as_str()) {
-                    if kind == CTRL_TYPE_SUBSCRIBED {
-                        self.complete_subscription(topic, CompletionKind::ControlAck);
-                    } else {
-                        let was_pending_unsubscribe = self
-                            .subscriptions
-                            .pending_unsubscribe_topics()
-                            .iter()
-                            .any(|pending| pending == topic);
-                        self.subscriptions.confirm_unsubscribe(topic);
-
-                        if was_pending_unsubscribe {
-                            // Only matched unsubscribe ACKs should reset stream state
-                            if let Some(market_index) = order_book_market_index_from_topic(topic) {
-                                self.book.clear_cached_order_book(market_index);
-                            }
-
-                            if let Some(key) = candle_market_and_resolution_from_topic(topic) {
-                                self.last_candles.remove(&key);
-                            }
-                        }
-                    }
+                    self.complete_subscription(topic, CompletionKind::ControlAck);
                 }
+
                 (true, None)
             }
-            CTRL_TYPE_ERROR => {
-                let code = value.get("code").and_then(|v| v.as_u64());
-                if code == Some(LIGHTER_ERROR_CODE_INTEGRATOR_NOT_APPROVED) {
-                    log_integrator_not_approved();
-                } else {
-                    log::warn!("Lighter WebSocket error frame: {value}");
+            CTRL_TYPE_UNSUBSCRIBED => {
+                if let Some(topic) = value.get("channel").and_then(|v| v.as_str()) {
+                    self.confirm_unsubscribed(topic);
                 }
 
-                if is_sendtx_error_code(code) {
-                    (
-                        true,
-                        Some(send_tx_rejected_from_value(
-                            value,
-                            SendTxRejectionSource::BareError,
-                        )),
-                    )
-                } else {
-                    (true, None)
-                }
+                (true, None)
             }
-            _ => {
-                if let Some(error) = value.get("error") {
-                    let nested_code = error.get("code").and_then(|v| v.as_u64());
-                    if nested_code == Some(LIGHTER_ERROR_CODE_INTEGRATOR_NOT_APPROVED) {
-                        log_integrator_not_approved();
-                    } else {
-                        log::warn!("Lighter WebSocket error frame: {value}");
-                    }
-                    let rejected = is_sendtx_error_code(nested_code).then(|| {
-                        send_tx_rejected_from_nested_error(error, SendTxRejectionSource::BareError)
-                    });
-                    return (true, rejected);
-                }
-                (false, None)
-            }
+            _ => handle_bare_control_error(kind, value),
+        }
+    }
+
+    fn confirm_unsubscribed(&mut self, topic: &str) {
+        let was_pending_unsubscribe = self
+            .subscriptions
+            .pending_unsubscribe_topics()
+            .iter()
+            .any(|pending| pending == topic);
+        self.subscriptions.confirm_unsubscribe(topic);
+
+        if !was_pending_unsubscribe {
+            return;
+        }
+
+        // Only matched unsubscribe ACKs should reset stream state
+        if let Some(market_index) = order_book_market_index_from_topic(topic) {
+            self.book.clear_cached_order_book(market_index);
+        }
+
+        if let Some(key) = candle_market_and_resolution_from_topic(topic) {
+            self.last_candles.remove(&key);
         }
     }
 
@@ -1536,7 +1505,7 @@ impl FeedHandler {
         match self.book.validate_sequence(market_index, book, is_snapshot) {
             BookSequenceOutcome::Accept => self.book.apply(
                 market_index,
-                instrument,
+                instrument.value(),
                 book,
                 timestamp,
                 is_snapshot,
@@ -1544,6 +1513,7 @@ impl FeedHandler {
             ),
             BookSequenceOutcome::Suppress => Vec::new(),
             BookSequenceOutcome::Recover => {
+                drop(instrument);
                 self.start_book_recovery(market_index);
                 Vec::new()
             }
@@ -1730,6 +1700,7 @@ impl FeedHandler {
         let cancel = write
             .as_ref()
             .map_or_else(CancellationToken::new, |write| write.cancel.clone());
+
         if write.is_none() {
             self.book.initial.insert(
                 market_index,
@@ -1832,7 +1803,7 @@ impl FeedHandler {
             return Vec::new();
         };
 
-        match parse_ws_quote_tick(ticker, instrument, timestamp, ts_init) {
+        match parse_ws_quote_tick(ticker, instrument.value(), timestamp, ts_init) {
             Ok(Some(quote)) => vec![NautilusWsMessage::Quote(quote)],
             Ok(None) => {
                 log::debug!(
@@ -1871,7 +1842,7 @@ impl FeedHandler {
 
         let mut ticks = Vec::with_capacity(trades.len() + liquidation_trades.len());
         for trade in trades.iter().chain(liquidation_trades.iter()) {
-            match parse_ws_trade_tick(trade, instrument, ts_init) {
+            match parse_ws_trade_tick(trade, instrument.value(), ts_init) {
                 Ok(tick) => ticks.push(tick),
                 Err(e) => log::error!("Error parsing Lighter trade tick: {e}"),
             }
@@ -1916,18 +1887,17 @@ impl FeedHandler {
         };
 
         let mut messages = Vec::with_capacity(3);
-
-        match parse_ws_mark_price_update(stats, instrument, timestamp, ts_init) {
+        match parse_ws_mark_price_update(stats, instrument.value(), timestamp, ts_init) {
             Ok(mark_price) => messages.push(NautilusWsMessage::MarkPrice(mark_price)),
             Err(e) => log::error!("Error parsing Lighter mark price: {e}"),
         }
 
-        match parse_ws_index_price_update(stats, instrument, timestamp, ts_init) {
+        match parse_ws_index_price_update(stats, instrument.value(), timestamp, ts_init) {
             Ok(index_price) => messages.push(NautilusWsMessage::IndexPrice(index_price)),
             Err(e) => log::error!("Error parsing Lighter index price: {e}"),
         }
 
-        match parse_ws_funding_rate_update(stats, instrument, timestamp, ts_init) {
+        match parse_ws_funding_rate_update(stats, instrument.value(), timestamp, ts_init) {
             Ok(funding_rate) => messages.push(NautilusWsMessage::FundingRate(funding_rate)),
             Err(e) => log::error!("Error parsing Lighter funding rate: {e}"),
         }
@@ -1967,7 +1937,7 @@ impl FeedHandler {
             return None;
         };
 
-        match parse_ws_spot_index_price_update(stats, instrument, timestamp, ts_init) {
+        match parse_ws_spot_index_price_update(stats, instrument.value(), timestamp, ts_init) {
             Ok(index_price) => Some(NautilusWsMessage::IndexPrice(index_price)),
             Err(e) => {
                 log::error!("Error parsing Lighter spot index price: {e}");
@@ -2003,7 +1973,7 @@ impl FeedHandler {
                 None => {}
                 Some(prev) if candle.t > prev.t => {
                     // `t` advanced; previous candle is closed.
-                    match parse_ws_bar(instrument, &prev, resolution, ts_init) {
+                    match parse_ws_bar(instrument.value(), &prev, resolution, ts_init) {
                         Ok(bar) => emitted.push(NautilusWsMessage::Bar(bar)),
                         Err(e) => log::error!("Error parsing Lighter candle bar: {e}"),
                     }
@@ -2011,6 +1981,7 @@ impl FeedHandler {
                 Some(prev) if candle.t < prev.t => continue,
                 Some(_) => {}
             }
+
             self.last_candles.insert(key, candle.clone());
         }
 
@@ -2111,6 +2082,7 @@ impl FeedHandler {
                 if matches!(frame_type, PositionFrameType::Update) {
                     closed_market_ids.push(position.market_id);
                 }
+
                 continue;
             }
 
@@ -2125,7 +2097,11 @@ impl FeedHandler {
             };
 
             match parse_ws_position_status_report(
-                position, instrument, account_id, ts_event, ts_init,
+                position,
+                instrument.value(),
+                account_id,
+                ts_event,
+                ts_init,
             ) {
                 Ok(report) => reports.push(report),
                 Err(e) => {
@@ -2199,7 +2175,7 @@ impl FeedHandler {
 
     /// Asks the reconciler for a merged [`AccountState`] and wraps it as a
     /// `NautilusWsMessage`. Returns an empty vec when the second stream
-    /// hasn't arrived yet; the AccountStreamFirstFrame marker still gets
+    /// hasn't arrived yet; the `AccountStreamFirstFrame` marker still gets
     /// pushed by the caller so the startup gate progresses.
     fn emit_unified_account_state(
         &self,
@@ -2276,22 +2252,113 @@ fn typed_subscribe_topic(text: &str) -> Option<&str> {
         .then_some(header.channel?)
 }
 
-// SendTxRejected from a top-level `{code, message}` frame: non-200 sendTx
-// ACK or `{"type":"error",...}`.
-fn send_tx_rejected_from_value(
+fn parse_send_tx_batch_response(
     value: &serde_json::Value,
+    id: Option<&str>,
+) -> Option<NautilusWsMessage> {
+    let body = value.get("error").unwrap_or(value);
+    let code = body.get("code").and_then(|v| v.as_i64());
+
+    let (Some(id), Some(code)) = (id, code) else {
+        log::warn!("Ignoring malformed Lighter sendTxBatch response");
+        return None;
+    };
+
+    Some(NautilusWsMessage::SendTxBatchResult {
+        connection_epoch: 0,
+        id: id.to_string(),
+        code,
+        message: body
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("batch rejected")
+            .to_string(),
+        tx_hashes: value
+            .get("tx_hash")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default(),
+        metadata: SendTxResponseMetadata::from_json(value),
+    })
+}
+
+fn parse_send_tx_response(value: &serde_json::Value) -> Option<NautilusWsMessage> {
+    let code = value.get("code").and_then(|v| v.as_u64());
+    match code {
+        Some(200) => {
+            log::debug!("Lighter WebSocket sendTx ack: {value}");
+
+            Some(NautilusWsMessage::SendTxAck {
+                connection_epoch: 0,
+                tx_hash: response_tx_hash(value),
+                code: 200,
+                metadata: SendTxResponseMetadata::from_json(value),
+            })
+        }
+        Some(code) => {
+            if code == LIGHTER_ERROR_CODE_INTEGRATOR_NOT_APPROVED {
+                log_integrator_not_approved();
+            }
+
+            Some(send_tx_rejected_from_error_body(
+                value,
+                SendTxRejectionSource::Ack,
+                response_tx_hash(value),
+            ))
+        }
+        None => {
+            log::warn!("Ignoring malformed Lighter sendTx response without numeric code: {value}",);
+            None
+        }
+    }
+}
+
+fn handle_bare_control_error(
+    kind: &str,
+    value: &serde_json::Value,
+) -> (bool, Option<NautilusWsMessage>) {
+    let top_level = kind == CTRL_TYPE_ERROR;
+    let error = if top_level {
+        Some(value)
+    } else {
+        value.get("error")
+    };
+
+    let Some(error) = error else {
+        return (false, None);
+    };
+
+    let code = error.get("code").and_then(|v| v.as_u64());
+    if code == Some(LIGHTER_ERROR_CODE_INTEGRATOR_NOT_APPROVED) {
+        log_integrator_not_approved();
+    } else {
+        log::warn!("Lighter WebSocket error frame: {value}");
+    }
+
+    let rejected = is_sendtx_error_code(code).then(|| {
+        let tx_hash = if top_level {
+            response_tx_hash(value)
+        } else {
+            None
+        };
+
+        send_tx_rejected_from_error_body(error, SendTxRejectionSource::BareError, tx_hash)
+    });
+
+    (true, rejected)
+}
+
+fn send_tx_rejected_from_error_body(
+    error: &serde_json::Value,
     source: SendTxRejectionSource,
+    tx_hash: Option<String>,
 ) -> NautilusWsMessage {
-    let code = value.get("code").and_then(|v| v.as_i64());
-    let message = value
+    let code = error.get("code").and_then(|v| v.as_i64());
+    let message = error
         .get("message")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let tx_hash = value
-        .get("tx_hash")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
+
     NautilusWsMessage::SendTxRejected {
         connection_epoch: 0,
         source,
@@ -2301,25 +2368,22 @@ fn send_tx_rejected_from_value(
     }
 }
 
-// SendTxRejected from a nested `{"error":{"code":N,"message":...}}` frame;
-// these frames never carry a `tx_hash`.
-fn send_tx_rejected_from_nested_error(
-    error: &serde_json::Value,
-    source: SendTxRejectionSource,
-) -> NautilusWsMessage {
-    let code = error.get("code").and_then(|v| v.as_i64());
-    let message = error
-        .get("message")
+// The transaction hash a sendTx response names: its `tx_hash`, or the hash in
+// our request ID, which the venue echoes in every response to the request.
+fn response_tx_hash(value: &serde_json::Value) -> Option<String> {
+    value
+        .get("tx_hash")
         .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    NautilusWsMessage::SendTxRejected {
-        connection_epoch: 0,
-        source,
-        code,
-        message,
-        tx_hash: None,
-    }
+        .map(str::to_string)
+        .or_else(|| request_tx_hash(value))
+}
+
+fn request_tx_hash(value: &serde_json::Value) -> Option<String> {
+    value
+        .get("id")
+        .and_then(|v| v.as_str())
+        .and_then(|id| id.strip_prefix(TX_ID_PREFIX))
+        .map(str::to_string)
 }
 
 fn log_integrator_not_approved() {
@@ -2341,6 +2405,7 @@ fn candle_market_and_resolution_from_topic(topic: &str) -> Option<(i64, LighterC
     if LighterWsChannelKind::from_wire_str(channel) != Some(LighterWsChannelKind::Candle) {
         return None;
     }
+
     let (market, res) = rest.split_once(':')?;
     let market_index = market.parse::<i64>().ok()?;
     let resolution = res.parse::<LighterCandleResolution>().ok()?;
@@ -2509,6 +2574,7 @@ mod tests {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
             return (false, None);
         };
+
         handler.handle_control_value(&value)
     }
 
@@ -2853,7 +2919,6 @@ mod tests {
             FeedHandler::new(signal, cmd_rx, raw_rx, out_tx, SubscriptionState::new(':'));
         handler.set_command_sender(cmd_tx.clone());
         handler.instruments.insert(0, stub_eth_perp_instrument());
-
         if depth {
             handler.book.depth_subs.insert(0);
         } else {
@@ -2920,7 +2985,6 @@ mod tests {
         handler.subscriptions.add_reference("order_book:0");
         let (topic, generation) =
             mark_subscription_inflight(&mut handler, LighterWsChannel::OrderBook(0), None);
-
         for i in 0..SUBSCRIBE_INFLIGHT_MAX - 1 {
             handler
                 .inflight_subs
@@ -3332,6 +3396,7 @@ mod tests {
         ) {
             msgs.pop();
         }
+
         msgs
     }
 
@@ -3370,6 +3435,10 @@ mod tests {
                     hash: "abc123".to_string(),
                     status: LighterTxStatus::Executed,
                     event_info: "{\"ae\":\"\"}".to_string(),
+                    tx_type: None,
+                    account_index: None,
+                    api_key_index: None,
+                    nonce: None,
                 }]
             );
         } else {
@@ -3407,9 +3476,11 @@ mod tests {
         let messages = strip_account_marker(handler.handle_frame(frame, UnixNanos::from(11)));
 
         assert_eq!(messages.len(), 1);
+
         match &messages[0] {
             NautilusWsMessage::ExecutionReports(reports) => {
                 assert_eq!(reports.len(), 1);
+
                 match &reports[0] {
                     super::ExecutionReport::Order(order) => {
                         assert_eq!(order.order_id, "281476929510110");
@@ -3431,9 +3502,11 @@ mod tests {
         let messages = strip_account_marker(handler.handle_frame(frame, UnixNanos::from(11)));
 
         assert_eq!(messages.len(), 1);
+
         match &messages[0] {
             NautilusWsMessage::ExecutionReports(reports) => {
                 assert_eq!(reports.len(), 1);
+
                 match &reports[0] {
                     super::ExecutionReport::Fill(fill) => {
                         // Bid side is the user's account in this fixture
@@ -3533,6 +3606,7 @@ mod tests {
         let messages = handler.handle_frame(frame, UnixNanos::from(11));
 
         assert_eq!(messages.len(), 1);
+
         match &messages[0] {
             NautilusWsMessage::PositionUpdate {
                 reports,
@@ -3559,6 +3633,7 @@ mod tests {
         let messages = strip_account_marker(handler.handle_frame(frame, UnixNanos::from(11)));
 
         assert_eq!(messages.len(), 1);
+
         match &messages[0] {
             NautilusWsMessage::PositionUpdate {
                 reports,
@@ -3589,6 +3664,7 @@ mod tests {
         let messages = strip_account_marker(handler.handle_frame(frame, UnixNanos::from(11)));
 
         assert_eq!(messages.len(), 1);
+
         match &messages[0] {
             NautilusWsMessage::PositionUpdate {
                 reports,
@@ -3614,6 +3690,7 @@ mod tests {
         let messages = strip_account_marker(handler.handle_frame(frame, UnixNanos::from(11)));
 
         assert_eq!(messages.len(), 1);
+
         match &messages[0] {
             NautilusWsMessage::PositionUpdate {
                 reports,
@@ -3640,6 +3717,7 @@ mod tests {
         let messages = strip_account_marker(handler.handle_frame(frame, UnixNanos::from(11)));
 
         assert_eq!(messages.len(), 1);
+
         match &messages[0] {
             NautilusWsMessage::PositionSnapshot {
                 reports,
@@ -3664,6 +3742,7 @@ mod tests {
         let messages = strip_account_marker(handler.handle_frame(frame, UnixNanos::from(11)));
 
         assert_eq!(messages.len(), 1);
+
         match &messages[0] {
             NautilusWsMessage::PositionSnapshot {
                 reports,
@@ -3687,6 +3766,7 @@ mod tests {
         let messages = strip_account_marker(handler.handle_frame(frame, UnixNanos::from(11)));
 
         assert_eq!(messages.len(), 1);
+
         match &messages[0] {
             NautilusWsMessage::PositionUpdate {
                 reports,
@@ -3734,6 +3814,7 @@ mod tests {
         let messages = strip_account_marker(handler.handle_frame(frame, UnixNanos::from(11)));
 
         assert_eq!(messages.len(), 1);
+
         match &messages[0] {
             NautilusWsMessage::PositionSnapshot {
                 reports,
@@ -3830,13 +3911,38 @@ mod tests {
     }
 
     #[rstest]
-    #[case::ack(serde_json::json!({"type":"jsonapi/sendtxbatch","id":"tx-batch:abc","code":200,"tx_hash":["abc","def"]}), 200, "batch rejected", vec!["abc", "def"])]
-    #[case::error(serde_json::json!({"id":"tx-batch:abc","error":{"code":21104,"message":"invalid nonce"}}), 21104, "invalid nonce", vec![])]
+    #[case::ack(
+        serde_json::json!({
+            "type": "jsonapi/sendtxbatch",
+            "id": "tx-batch:abc",
+            "code": 200,
+            "tx_hash": ["abc", "def"],
+            "predicted_execution_time_ms": 1_751_465_475_i64,
+            "volume_quota_remaining": 122,
+            "remaining_send_tx": 9,
+        }),
+        200,
+        "batch rejected",
+        vec!["abc", "def"],
+        SendTxResponseMetadata {
+            predicted_execution_time_ms: Some(1_751_465_475),
+            volume_quota_remaining: Some(122),
+            remaining_send_tx: Some(9),
+        },
+    )]
+    #[case::error(
+        serde_json::json!({"id":"tx-batch:abc","error":{"code":21104,"message":"invalid nonce"}}),
+        21104,
+        "invalid nonce",
+        vec![],
+        SendTxResponseMetadata::default(),
+    )]
     fn batch_response_preserves_correlation_and_epoch(
         #[case] value: serde_json::Value,
         #[case] expected_code: i64,
         #[case] expected_message: &str,
         #[case] expected_hashes: Vec<&str>,
+        #[case] expected_metadata: SendTxResponseMetadata,
     ) {
         let mut handler = make_handler_with_account();
         let (matched, message) = handler.handle_control_value(&value);
@@ -3849,33 +3955,65 @@ mod tests {
                 code,
                 message,
                 tx_hashes,
+                metadata,
             } => {
                 assert_eq!(connection_epoch, 7);
                 assert_eq!(id, "tx-batch:abc");
                 assert_eq!(code, expected_code);
                 assert_eq!(message, expected_message);
                 assert_eq!(tx_hashes, expected_hashes);
+                assert_eq!(metadata, expected_metadata);
             }
             message => panic!("expected batch response, was {message:?}"),
         }
     }
 
     #[rstest]
-    fn handle_control_text_sendtx_success_emits_typed_ack() {
+    #[case::complete(
+        serde_json::json!(1_751_465_474_i64),
+        serde_json::json!(123),
+        SendTxResponseMetadata {
+            predicted_execution_time_ms: Some(1_751_465_474),
+            volume_quota_remaining: Some(123),
+            remaining_send_tx: Some(0),
+        },
+    )]
+    #[case::malformed_optional_fields(
+        serde_json::json!("1751465474"),
+        serde_json::Value::Null,
+        SendTxResponseMetadata {
+            remaining_send_tx: Some(0),
+            ..Default::default()
+        },
+    )]
+    fn handle_control_text_sendtx_success_emits_typed_ack(
+        #[case] execution_time: serde_json::Value,
+        #[case] volume_quota: serde_json::Value,
+        #[case] expected_metadata: SendTxResponseMetadata,
+    ) {
         let mut handler = make_handler_with_account();
         let payload = serde_json::json!({
             "type": "jsonapi/sendtx",
             "code": 200,
             "tx_hash": "0000abcd",
+            "predicted_execution_time_ms": execution_time,
+            "volume_quota_remaining": volume_quota,
+            "remaining_send_tx": 0,
         })
         .to_string();
 
         let (_, msg) = handle_control_text(&mut handler, &payload);
-
-        match msg.expect("SendTxAck emitted") {
-            NautilusWsMessage::SendTxAck { tx_hash, code, .. } => {
+        match msg.expect("SendTxAck emitted").with_connection_epoch(7) {
+            NautilusWsMessage::SendTxAck {
+                connection_epoch,
+                tx_hash,
+                code,
+                metadata,
+            } => {
+                assert_eq!(connection_epoch, 7);
                 assert_eq!(code, 200);
                 assert_eq!(tx_hash.as_deref(), Some("0000abcd"));
+                assert_eq!(metadata, expected_metadata);
             }
             other => panic!("expected SendTxAck, was {other:?}"),
         }
@@ -3892,7 +4030,6 @@ mod tests {
         .to_string();
 
         let (_, msg) = handle_control_text(&mut handler, &payload);
-
         match msg.expect("SendTxRejected emitted") {
             NautilusWsMessage::SendTxRejected {
                 source,
@@ -3922,7 +4059,6 @@ mod tests {
         .to_string();
 
         let (_, msg) = handle_control_text(&mut handler, &payload);
-
         match msg.expect("SendTxRejected emitted") {
             NautilusWsMessage::SendTxRejected { tx_hash, .. } => {
                 assert_eq!(tx_hash.as_deref(), Some("0000abcd"));
@@ -3942,7 +4078,6 @@ mod tests {
         .to_string();
 
         let (_, msg) = handle_control_text(&mut handler, &payload);
-
         match msg.expect("SendTxRejected emitted") {
             NautilusWsMessage::SendTxRejected {
                 source,
@@ -3966,11 +4101,11 @@ mod tests {
         let mut handler = make_handler_with_account();
         let payload = serde_json::json!({
             "error": {"code": 21149, "message": "integrator is not approved"},
+            "tx_hash": "0000abcd",
         })
         .to_string();
 
         let (_, msg) = handle_control_text(&mut handler, &payload);
-
         match msg.expect("SendTxRejected emitted") {
             NautilusWsMessage::SendTxRejected {
                 source,
@@ -3986,6 +4121,132 @@ mod tests {
             }
             other => panic!("expected SendTxRejected, was {other:?}"),
         }
+    }
+
+    // Venue rejections of a sendTx carry no `tx_hash`; with a request ID they
+    // echo it, so the hash in our ID names the transaction whatever the code.
+    #[rstest]
+    #[case::rate_limited(
+        23000,
+        "Too Many Requests!: L1Address ratelimit reached 0x0000000000000000000000000000000000000000. 40 requests per 60 second is allowed"
+    )]
+    #[case::invalid_nonce(21104, "invalid nonce")]
+    #[case::integrator_not_approved(21149, "integrator is not approved")]
+    fn handle_control_text_error_echoing_send_tx_id_rejects_its_transaction(
+        #[case] code: i64,
+        #[case] message: &str,
+        #[values(false, true)] flat: bool,
+    ) {
+        let mut handler = make_handler_with_account();
+
+        let payload = if flat {
+            serde_json::json!({
+                "type": "error",
+                "code": code,
+                "message": message,
+                "id": "tx:0000abcd",
+                "error": null,
+            })
+        } else {
+            serde_json::json!({
+                "error": {"code": code, "message": message},
+                "id": "tx:0000abcd",
+            })
+        }
+        .to_string();
+
+        let (matched, msg) = handle_control_text(&mut handler, &payload);
+
+        assert!(matched);
+
+        match msg.expect("SendTxRejected emitted") {
+            NautilusWsMessage::SendTxRejected {
+                source,
+                code: rejected_code,
+                message: rejected_message,
+                tx_hash,
+                ..
+            } => {
+                assert_eq!(source, SendTxRejectionSource::Ack);
+                assert_eq!(rejected_code, Some(code));
+                assert_eq!(rejected_message, message);
+                assert_eq!(tx_hash.as_deref(), Some("0000abcd"));
+            }
+            other => panic!("expected SendTxRejected, was {other:?}"),
+        }
+    }
+
+    #[rstest]
+    #[case::foreign_id(serde_json::json!({
+        "error": {"code": 23000, "message": "Too Many Requests!"},
+        "id": "client-request-1",
+    }))]
+    #[case::other_prefix(serde_json::json!({
+        "error": {"code": 23000, "message": "Too Many Requests!"},
+        "id": "tx-other",
+    }))]
+    fn handle_control_text_error_without_send_tx_id_rejects_nothing(
+        #[case] value: serde_json::Value,
+    ) {
+        let mut handler = make_handler_with_account();
+
+        let (matched, msg) = handle_control_text(&mut handler, &value.to_string());
+
+        assert!(matched);
+        assert!(msg.is_none(), "expected no rejection, was {msg:?}");
+    }
+
+    #[rstest]
+    #[case::without_error(serde_json::json!({
+        "type": "jsonapi/sendtx", "code": 200, "id": "tx:0000abcd",
+    }))]
+    #[case::null_error(serde_json::json!({
+        "type": "jsonapi/sendtx", "code": 200, "id": "tx:0000abcd", "error": null,
+    }))]
+    #[case::empty_error(serde_json::json!({
+        "type": "jsonapi/sendtx", "code": 200, "id": "tx:0000abcd", "error": {},
+    }))]
+    fn handle_control_text_sendtx_ack_without_hash_uses_request_id(
+        #[case] payload: serde_json::Value,
+    ) {
+        let mut handler = make_handler_with_account();
+
+        let (matched, msg) = handle_control_text(&mut handler, &payload.to_string());
+
+        assert!(matched);
+
+        match msg.expect("SendTxAck emitted") {
+            NautilusWsMessage::SendTxAck {
+                tx_hash,
+                code,
+                metadata,
+                ..
+            } => {
+                assert_eq!(code, 200);
+                assert_eq!(tx_hash.as_deref(), Some("0000abcd"));
+                assert_eq!(metadata, SendTxResponseMetadata::default());
+            }
+            other => panic!("expected SendTxAck, was {other:?}"),
+        }
+    }
+
+    #[rstest]
+    #[case::with_id(Some("tx:0000abcd".to_string()), r#"{"type":"jsonapi/sendtx","data":{"id":"tx:0000abcd","tx_type":14,"tx_info":{"Nonce":42}}}"#)]
+    #[case::without_id(
+        None,
+        r#"{"type":"jsonapi/sendtx","data":{"tx_type":14,"tx_info":{"Nonce":42}}}"#
+    )]
+    fn send_tx_request_serializes_optional_id(#[case] id: Option<String>, #[case] expected: &str) {
+        let request = LighterWsRequest::SendTx {
+            data: crate::websocket::messages::LighterWsSendTx {
+                id,
+                tx_type: LighterTxType::CreateOrder as u8,
+                tx_info: serde_json::value::RawValue::from_string(r#"{"Nonce":42}"#.to_string())
+                    .unwrap(),
+            },
+        };
+
+        assert_eq!(serde_json::to_string(&request).unwrap(), expected);
     }
 
     #[rstest]
@@ -4019,6 +4280,7 @@ mod tests {
             strip_account_marker(handler.handle_frame(user_stats_frame, UnixNanos::from(12)));
 
         assert_eq!(messages.len(), 1);
+
         match &messages[0] {
             NautilusWsMessage::AccountState(state) => {
                 let usdc = Currency::get_or_create_crypto("USDC");
@@ -4062,6 +4324,7 @@ mod tests {
             strip_account_marker(handler.handle_frame(user_stats_frame, UnixNanos::from(12)));
 
         assert_eq!(messages.len(), 1);
+
         match &messages[0] {
             NautilusWsMessage::AccountState(state) => {
                 assert_eq!(state.account_type, AccountType::Margin);
@@ -4095,6 +4358,7 @@ mod tests {
             serde_json::from_str(WS_ACCOUNT_ORDERS_UPDATE).unwrap();
         let trades_frame: super::LighterWsFrame =
             serde_json::from_str(WS_ACCOUNT_ALL_TRADES_UPDATE).unwrap();
+
         let positions_frame: super::LighterWsFrame = serde_json::from_value({
             let mut value: serde_json::Value =
                 serde_json::from_str(WS_ACCOUNT_ALL_POSITIONS_UPDATE).unwrap();
@@ -4102,6 +4366,7 @@ mod tests {
             value
         })
         .unwrap();
+
         let assets_frame: super::LighterWsFrame =
             serde_json::from_str(WS_ACCOUNT_ALL_ASSETS_UPDATE).unwrap();
         let user_stats_frame: super::LighterWsFrame =
@@ -4128,6 +4393,7 @@ mod tests {
                 }
                 other => panic!("expected AccountStreamFirstFrame, was {other:?}"),
             }
+
             // The marker must trail any typed reports the handler emitted
             // so the consumption loop applies state first.
             assert!(
@@ -4364,9 +4630,11 @@ mod tests {
         let messages = strip_account_marker(handler.handle_frame(frame, UnixNanos::from(11)));
 
         assert_eq!(messages.len(), 1);
+
         match &messages[0] {
             NautilusWsMessage::ExecutionReports(reports) => {
                 assert_eq!(reports.len(), 1);
+
                 match &reports[0] {
                     super::ExecutionReport::Order(order) => {
                         assert_eq!(order.order_id, "281476929510110");
@@ -4433,6 +4701,7 @@ mod tests {
         let messages = handler.handle_frame(frame, UnixNanos::from(11));
 
         assert_eq!(messages.len(), 3);
+
         match &messages[0] {
             NautilusWsMessage::MarkPrice(update) => {
                 assert_eq!(update.instrument_id.to_string(), "ETH-PERP.LIGHTER");
@@ -4505,6 +4774,7 @@ mod tests {
         let messages = handler.handle_frame(frame, UnixNanos::from(11));
 
         assert_eq!(messages.len(), 1);
+
         match &messages[0] {
             NautilusWsMessage::IndexPrice(update) => {
                 assert_eq!(update.instrument_id.to_string(), "ETH-SPOT.LIGHTER");
@@ -4529,6 +4799,7 @@ mod tests {
         let messages = handler.handle_frame(frame, UnixNanos::from(11));
 
         assert_eq!(messages.len(), 1);
+
         match &messages[0] {
             NautilusWsMessage::IndexPrice(update) => {
                 assert_eq!(update.instrument_id.to_string(), "ETH-SPOT.LIGHTER");
@@ -4625,6 +4896,7 @@ mod tests {
     #[rstest]
     fn handler_command_subscribe_debug_redacts_auth_token() {
         let token = "schnorr-signature-bytes-do-not-leak";
+
         let cmd = HandlerCommand::Subscribe {
             channel: LighterWsChannel::AccountAll(1234),
             auth: Some(SecretString::from(token)),
@@ -4652,6 +4924,7 @@ mod tests {
 
         cmd_tx
             .send(HandlerCommand::SendTx {
+                id: None,
                 tx_type: LighterTxType::CreateOrder as u8,
                 tx_info: serde_json::value::RawValue::from_string(
                     r#"{"AccountIndex":12345,"Nonce":42}"#.to_string(),
@@ -4661,6 +4934,7 @@ mod tests {
                 response_tx,
             })
             .unwrap();
+
         drop(cmd_tx);
         drop(raw_tx);
 
@@ -4670,9 +4944,11 @@ mod tests {
         let result = response_rx.await.expect("sendTx response channel closed");
 
         assert!(next.is_none());
+
         let Err(LighterWsError::Client(message)) = result else {
             panic!("expected client send error, was {result:?}");
         };
+
         assert!(message.contains("no active WebSocket client"));
     }
 
@@ -4699,6 +4975,7 @@ mod tests {
                 completion,
             })
             .expect("queue resync");
+
         drop(cmd_tx);
         drop(raw_tx);
 
@@ -4811,6 +5088,7 @@ mod tests {
             handler.handle_frame(candle_frame("candle:0:1m", next, false), UnixNanos::from(2));
 
         assert_eq!(messages.len(), 1);
+
         match &messages[0] {
             NautilusWsMessage::Bar(bar) => {
                 // The emitted bar reflects the previous (closed) candle, not the new one.
@@ -4823,6 +5101,7 @@ mod tests {
             }
             other => panic!("expected Bar message, was {other:?}"),
         }
+
         let cached = handler
             .last_candles
             .get(&(0_i64, LighterCandleResolution::OneMinute))
@@ -5009,6 +5288,7 @@ mod tests {
                 response_tx: None,
             })
             .expect("queue subscribe");
+
         drop(cmd_tx);
         drop(raw_tx);
 
@@ -5042,11 +5322,13 @@ mod tests {
                 response_tx: None,
             })
             .expect("queue subscribe");
+
         cmd_tx
             .send(HandlerCommand::Unsubscribe {
                 channel: LighterWsChannel::Trade(0),
             })
             .expect("queue unsubscribe");
+
         drop(cmd_tx);
         drop(raw_tx);
 
@@ -5572,6 +5854,7 @@ mod tests {
     async fn typed_update_before_ack_does_not_complete_subscription_generation() {
         let mut handler = make_handler_with_account();
         let (response_tx, mut response_rx) = tokio::sync::oneshot::channel();
+
         let (topic, generation) = mark_subscription_inflight(
             &mut handler,
             LighterWsChannel::Candle {
@@ -5909,6 +6192,7 @@ mod tests {
         let (candle_tx, mut candle_rx) = tokio::sync::oneshot::channel();
         let (trade_topic, trade_generation) =
             mark_subscription_inflight(&mut handler, LighterWsChannel::Trade(7), Some(trade_tx));
+
         let (candle_topic, candle_generation) = mark_subscription_inflight(
             &mut handler,
             LighterWsChannel::Candle {

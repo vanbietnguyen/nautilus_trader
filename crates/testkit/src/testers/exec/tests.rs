@@ -54,6 +54,7 @@ use nautilus_model::{
     instruments::{
         Instrument, InstrumentAny,
         stubs::{binary_option, crypto_option_btc_deribit, crypto_perpetual_ethusdt},
+        tick_scheme::SIGNIFICANT_FIGURES_TICK_SCHEME_NAME,
     },
     orderbook::OrderBook,
     orders::{LimitOrder, Order, OrderAny, stubs::OrderFilledTestBuilder},
@@ -1349,7 +1350,7 @@ fn test_submit_limit_order_with_expire_time(
     assert_eq!(order.time_in_force(), TimeInForce::Gtd);
     assert_eq!(
         order.expire_time(),
-        Some(UnixNanos::from(180_000_000_000u64)),
+        Some(UnixNanos::from(180_000_000_000_u64)),
     );
 }
 
@@ -2024,6 +2025,160 @@ fn test_config_trigger_limit_order_maintenance_once_builder() {
         .build()
         .unwrap();
     assert!(config.trigger_limit_order_maintenance_once);
+}
+
+#[rstest]
+#[case::buy(OrderSide::Buy, "0.001", "0.350", "0.351", Some(("0.020", "0.010")))]
+#[case::buy_zero_minimum(OrderSide::Buy, "0", "0.350", "0.351", Some(("0.020", "0.010")))]
+#[case::sell(OrderSide::Sell, "0.001", "0.649", "0.650", Some(("0.980", "0.990")))]
+#[case::buy_no_passive_price(OrderSide::Buy, "0.001", "0.001", "0.002", None)]
+#[case::sell_no_passive_price(OrderSide::Sell, "0.001", "0.998", "0.999", None)]
+fn test_one_shot_limit_clamps_to_instrument_tick_scheme(
+    mut config: ExecTesterConfig,
+    #[case] side: OrderSide,
+    #[case] min_price: &str,
+    #[case] bid: &str,
+    #[case] ask: &str,
+    #[case] expected_prices: Option<(&str, &str)>,
+) {
+    let mut binary = binary_option();
+    binary.min_price = Some(Price::from(min_price));
+    binary.max_price = Some(Price::from("0.999"));
+    binary.tick_scheme = Some(Ustr::from("FIXED_PRECISION_2"));
+    let instrument = InstrumentAny::BinaryOption(binary);
+    config.instrument_id = instrument.id();
+    config.order_qty = Quantity::from("1.00");
+    config.enable_limit_buys = side == OrderSide::Buy;
+    config.enable_limit_sells = side == OrderSide::Sell;
+    config.modify_orders_to_maintain_tob_offset = true;
+    config.trigger_limit_order_maintenance_once = true;
+    config.clamp_to_instrument_price_range = true;
+    config.use_post_only = true;
+    let cache = create_cache_with_instrument(&instrument);
+    let mut tester = ExecTester::new(config);
+    register_exec_tester(&mut tester, cache.clone());
+    DataActor::on_start(&mut tester).unwrap();
+    let saver = capture_risk_commands();
+
+    tester.maintain_orders(Price::from(bid), Price::from(ask));
+
+    let commands = saver.get_messages();
+
+    match expected_prices {
+        Some((initial, updated)) => {
+            let [TradingCommand::SubmitOrder(order)] = commands.as_slice() else {
+                panic!("expected one order, received {commands:?}");
+            };
+
+            assert_eq!(order.order_init.order_side, side);
+            assert_eq!(order.order_init.price, Some(Price::from(initial)));
+            assert!(order.order_init.post_only);
+
+            let order_id = order.order_init.client_order_id;
+            accept_order(&mut tester, &cache, order_id, "V-ORIGINAL");
+
+            let modifies = modify_orders(&saver);
+
+            let [modify] = modifies.as_slice() else {
+                panic!("expected one modify, received {modifies:?}");
+            };
+
+            assert_eq!(modify.client_order_id, order_id);
+            assert_eq!(modify.price, Some(Price::from(updated)));
+        }
+        None => assert!(commands.is_empty(), "unexpected commands: {commands:?}"),
+    }
+}
+
+#[rstest]
+#[case::buy(OrderSide::Buy, ("0.015", "0.025"), ("0.035", "0.045"), "0.030", "0.020")]
+#[case::sell(OrderSide::Sell, ("0.975", "0.985"), ("0.955", "0.965"), "0.970", "0.980")]
+fn test_one_shot_limit_retries_when_quote_leaves_room_to_reprice(
+    mut config: ExecTesterConfig,
+    #[case] side: OrderSide,
+    #[case] blocked_quote: (&str, &str),
+    #[case] tradable_quote: (&str, &str),
+    #[case] initial_price: &str,
+    #[case] updated_price: &str,
+    #[values(false, true)] cancel_replace: bool,
+) {
+    let mut binary = binary_option();
+    binary.min_price = Some(Price::from("0.001"));
+    binary.max_price = Some(Price::from("0.999"));
+    binary.tick_scheme = Some(Ustr::from("FIXED_PRECISION_2"));
+    let instrument = InstrumentAny::BinaryOption(binary);
+    config.instrument_id = instrument.id();
+    config.order_qty = Quantity::from("1.00");
+    config.enable_limit_buys = side == OrderSide::Buy;
+    config.enable_limit_sells = side == OrderSide::Sell;
+    config.modify_orders_to_maintain_tob_offset = !cancel_replace;
+    config.cancel_replace_orders_to_maintain_tob_offset = cancel_replace;
+    config.trigger_limit_order_maintenance_once = true;
+    config.tob_offset_ticks = 5;
+    config.use_post_only = true;
+    let cache = create_cache_with_instrument(&instrument);
+    let mut tester = ExecTester::new(config);
+    register_exec_tester(&mut tester, cache.clone());
+    DataActor::on_start(&mut tester).unwrap();
+
+    let risk_saver = capture_risk_commands();
+    let exec_saver = capture_exec_commands();
+    tester.maintain_orders(Price::from(blocked_quote.0), Price::from(blocked_quote.1));
+    assert!(risk_saver.get_messages().is_empty());
+    assert!(exec_saver.get_messages().is_empty());
+
+    tester.maintain_orders(Price::from(tradable_quote.0), Price::from(tradable_quote.1));
+    let submissions = submit_orders(&risk_saver);
+
+    let [initial] = submissions.as_slice() else {
+        panic!("expected one initial submission, received {submissions:?}");
+    };
+
+    assert_eq!(initial.order_init.price, Some(Price::from(initial_price)));
+    let original_id = initial.client_order_id;
+
+    accept_order(&mut tester, &cache, original_id, "V-ORIGINAL");
+
+    let updated_price = Price::from(updated_price);
+
+    let accepted_id = if cancel_replace {
+        assert_eq!(cancel_order_ids(&exec_saver), vec![original_id]);
+        cancel_order(&mut tester, &cache, original_id);
+        let submissions = submit_orders(&risk_saver);
+
+        let [_, replacement] = submissions.as_slice() else {
+            panic!("expected one replacement, received {submissions:?}");
+        };
+
+        assert_eq!(replacement.order_init.price, Some(updated_price));
+        accept_order(
+            &mut tester,
+            &cache,
+            replacement.client_order_id,
+            "V-REPLACEMENT",
+        );
+        replacement.client_order_id
+    } else {
+        let modifications = modify_orders(&risk_saver);
+
+        let [amendment] = modifications.as_slice() else {
+            panic!("expected one amendment, received {modifications:?}");
+        };
+
+        assert_eq!(amendment.client_order_id, original_id);
+        assert_eq!(amendment.price, Some(updated_price));
+        update_order(&mut tester, &cache, original_id, updated_price);
+        original_id
+    };
+
+    let order = tracked_limit_order(&tester, side);
+    assert_eq!(order.client_order_id(), accepted_id);
+    assert_eq!(order.price(), Some(updated_price));
+    assert_eq!(order.status(), OrderStatus::Accepted);
+    assert_eq!(
+        limit_order_maintenance_state(&tester, side),
+        LimitOrderMaintenanceState::Completed,
+    );
 }
 
 #[rstest]
@@ -3010,36 +3165,53 @@ fn test_modify_rejected_fires_after_cache_acceptance(
 }
 
 #[rstest]
-#[case::buy(OrderSide::Buy)]
-#[case::sell(OrderSide::Sell)]
+#[case::buy(OrderSide::Buy, None, "2999.95", "2999.94")]
+#[case::sell(OrderSide::Sell, None, "3001.05", "3001.06")]
+#[case::buy_venue_grid(
+    OrderSide::Buy,
+    Some(SIGNIFICANT_FIGURES_TICK_SCHEME_NAME),
+    "2999.90",
+    "2999.80"
+)]
+#[case::sell_venue_grid(
+    OrderSide::Sell,
+    Some(SIGNIFICANT_FIGURES_TICK_SCHEME_NAME),
+    "3001.10",
+    "3001.20"
+)]
 fn test_trigger_limit_order_modify_completes_once_after_acceptance(
     mut config: ExecTesterConfig,
-    instrument: InstrumentAny,
+    mut instrument: InstrumentAny,
     #[case] side: OrderSide,
+    #[case] tick_scheme: Option<&str>,
+    #[case] initial: &str,
+    #[case] updated: &str,
 ) {
     config.enable_limit_buys = side == OrderSide::Buy;
     config.enable_limit_sells = side == OrderSide::Sell;
     config.modify_orders_to_maintain_tob_offset = true;
     config.trigger_limit_order_maintenance_once = true;
+
+    let InstrumentAny::CryptoPerpetual(perpetual) = &mut instrument else {
+        panic!("expected a perpetual instrument");
+    };
+
+    perpetual.tick_scheme = tick_scheme.map(Ustr::from);
     config.tob_offset_ticks = 5;
     let cache = create_cache_with_instrument(&instrument);
     let mut tester = ExecTester::new(config);
     register_exec_tester(&mut tester, cache.clone());
-    tester.price_offset = Some(tester.get_price_offset(&instrument));
-    tester.instrument = Some(instrument);
+    DataActor::on_start(&mut tester).unwrap();
 
     let best_bid = Price::from("3000.0");
     let best_ask = Price::from("3001.0");
     tester.maintain_orders(best_bid, best_ask);
     let order_id = tracked_limit_order(&tester, side).client_order_id();
-    let original_price = tracked_limit_order(&tester, side)
-        .price()
-        .expect("limit order has a price");
-    let increment = tester.instrument.as_ref().unwrap().price_increment();
-    let expected_price = match side {
-        OrderSide::Buy => original_price - increment,
-        OrderSide::Sell => original_price + increment,
-    };
+    assert_eq!(
+        tracked_limit_order(&tester, side).price(),
+        Some(Price::from(initial))
+    );
+    let expected_price = Price::from(updated);
     assert_eq!(
         limit_order_maintenance_state(&tester, side),
         LimitOrderMaintenanceState::AwaitingAcceptance {
@@ -3122,17 +3294,38 @@ fn test_trigger_limit_order_modify_ignores_unrelated_acceptance(
 }
 
 #[rstest]
-#[case::buy(OrderSide::Buy)]
-#[case::sell(OrderSide::Sell)]
+#[case::buy(OrderSide::Buy, None, "2999.95", "2999.94")]
+#[case::sell(OrderSide::Sell, None, "3001.05", "3001.06")]
+#[case::buy_venue_grid(
+    OrderSide::Buy,
+    Some(SIGNIFICANT_FIGURES_TICK_SCHEME_NAME),
+    "2999.90",
+    "2999.80"
+)]
+#[case::sell_venue_grid(
+    OrderSide::Sell,
+    Some(SIGNIFICANT_FIGURES_TICK_SCHEME_NAME),
+    "3001.10",
+    "3001.20"
+)]
 fn test_trigger_limit_order_cancel_replace_waits_for_cancel_and_completes_once(
     mut config: ExecTesterConfig,
-    instrument: InstrumentAny,
+    mut instrument: InstrumentAny,
     #[case] side: OrderSide,
+    #[case] tick_scheme: Option<&str>,
+    #[case] initial: &str,
+    #[case] updated: &str,
 ) {
     config.enable_limit_buys = side == OrderSide::Buy;
     config.enable_limit_sells = side == OrderSide::Sell;
     config.cancel_replace_orders_to_maintain_tob_offset = true;
     config.trigger_limit_order_maintenance_once = true;
+
+    let InstrumentAny::CryptoPerpetual(perpetual) = &mut instrument else {
+        panic!("expected a perpetual instrument");
+    };
+
+    perpetual.tick_scheme = tick_scheme.map(Ustr::from);
     config.tob_offset_ticks = 5;
     config.order_qty = Quantity::from("0.010");
     config.order_display_qty = Some(Quantity::from("0.008"));
@@ -3141,21 +3334,18 @@ fn test_trigger_limit_order_cancel_replace_waits_for_cancel_and_completes_once(
     let cache = create_cache_with_instrument(&instrument);
     let mut tester = ExecTester::new(config);
     register_exec_tester(&mut tester, cache.clone());
-    tester.price_offset = Some(tester.get_price_offset(&instrument));
-    tester.instrument = Some(instrument);
+    DataActor::on_start(&mut tester).unwrap();
 
     let best_bid = Price::from("3000.0");
     let best_ask = Price::from("3001.0");
     tester.maintain_orders(best_bid, best_ask);
     let original_id = tracked_limit_order(&tester, side).client_order_id();
-    let original_price = tracked_limit_order(&tester, side)
-        .price()
-        .expect("limit order has a price");
-    let increment = tester.instrument.as_ref().unwrap().price_increment();
-    let expected_price = match side {
-        OrderSide::Buy => original_price - increment,
-        OrderSide::Sell => original_price + increment,
-    };
+    let original_price = Price::from(initial);
+    assert_eq!(
+        tracked_limit_order(&tester, side).price(),
+        Some(original_price)
+    );
+    let expected_price = Price::from(updated);
     let exec_saver = capture_exec_commands();
     let risk_saver = capture_risk_commands();
 
@@ -3828,10 +4018,19 @@ fn rejected_event_for(order: &OrderAny) -> OrderRejected {
 // Bracket TP/SL legs stay INITIALIZED until the entry fills; on_stop must reach
 // them via cache.order_lists() since no live index covers them.
 #[rstest]
-fn test_on_stop_cancels_initialized_bracket_legs(
+#[case::initialized(false, false, false)]
+#[case::resting_default(true, false, false)]
+#[case::resting_individual(true, true, false)]
+#[case::resting_batch(true, false, true)]
+fn test_on_stop_cancels_bracket_legs_once(
+    #[case] resting: bool,
+    #[case] individual: bool,
+    #[case] batch: bool,
     mut config: ExecTesterConfig,
     instrument: InstrumentAny,
 ) {
+    config.use_individual_cancels_on_stop = individual;
+    config.use_batch_cancel_on_stop = batch;
     config.enable_brackets = true;
     config.bracket_offset_ticks = 100;
     config.close_positions_on_stop = false;
@@ -3853,26 +4052,44 @@ fn test_on_stop_cancels_initialized_bracket_legs(
     }
     .expect("order list cached");
 
-    let expected_ids: AHashSet<ClientOrderId> =
-        order_list.client_order_ids.iter().copied().collect();
+    let parent_id = entry.client_order_id();
+    if resting {
+        ack_order_in_cache(&cache, parent_id, "V-ENTRY");
+    }
 
     let saver = capture_exec_cancels();
 
     tester.on_stop().unwrap();
 
-    let canceled_list = cancel_order_ids(&saver);
-    let canceled: AHashSet<ClientOrderId> = canceled_list.iter().copied().collect();
-    assert!(
-        expected_ids.is_subset(&canceled),
-        "expected all bracket legs to be canceled; expected {expected_ids:?}, canceled {canceled:?}",
-    );
-    // Each leg cancelled exactly once: guards the contingency filter on the
-    // bracket sweep + active-local supplement against regression.
-    assert_eq!(
-        canceled_list.len(),
-        canceled.len(),
-        "expected no duplicate cancels, saw {canceled_list:?}",
-    );
+    let mut targets = cancel_order_ids(&saver);
+    let commands = saver.get_messages();
+    let mut venue_wide = 0;
+
+    for command in &commands {
+        if let TradingCommand::CancelAllOrders(cancel) = command {
+            venue_wide += 1;
+            let cache = cache.borrow();
+            targets.extend(
+                cache
+                    .orders_open(
+                        Some(&entry.instrument_id().venue),
+                        Some(&cancel.instrument_id),
+                        None,
+                        None,
+                        cancel.order_side,
+                    )
+                    .into_iter()
+                    .map(|order| order.client_order_id()),
+            );
+        }
+    }
+
+    let mut expected = order_list.client_order_ids;
+    targets.sort();
+    expected.sort();
+    assert_eq!(targets, expected);
+    assert_eq!(venue_wide, usize::from(!individual && !batch));
+    assert_eq!(commands.len(), cancel_order_ids(&saver).len() + venue_wide);
 }
 
 // PENDING_CANCEL sits in both open and inflight indexes; the candidate sweep
@@ -4032,6 +4249,50 @@ fn apply_rejected_in_cache(cache: &Rc<RefCell<Cache>>, cid: ClientOrderId) {
         .borrow_mut()
         .update_order(&OrderEventAny::Rejected(rejected_event_for(&order)))
         .unwrap();
+}
+
+#[rstest]
+#[case::bid_only(false)]
+#[case::ask_only(true)]
+fn test_quote_prices_only_the_available_side(
+    mut config: ExecTesterConfig,
+    instrument: InstrumentAny,
+    #[case] has_ask: bool,
+) {
+    config.tob_offset_ticks = 1;
+    let cache = create_cache_with_instrument(&instrument);
+    let mut tester = ExecTester::new(config);
+    register_exec_tester(&mut tester, cache);
+    tester.price_offset = Some(tester.get_price_offset(&instrument));
+    tester.instrument = Some(instrument.clone());
+    let saver = capture_risk_commands();
+
+    let (bid_price, ask_price, bid_size, ask_size, side, expected) = if has_ask {
+        ("0.00", "3001.00", "0", "1", OrderSide::Sell, "3001.01")
+    } else {
+        ("3000.00", "0.00", "1", "0", OrderSide::Buy, "2999.99")
+    };
+
+    let quote = QuoteTick::new(
+        instrument.id(),
+        Price::from(bid_price),
+        Price::from(ask_price),
+        Quantity::from(bid_size),
+        Quantity::from(ask_size),
+        UnixNanos::default(),
+        UnixNanos::default(),
+    );
+
+    tester.on_quote(&quote).unwrap();
+
+    let commands = saver.get_messages();
+
+    let [TradingCommand::SubmitOrder(order)] = commands.as_slice() else {
+        panic!("expected one order, received {commands:?}");
+    };
+
+    assert_eq!(order.order_init.order_side, side);
+    assert_eq!(order.order_init.price, Some(Price::from(expected)));
 }
 
 // Clamp on: a BUY offset larger than the bid pulls up to min_price instead of

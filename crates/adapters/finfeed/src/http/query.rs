@@ -29,7 +29,11 @@ pub const OHLCV_LIMIT_MAX: u32 = 100_000;
 pub(crate) const HOUR_SECONDS: i64 = 3600;
 
 /// Full listings use an opaque cursor, not a page number.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -38,10 +42,6 @@ pub(crate) const HOUR_SECONDS: i64 = 3600;
         frozen,
         from_py_object
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")
 )]
 pub struct ListingsQuery {
     /// Maximum records per page, in `[1, 10000]`.
@@ -64,7 +64,11 @@ impl ListingsQuery {
 }
 
 /// Active IDs use a one-based page number.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -73,10 +77,6 @@ impl ListingsQuery {
         frozen,
         from_py_object
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")
 )]
 pub struct ActiveQuery {
     /// Maximum IDs per page, in `[1, 10000]`.
@@ -100,7 +100,11 @@ impl ActiveQuery {
 }
 
 /// Per-list record limit for latest activity.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -109,10 +113,6 @@ impl ActiveQuery {
         frozen,
         from_py_object
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")
 )]
 pub struct ActivityQuery {
     /// Maximum records in each trade and quote list, independently, in `[1, 10000]`.
@@ -127,11 +127,12 @@ impl ActivityQuery {
 
 /// One historical response, selected by a date or a start and optional end time.
 ///
-/// Date and time bounds are mutually exclusive. No filtering, bound inclusion, or completeness
-/// guarantee is inferred from the provider's response.
-/// Trade, quote, and book history reject bounded selectors within one UTC hour. Use covering
-/// UTC-hour bounds and filter the raw records locally. Date and start-only selectors are accepted.
-#[derive(Debug, Clone, Serialize)]
+/// Date and time bounds are mutually exclusive. Endpoints define their own bound semantics.
+#[derive(Clone, Debug, Serialize)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -140,10 +141,6 @@ impl ActivityQuery {
         frozen,
         from_py_object
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")
 )]
 pub struct HistoryQuery {
     /// UTC date selector; mutually exclusive with time bounds.
@@ -161,7 +158,7 @@ pub struct HistoryQuery {
         serialize_with = "serialize_time"
     )]
     pub time_end: Option<Timestamp>,
-    /// Maximum response records, in `[1, 10000]`.
+    /// Request limit in `[1, 10000]`. The endpoint defines how it applies the limit.
     pub limit: u32,
 }
 
@@ -181,25 +178,6 @@ impl HistoryQuery {
 
         validate_times(self.time_start, self.time_end)
     }
-
-    pub(super) fn validate_hourly(&self) -> Result<(), Error> {
-        self.validate()?;
-
-        if self
-            .time_start
-            .zip(self.time_end)
-            .is_some_and(|(start, end)| {
-                start.as_second().div_euclid(HOUR_SECONDS)
-                    == end.as_second().div_euclid(HOUR_SECONDS)
-            })
-        {
-            return Err(Error::Validation(
-                "history time bounds must cross a UTC hour boundary; FinFeed can return empty data for ranges within one hour; use date or covering UTC-hour bounds and filter locally".into(),
-            ));
-        }
-
-        Ok(())
-    }
 }
 
 /// Flat-file OHLCV selected by a date or a start and optional end time.
@@ -207,7 +185,11 @@ impl HistoryQuery {
 /// The provider describes these bars as trade-generated. `period` accepts `1SEC`, `1MIN`,
 /// or `1HRS`. The history limit is in `[1, 10000]`.
 /// This query selects the activity flat-file source, independently of DB-backed OHLCV.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -216,10 +198,6 @@ impl HistoryQuery {
         frozen,
         from_py_object
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")
 )]
 pub struct FlatFileOhlcvQuery {
     /// Flat-file aggregation period: `1SEC`, `1MIN`, or `1HRS`.
@@ -250,7 +228,11 @@ impl FlatFileOhlcvQuery {
 ///
 /// Exchange-wide history requires both time bounds, at most 24 hours apart, and a limit
 /// in `[1, 10000]`. Per-market operations accept limits in `[1, 100000]`.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -259,10 +241,6 @@ impl FlatFileOhlcvQuery {
         frozen,
         from_py_object
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")
 )]
 pub struct OhlcvQuery {
     /// Nonblank identifier from the provider period catalog.
@@ -319,7 +297,11 @@ impl OhlcvQuery {
 }
 
 /// Bounds on a complete discovery traversal; exceeding either returns an error.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")
+)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(
@@ -328,10 +310,6 @@ impl OhlcvQuery {
         frozen,
         from_py_object
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.finfeed")
 )]
 pub struct Pagination {
     /// Maximum requests in the traversal, including the terminal page; must be positive.

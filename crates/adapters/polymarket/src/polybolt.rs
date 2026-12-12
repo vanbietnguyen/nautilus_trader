@@ -153,7 +153,6 @@ impl PolyBoltTaskSlots {
 
     fn take_shutdown_result(&self) -> anyhow::Result<()> {
         let mut errors = self.shutdown_errors.lock();
-
         if errors.is_empty() {
             Ok(())
         } else {
@@ -563,13 +562,13 @@ impl PolymarketPolyBoltFeed {
 
     pub(crate) fn track_unsubscribe(&self, data_type: &DataType) -> anyhow::Result<bool> {
         let parsed = ParsedSubscription::from_data_type(data_type)?;
-
         let mut entry = match self.inner.subscriptions.entry(parsed.key.clone()) {
             dashmap::mapref::entry::Entry::Occupied(entry) => entry,
             dashmap::mapref::entry::Entry::Vacant(_) => return Ok(false),
         };
 
         let data_type_key = data_type.topic().to_string();
+
         {
             let subscription = entry.get_mut();
 
@@ -784,7 +783,6 @@ impl PolymarketPolyBoltFeed {
         let expected = previous.map(|seq| seq.saturating_add(1));
         let discontinuity = expected.is_some_and(|seq| envelope.seq != seq);
         let dropped = envelope.dropped.is_some_and(|count| count != 0);
-
         if !discontinuity && !dropped {
             return;
         }
@@ -836,7 +834,6 @@ impl PolymarketPolyBoltFeed {
         };
 
         let mut ws = PolyBoltWebSocketGuard::take(&self.inner.ws_client);
-
         if let Some(client) = ws.ws.as_ref() {
             client.disconnect().await;
         }
@@ -1227,7 +1224,6 @@ impl PolymarketPolyBoltFeed {
 
         let spawn_result = {
             let generation_guard = self.inner.shutdown_generation.lock();
-
             if *generation_guard != generation || self.inner.closing.load(Ordering::Acquire) {
                 None
             } else {
@@ -1411,6 +1407,7 @@ impl PolymarketPolyBoltFeed {
     /// Sends the auth frame and waits for `authed` unless the session is already authenticated.
     async fn ensure_authenticated_locked(&self, ws: &Arc<WebSocketClient>) -> anyhow::Result<()> {
         let connection_epoch = ws.connection_epoch();
+
         {
             let mut budget = self.inner.auth_budget.lock();
             if connection_epoch < budget.epoch {
@@ -1761,6 +1758,7 @@ impl PolymarketPolyBoltFeed {
                     ts_event,
                     ts_init,
                 ));
+
                 self.emit_custom_payload(&custom_payload, data_types);
             }
             PolyBoltChannel::CryptoPrice | PolyBoltChannel::CryptoTwap => {
@@ -1773,6 +1771,7 @@ impl PolymarketPolyBoltFeed {
                     ts_event,
                     ts_init,
                 ));
+
                 self.emit_custom_payload(&custom_payload, data_types);
             }
         }
@@ -1843,6 +1842,7 @@ impl PolymarketPolyBoltFeed {
                         ts_event,
                         ts_init,
                     ));
+
                     self.emit_custom_payload(&custom_payload, data_types.clone());
                 }
                 PolyBoltChannel::CryptoPrice | PolyBoltChannel::CryptoTwap => {
@@ -1855,6 +1855,7 @@ impl PolymarketPolyBoltFeed {
                         ts_event,
                         ts_init,
                     ));
+
                     self.emit_custom_payload(&custom_payload, data_types.clone());
                 }
             }
@@ -1912,7 +1913,6 @@ impl PolymarketPolyBoltFeed {
         check_twap_window(window_seconds)?;
         unix_nanos_from_millis("envelope.ts", envelope.ts)?;
         let symbol_lower = payload.symbol.to_ascii_lowercase();
-
         for point in payload.data {
             let exact = point.full_accuracy_value.as_deref().context(
                 "invalid PolyBolt crypto TWAP snapshot point: missing full_accuracy_value",
@@ -1938,6 +1938,7 @@ impl PolymarketPolyBoltFeed {
                 ts_event,
                 ts_init,
             ));
+
             self.emit_custom_payload(&custom_payload, data_types);
         }
 
@@ -2097,7 +2098,6 @@ impl ParsedSubscription {
                 "{type_name} subscriptions require metadata['symbol']"
             ))?;
         let symbol_lower = normalize_symbol(type_name, symbol_value)?;
-
         let (channel, window_seconds) = match type_name {
             POLYMARKET_CRYPTO_PRICE_TYPE_NAME => (PolyBoltChannel::CryptoPrice, None),
             POLYMARKET_EQUITY_PRICE_TYPE_NAME => (PolyBoltChannel::EquityPrice, None),
@@ -2144,7 +2144,6 @@ impl ParsedSubscription {
 /// nothing (or, for `usdt`, change the quote currency), so they fail loudly instead.
 fn normalize_symbol(type_name: &str, symbol: &str) -> anyhow::Result<String> {
     let symbol_lower = symbol.to_ascii_lowercase();
-
     if symbol_lower.contains('/') || symbol_lower.ends_with("usdt") {
         anyhow::bail!(
             "{type_name} metadata['symbol']='{symbol}' uses the legacy RTDS format; PolyBolt \
@@ -2356,7 +2355,7 @@ mod tests {
     const ERROR_AUTH_INVALID_FIXTURE: &str =
         include_str!("../test_data/polybolt_error_auth_invalid.json");
 
-    const TWAP_OBSERVATION_TS: u64 = 1791355667000;
+    const TWAP_OBSERVATION_TS: u64 = 1_791_355_667_000;
     const SEQUENCE_GAP_STEP: u64 = 1000;
 
     fn crypto_twap_data_type_without_window(symbol: &str) -> DataType {
@@ -2376,6 +2375,7 @@ mod tests {
             get_atomic_clock_realtime(),
             tx.into(),
         );
+
         (feed, rx)
     }
 
@@ -2483,7 +2483,7 @@ mod tests {
         assert_eq!(envelope.v, 1);
         assert_eq!(envelope.channel, "price.crypto");
         assert_eq!(envelope.seq, 2);
-        assert_eq!(envelope.ts, 1791355667000);
+        assert_eq!(envelope.ts, 1_791_355_667_000);
         assert!(!envelope.snapshot);
         assert_eq!(envelope.dropped, None);
         assert_eq!(
@@ -2492,7 +2492,7 @@ mod tests {
                 "full_accuracy_value": "84290.833784311415570432",
                 "source": "chainlink",
                 "symbol": "btcusd",
-                "timestamp": 1791355667000_u64,
+                "timestamp": 1_791_355_667_000_u64,
                 "value": 84290.83378431141,
             })
         );
@@ -2812,7 +2812,7 @@ mod tests {
         assert_eq!(payload.window_seconds, 60);
         assert_eq!(payload.value, dec!(84291.577380840025358336));
         assert_eq!(payload.observation_timestamp_ms, TWAP_OBSERVATION_TS);
-        assert_eq!(payload.message_timestamp_ms, 1791355667000);
+        assert_eq!(payload.message_timestamp_ms, 1_791_355_667_000);
         assert_eq!(
             payload.ts_event,
             UnixNanos::from_millis(TWAP_OBSERVATION_TS)
@@ -2830,9 +2830,9 @@ mod tests {
             .expect("valid TWAP snapshot");
 
         let expected = [
-            (1791355549000_u64, dec!(84308.348647635372998656)),
-            (1791355550000_u64, dec!(84308.296819943225163776)),
-            (1791355666000_u64, dec!(84291.78433204316536832)),
+            (1_791_355_549_000_u64, dec!(84308.348647635372998656)),
+            (1_791_355_550_000_u64, dec!(84308.296819943225163776)),
+            (1_791_355_666_000_u64, dec!(84291.78433204316536832)),
         ];
 
         for (timestamp, value) in expected {
@@ -2840,7 +2840,7 @@ mod tests {
             let payload = twap_payload(&custom);
             assert_eq!(payload.observation_timestamp_ms, timestamp);
             assert_eq!(payload.value, value);
-            assert_eq!(payload.message_timestamp_ms, 1791355666000);
+            assert_eq!(payload.message_timestamp_ms, 1_791_355_666_000);
             assert_eq!(payload.window_seconds, 60);
         }
 
@@ -2876,7 +2876,7 @@ mod tests {
         assert!(error.to_string().contains("full_accuracy_value"), "{error}");
         assert_eq!(
             twap_payload(&next_custom(&mut rx)).observation_timestamp_ms,
-            1791355549000,
+            1_791_355_549_000,
             "points before the malformed one are still emitted",
         );
         assert!(rx.try_recv().is_err());
@@ -2971,6 +2971,7 @@ mod tests {
             twap_payload(&next_custom(&mut rx)).value,
             twap_payload(&next_custom(&mut rx)).value,
         ];
+
         assert_eq!(values[0], dec!(84291.577380840025358336));
         assert_eq!(values[1], dec!(84291.577380840025358337));
         assert_ne!(values[0], values[1]);
@@ -3265,7 +3266,7 @@ mod tests {
             "v": 1,
             "channel": "price.crypto.twap",
             "seq": 3,
-            "ts": 1791355667000_u64
+            "ts": 1_791_355_667_000_u64
         });
 
         let error = feed
@@ -3284,7 +3285,7 @@ mod tests {
         let (feed, mut rx) = make_feed();
         feed.track_subscribe(crypto_twap_data_type("btcusd", 60))
             .expect("track 60-second TWAP");
-        let frame = json!({"ts": 1791355667000_u64, "payload": {}});
+        let frame = json!({"ts": 1_791_355_667_000_u64, "payload": {}});
 
         let error = feed
             .handle_text_message(&frame.to_string(), 0)
@@ -3302,7 +3303,7 @@ mod tests {
         let (feed, mut rx) = make_feed();
         feed.track_subscribe(crypto_twap_data_type("btcusd", 60))
             .expect("track 60-second TWAP");
-        let frame = json!({"v": 1, "channel": "price.polymarket", "ts": 1791355667000_u64});
+        let frame = json!({"v": 1, "channel": "price.polymarket", "ts": 1_791_355_667_000_u64});
 
         feed.handle_text_message(&frame.to_string(), 0)
             .expect("malformed unrelated channel remains ignorable");
@@ -3317,7 +3318,7 @@ mod tests {
             "v": 1,
             "channel": "price.polymarket",
             "seq": 1,
-            "ts": 1791355667000_u64,
+            "ts": 1_791_355_667_000_u64,
             "payload": {}
         });
 
@@ -3343,9 +3344,9 @@ mod tests {
         assert_eq!(payload.symbol, "btcusd");
         assert_eq!(payload.source, "chainlink");
         assert_eq!(payload.value, dec!(84290.833784311415570432));
-        assert_eq!(payload.price_timestamp_ms, 1791355667000);
-        assert_eq!(payload.message_timestamp_ms, 1791355667000);
-        assert_eq!(payload.ts_event, UnixNanos::from_millis(1791355667000));
+        assert_eq!(payload.price_timestamp_ms, 1_791_355_667_000);
+        assert_eq!(payload.message_timestamp_ms, 1_791_355_667_000);
+        assert_eq!(payload.ts_event, UnixNanos::from_millis(1_791_355_667_000));
     }
 
     #[rstest]
@@ -3396,8 +3397,8 @@ mod tests {
         let mut update = fixture_json(CRYPTO_UPDATE_FIXTURE);
         update["payload"]["symbol"] = json!("ethusd");
         update["payload"]["full_accuracy_value"] = json!("2450.110000000000000000");
-        update["payload"]["timestamp"] = json!(1791355670000_u64);
-        update["ts"] = json!(1791355670004_u64);
+        update["payload"]["timestamp"] = json!(1_791_355_670_000_u64);
+        update["ts"] = json!(1_791_355_670_004_u64);
 
         feed.handle_text_message(&update.to_string(), 0)
             .expect("valid crypto update");
@@ -3407,8 +3408,8 @@ mod tests {
         assert_eq!(custom.data_type, eth_data_type);
         assert_eq!(payload.symbol, "ethusd");
         assert_eq!(payload.value, dec!(2450.110000000000000000));
-        assert_eq!(payload.price_timestamp_ms, 1791355670000);
-        assert_eq!(payload.message_timestamp_ms, 1791355670004);
+        assert_eq!(payload.price_timestamp_ms, 1_791_355_670_000);
+        assert_eq!(payload.message_timestamp_ms, 1_791_355_670_004);
         assert!(rx.try_recv().is_err());
     }
 
@@ -3513,9 +3514,9 @@ mod tests {
             .expect("valid crypto snapshot");
 
         let expected = [
-            (1791355549000_u64, dec!(84307.27064946722471936)),
-            (1791355550000_u64, dec!(84307.023637929491693568)),
-            (1791355666000_u64, dec!(84290.764561459730972672)),
+            (1_791_355_549_000_u64, dec!(84307.27064946722471936)),
+            (1_791_355_550_000_u64, dec!(84307.023637929491693568)),
+            (1_791_355_666_000_u64, dec!(84290.764561459730972672)),
         ];
 
         for (timestamp, value) in expected {
@@ -3526,7 +3527,7 @@ mod tests {
             assert_eq!(payload.source, "chainlink");
             assert_eq!(payload.value, value);
             assert_eq!(payload.price_timestamp_ms, timestamp);
-            assert_eq!(payload.message_timestamp_ms, 1791355666000);
+            assert_eq!(payload.message_timestamp_ms, 1_791_355_666_000);
         }
 
         assert!(rx.try_recv().is_err());
@@ -3552,9 +3553,9 @@ mod tests {
         assert_eq!(payload.symbol, "aapl");
         assert_eq!(payload.source, "pyth");
         assert_eq!(payload.value, dec!(333.81));
-        assert_eq!(payload.price_timestamp_ms, 1791355668000);
-        assert_eq!(payload.message_timestamp_ms, 1791355668000);
-        assert_eq!(payload.received_at_ms, Some(1791355668000));
+        assert_eq!(payload.price_timestamp_ms, 1_791_355_668_000);
+        assert_eq!(payload.message_timestamp_ms, 1_791_355_668_000);
+        assert_eq!(payload.received_at_ms, Some(1_791_355_668_000));
         assert!(!payload.is_carried_forward);
     }
 
@@ -3605,9 +3606,9 @@ mod tests {
         let mut update = fixture_json(EQUITY_UPDATE_FIXTURE);
         update["payload"]["symbol"] = json!("msft");
         update["payload"]["full_accuracy_value"] = json!("432.1537");
-        update["payload"]["timestamp"] = json!(1791355669000_u64);
-        update["payload"]["received_at"] = json!(1791355669007_u64);
-        update["ts"] = json!(1791355669020_u64);
+        update["payload"]["timestamp"] = json!(1_791_355_669_000_u64);
+        update["payload"]["received_at"] = json!(1_791_355_669_007_u64);
+        update["ts"] = json!(1_791_355_669_020_u64);
 
         feed.handle_text_message(&update.to_string(), 0)
             .expect("valid equity update");
@@ -3617,9 +3618,9 @@ mod tests {
         assert_eq!(custom.data_type, msft_data_type);
         assert_eq!(payload.symbol, "msft");
         assert_eq!(payload.value, dec!(432.1537));
-        assert_eq!(payload.price_timestamp_ms, 1791355669000);
-        assert_eq!(payload.message_timestamp_ms, 1791355669020);
-        assert_eq!(payload.received_at_ms, Some(1791355669007));
+        assert_eq!(payload.price_timestamp_ms, 1_791_355_669_000);
+        assert_eq!(payload.message_timestamp_ms, 1_791_355_669_020);
+        assert_eq!(payload.received_at_ms, Some(1_791_355_669_007));
         assert!(rx.try_recv().is_err());
     }
 
@@ -3633,7 +3634,7 @@ mod tests {
         feed.handle_text_message(EQUITY_SNAPSHOT_FIXTURE, 0)
             .expect("valid equity snapshot");
 
-        for timestamp in [1791355548200_u64, 1791355548400, 1791355667800] {
+        for timestamp in [1_791_355_548_200_u64, 1_791_355_548_400, 1_791_355_667_800] {
             let custom = next_custom(&mut rx);
             let payload = equity_payload(&custom);
             assert_eq!(custom.data_type, data_type);
@@ -3641,7 +3642,7 @@ mod tests {
             assert_eq!(payload.source, "pyth");
             assert_eq!(payload.value, dec!(333.81));
             assert_eq!(payload.price_timestamp_ms, timestamp);
-            assert_eq!(payload.message_timestamp_ms, 1791355667800);
+            assert_eq!(payload.message_timestamp_ms, 1_791_355_667_800);
             assert_eq!(payload.received_at_ms, None);
             assert!(!payload.is_carried_forward);
         }
@@ -3667,6 +3668,7 @@ mod tests {
             get_atomic_clock_realtime(),
             tx.into(),
         );
+
         (feed, rx)
     }
 
@@ -3793,6 +3795,7 @@ mod tests {
                 .await
                 .expect("connect epoch socket"),
         );
+
         ws.set_auth_tracker(feed.inner.auth.clone(), false);
         *feed.inner.ws_client.lock() = Some(Arc::clone(&ws));
         state.close_all_connections().await;
@@ -3953,6 +3956,7 @@ mod tests {
                 ts_event,
                 old_feed.inner.clock.get_time_ns(),
             ));
+
             old_feed.emit_custom_payload(&custom_payload, data_types);
         });
 
@@ -4258,6 +4262,7 @@ mod tests {
             .await
             .insert(tokio::spawn({
                 let started = started.clone();
+
                 async move {
                     let _notify = NotifyOnDrop(Some(message_tx));
                     started.wait().await;
@@ -4272,6 +4277,7 @@ mod tests {
             .await
             .insert(tokio::spawn({
                 let started = started.clone();
+
                 async move {
                     let _notify = NotifyOnDrop(Some(reconcile_tx));
                     started.wait().await;

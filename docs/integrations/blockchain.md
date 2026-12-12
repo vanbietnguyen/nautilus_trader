@@ -6,9 +6,8 @@ The blockchain adapter ingests DeFi data from EVM chains and exposes it through 
 NautilusTrader data model. It also includes an execution client for locally signed Uniswap V3
 market swaps. The execution client is not production-ready. The adapter uses three backends:
 
-- HyperSync: high-throughput historical blocks and contract logs. See the
-  [Envio HyperSync docs](https://docs.envio.dev/docs/HyperSync/hypersync-usage) for query shape,
-  pagination, and tuning.
+- HyperSync: historical blocks and contract logs over the JSON API. See the
+  [Envio HyperSync docs](https://docs.envio.dev/docs/HyperSync/hypersync-usage) for the query format.
 - HTTP RPC: contract calls, Multicall reads, and final on-chain state hydration.
 - Postgres: optional durable cache state, pool metadata, decoded events, and snapshots.
 
@@ -54,26 +53,42 @@ Registered-only DEXes are omitted from command help and fail the relevant capabi
 
 ### Interface availability
 
-| Surface                               | Rust                                      | Python                     | CLI                                      |
-| ------------------------------------- | ----------------------------------------- | -------------------------- | ---------------------------------------- |
-| Data configuration and factory        | Public config and factory.                | Public config and factory. | -                                        |
-| Live data subscriptions               | Data-client subscription API.             | LiveNode data-client API.  | -                                        |
-| Block sync, discovery, and analysis   | Adapter services.                         | -                          | `sync-blocks`, `sync-dex`, and analysis. |
-| Stored snapshot loading               | Cache API.                                | `load_pool_snapshot`.      | -                                        |
-| Execution configuration               | Public config.                            | Configuration types only.  | -                                        |
-| Execution factory and order routing   | Public factory and client.                | -                          | -                                        |
-| Preflight, wrap, approve, and storage | Direct `BlockchainExecutionClient` calls. | -                          | -                                        |
+| Surface                               | Rust                                      | Python                     | CLI                                                             |
+| ------------------------------------- | ----------------------------------------- | -------------------------- | --------------------------------------------------------------- |
+| Data configuration and factory        | Public config and factory.                | Public config and factory. | -                                                               |
+| Live data subscriptions               | Data-client subscription API.             | LiveNode data-client API.  | -                                                               |
+| Block sync, discovery, and analysis   | Adapter services.                         | -                          | `sync-blocks`, `sync-dex`, `analyze-pool`, and `analyze-pools`. |
+| Stored snapshot loading               | Cache API.                                | `load_pool_snapshot`.      | -                                                               |
+| Execution configuration               | Public config.                            | Configuration types only.  | -                                                               |
+| Execution factory and order routing   | Public factory and client.                | -                          | -                                                               |
+| Preflight, wrap, approve, and storage | Direct `BlockchainExecutionClient` calls. | -                          | -                                                               |
 
 The Python module does not register or export `BlockchainExecutionClientFactory`, so Python
 LiveNode configuration cannot instantiate the execution client.
+
+#### Command-line tool
+
+The `nautilus-blockchain` binary provides block sync, pool discovery, and pool analysis. Build it
+with the `hypersync` feature:
+
+```bash
+cargo build -p nautilus-blockchain --features hypersync --bin nautilus-blockchain
+```
+
+Commands:
+
+- `sync-blocks`
+- `sync-dex`
+- `analyze-pool`
+- `analyze-pools`
 
 ### Examples
 
 Runnable data-client examples are available for both public language surfaces:
 
-- [Rust LiveNode data tester](../../crates/adapters/blockchain/examples/node_data_tester.rs).
-- [Python data tester](../../examples/live/blockchain/data_tester.py).
-- [Python LiveNode example](../../examples/live/blockchain/node_test.py).
+- [Rust LiveNode data tester](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/adapters/blockchain/examples/node_data_tester.rs).
+- [Python data tester](https://github.com/nautechsystems/nautilus_trader/blob/develop/examples/live/blockchain/data_tester.py).
+- [Python LiveNode example](https://github.com/nautechsystems/nautilus_trader/blob/develop/examples/live/blockchain/node_test.py).
 
 The repository does not provide a maintained runnable execution setup example. Build execution
 integrations in Rust and apply the constraints in [Execution](#execution).
@@ -404,6 +419,9 @@ Pool discovery:
 - Stores valid tokens and pools in the cache.
 - Skips invalid token metadata. `DexPoolFilters` can also exclude empty token metadata.
 
+If discovery fails to decode or parse a pool-creation log, it aborts and leaves the DEX's last synced
+block unchanged.
+
 ### Live data
 
 - `use_hypersync_for_live_data = true`: subscribe to blocks through HyperSync for live timestamps
@@ -411,11 +429,33 @@ Pool discovery:
 - `use_hypersync_for_live_data = false`: use WSS RPC block and pool-log subscriptions for live
   swaps, liquidity updates, fee collections, flash events, and fee-protocol events.
 
+WSS RPC subscriptions become active when the node confirms them. For `SubscribeBlocks`, the block
+feed falls back to HyperSync if the RPC send fails or the node rejects the subscription. The adapter
+logs failures for pool-log subscriptions and for block feeds requested only by pool subscriptions.
+
+HyperSync live streams recover from failed requests without a new subscription.
+
+- **Request retries**: The HTTP client first retries transient failures. When a height or data
+  request still fails, the stream retries it after 1 second, or after the reported reset for
+  HTTP 429. A height response that omits the height counts as a failed request. Data requests
+  resume at the same block, so recovery skips no blocks.
+- **Skipped blocks**: The block stream logs and skips a block that lacks a required field or has
+  an out-of-range timestamp. A response that fails to decode counts as a failed request.
+- **Pool events** wait for the block feed to advance past their block. When the pending buffer fills,
+  the adapter resolves the oldest waiting event first. In both cases, the adapter publishes an
+  event only if its block hash matches the cached hash and the cache has a timestamp. Otherwise,
+  the adapter drops the event and logs the block number.
+- **Stream lifetime**: A failure does not end a stream. A stream stops when its subscriptions end
+  or the client disconnects.
+
 ### Snapshot bootstrap
 
 For Uniswap V3-compatible snapshots, the default bootstrap replays stored pool events to rebuild
 price, liquidity, ticks, positions, fees, and counters. Validation then reads on-chain state through
 HTTP RPC and Multicall.
+
+If a live pool snapshot request cannot resolve the HyperSync height, the adapter logs the error
+and keeps processing live data.
 
 Bootstrap modes:
 
@@ -580,11 +620,12 @@ chain and DEX before analysis to populate the `pool` and `token` tables.
 
 Use [Chain and DEX command support](#chain-and-dex-command-support) or the command help before
 starting a sync. `sync-dex` and `analyze-pool(s)` reject unsupported chain and DEX combinations
-before querying events, rather than returning an empty result.
+before querying events, rather than returning an empty result. Build the binary as described in
+[Command-line tool](#command-line-tool).
 
 ```bash
-./target/debug/nautilus blockchain sync-dex --help
-./target/debug/nautilus blockchain analyze-pools --help
+./target/debug/nautilus-blockchain sync-dex --help
+./target/debug/nautilus-blockchain analyze-pools --help
 ```
 
 ### Use checksummed pool addresses
@@ -639,11 +680,11 @@ writes only to the configured Postgres cache.
 - `RPC_HTTP_URL` points to an Arbitrum RPC provider that can serve the target block.
 - `POOL_ADDRESS` contains an EIP-55 checksummed PancakeSwap V3 pool address.
 
-### Start the local services and build the CLI
+### Start the local services and build `nautilus-blockchain`
 
 ```bash
 make init-services
-cargo build -p nautilus-cli --features defi --bin nautilus
+cargo build -p nautilus-blockchain --features hypersync --bin nautilus-blockchain
 ```
 
 ### Discover pools
@@ -651,7 +692,7 @@ cargo build -p nautilus-cli --features defi --bin nautilus
 Run discovery immediately before analysis when the local database has been reset:
 
 ```bash
-./target/debug/nautilus blockchain sync-dex \
+./target/debug/nautilus-blockchain sync-dex \
     --chain arbitrum \
     --dex PancakeSwapV3 \
     --rpc-url "$RPC_HTTP_URL" \
@@ -667,7 +708,7 @@ Run discovery immediately before analysis when the local database has been reset
 Keep concurrency at one for this validation run:
 
 ```bash
-./target/debug/nautilus blockchain analyze-pools \
+./target/debug/nautilus-blockchain analyze-pools \
     --chain arbitrum \
     --dex PancakeSwapV3 \
     --address "$POOL_ADDRESS" \
@@ -1050,7 +1091,7 @@ At most one transaction can be in flight across wraps, approvals, and swaps:
 - After signing, the slot stays claimed through persistence, broadcast, finality, and required
   order-event persistence.
 - A persistence error keeps the slot claimed because Postgres may have committed before the client
-  lost the acknowledgement.
+  lost the acknowledgement. A reconnect releases the slot if the durable intent is still `prepared`.
 - Cancelling an operation during persistence or broadcast does not release the slot and admit a new
   transaction.
 
@@ -1195,14 +1236,17 @@ durable.
 
 On connect, the client reloads the active signer intent before enabling new signing:
 
-- An unsigned `prepared` intent becomes `recoverable` and inactive.
+- A legacy `recoverable` intent that still has signed bytes fails connect first, rather than releasing
+  its nonce.
+- With no active intent, the client releases any local in-flight slot left by an earlier failure,
+  such as a terminal marker whose commit acknowledgement was lost.
+- An unsigned `prepared` intent becomes `recoverable` and inactive. After that transition commits,
+  the client releases its local in-flight slot.
 - A `signed` intent remains active and keeps its nonce reserved. Connect fails until an explicit
   recovery decision is available.
 - A durable `broadcast` intent may resend only the exact authenticated stored bytes, and only after
   the three-source rebroadcast checks pass. Later states restore the local in-flight slot and
   observe the current hash without another send.
-- A legacy `recoverable` intent that still has signed bytes also fails connect rather than releasing
-  its nonce.
 - A restored wrap or approve revalidates destination, calldata, and value, including a same-nonce
   replacement, then reruns its live postcondition before reporting success.
 - A swap also requires its order, instrument, and pool to be restored in the engine cache. Missing

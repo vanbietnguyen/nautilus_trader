@@ -71,6 +71,17 @@ allowance flags from the same generator.
 `make clippy-strict-audit` uses `--force-warn` to report candidate lints even at deliberately allowed
 sites; findings do not fail that audit.
 
+### All-targets checks in pre-flight
+
+`make pre-flight` runs `check-all-targets` for the host with HyperSync and SBE enabled. On Linux,
+`check-all-targets-macos` also checks macOS ARM64 with Python 3.13 when `MACOS_SDKROOT` is set.
+The cross-check keeps its Cargo cache under `$(TARGET_DIR)/macos`.
+
+To enable the check on Linux, install Clang and `llvm-ar`, and make both available on `PATH`.
+Install the Rust target with `rustup target add aarch64-apple-darwin` from the repository root.
+Set `MACOS_SDKROOT` to the absolute path to your macOS SDK when running `make pre-flight` or
+`make check-all-targets-macos`. On Linux, pre-flight reports a skip when `MACOS_SDKROOT` is unset.
+
 ## Module layout
 
 Arrange each hand-written module so its primary behavior appears before its supporting
@@ -429,7 +440,8 @@ profile.
   WebSocket internals at `DEBUG`.
 - Log a warning or error when an unexpected, user-actionable, or data-loss condition is handled
   locally. Do not log an error that continues to propagate through `?` or `anyhow::bail!`.
-- Leave a blank line above a log call unless it is the first line of the function.
+- Use a blank line before a logging section when it marks a distinct step. Group related log calls
+  and keep diagnostics next to the code they describe.
 - Do not write to stdout or stderr or terminate the process from production library code. Binaries,
   examples, benches, tests, adapters, the CLI, and testkit may control their process when that is
   part of their role.
@@ -806,6 +818,8 @@ Every Python-exposed type and function needs the matching `pyo3-stub-gen` annota
 - Add `pyo3-stub-gen` as an optional dependency and include it in the `python` feature.
 
 ### Generated Python artifacts
+
+See [Python Stub Generation](spec_python_stubs.md) for the generator requirements.
 
 The Python surface commits generated `.pyi` files under `python/nautilus_trader/` and generated
 wrapper doc comments under `crates/**/src/python/`. Regenerate both with:

@@ -35,7 +35,7 @@ static TOKEN_CURRENCIES: LazyLock<Mutex<AHashMap<Ustr, (Currency, TokenCurrency)
 /// Binds a readable currency code to one token contract.
 ///
 /// Precision and name belong to the associated [`Currency`]. Endpoint settings are not persisted.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenCurrency {
     pub chain_id: u32,
     pub address: String,
@@ -178,10 +178,15 @@ pub fn check(currency: Currency) -> CorrectnessResult<Option<TokenCurrency>> {
 pub fn instrument_codes(instrument: &dyn Instrument) -> CorrectnessResult<Vec<String>> {
     let mut codes = Vec::new();
 
-    for currency in instrument.base_currency().into_iter().chain([
-        instrument.quote_currency(),
-        instrument.settlement_currency(),
-    ]) {
+    for currency in instrument
+        .base_currency()
+        .into_iter()
+        .chain(instrument.strike_currency())
+        .chain([
+            instrument.quote_currency(),
+            instrument.settlement_currency(),
+        ])
+    {
         if check(currency)?.is_some() {
             codes.push(currency.code.to_string());
         }
@@ -251,6 +256,7 @@ mod tests {
             "IDENTITY".into(),
             18,
         );
+
         let mut conflicting = first.clone();
         conflicting.address = Address::from([12; 20]);
         let mut other_chain = first.clone();
@@ -293,6 +299,7 @@ mod tests {
             format!("EXACT{precision}"),
             precision,
         );
+
         let currency = token.currency().unwrap();
 
         let money = Money::from_u256(U256::from(1), currency).unwrap();
@@ -324,6 +331,7 @@ mod tests {
             format!("BIND{chain_id}"),
             6,
         );
+
         let registered = token.currency().unwrap();
         let mut conflicting = token.clone();
         conflicting.chain = Arc::new(Chain::new(Blockchain::Ethereum, chain_id));
@@ -351,6 +359,7 @@ mod tests {
             symbol.into(),
             6,
         );
+
         let code = TokenCurrency::from(&token).code();
 
         let error = token.currency().unwrap_err();
@@ -368,6 +377,7 @@ mod tests {
             "DECIMALS19".into(),
             19,
         );
+
         let code = Ustr::from(&TokenCurrency::from(&token).code());
 
         let result = token.currency();
@@ -390,6 +400,7 @@ mod tests {
             format!("CONFLICT{chain_id}"),
             6,
         );
+
         let metadata = TokenCurrency::from(&token);
         let code = metadata.code();
 
@@ -426,6 +437,7 @@ mod tests {
             "OLD".into(),
             8,
         );
+
         let original_metadata = TokenCurrency::from(&token);
         let first = token.currency().unwrap();
         token.name = "Renamed".into();
@@ -457,6 +469,7 @@ mod tests {
             "LEGACY".into(),
             6,
         );
+
         let metadata = TokenCurrency::from(&token);
         let code = metadata.code();
         let legacy = Currency::new(&code, 6, 0, &token.name, CurrencyType::Crypto);
@@ -482,6 +495,7 @@ mod tests {
             format!("INVALID{chain_id}"),
             6,
         );
+
         let metadata = TokenCurrency::from(&token);
         let code = metadata.code();
         let mut currency = Currency::new(code.as_str(), 6, 0, "Valid", CurrencyType::Crypto);
@@ -504,6 +518,7 @@ mod tests {
             "LOOKUP".into(),
             6,
         );
+
         let currency = token.currency().unwrap();
 
         let resolved = Currency::get_or_create_crypto(currency.code);
@@ -525,6 +540,7 @@ mod tests {
             "FFIGUARD".into(),
             6,
         );
+
         let original = token.currency().unwrap();
         let mut conflicting = original;
         conflicting.precision = 18;

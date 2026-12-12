@@ -10,7 +10,7 @@
     "positions": 0,
     "accounts": 1,
     "account_digest": "blake3:7702ff4aa9ca1d26061419e9185a5bcfed0418fb0f24725ee36fd7d4323d79f5",
-    "state_digest": "blake3:273c42739c1ba1d4929bbb7c5e242cc38a854fee980ac2108194f3beaa582d60"
+    "state_digest": "blake3:c53df2628a45f7270edf4d25e2646e998d2bc6e8877e2dc6065e42ee4d2be9df"
   },
   "numerical_values": {
     "/statistics/pnls/USDT/Avg Loser": "nan",
