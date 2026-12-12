@@ -2429,8 +2429,7 @@ impl LiveNode {
         let result = self.abort_startup(reason).await;
         let drained = Self::drain_final_channels(receivers);
         log::info!("Event loop stopped");
-        result?;
-        Ok(drained?)
+        Self::shutdown_result(drained, result)
     }
 
     /// Aborts a startup, then dispatches what the clients queued in the retained runner while they
