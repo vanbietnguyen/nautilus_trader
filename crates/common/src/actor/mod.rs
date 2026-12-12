@@ -57,10 +57,19 @@ pub use crate::component::Component;
 /// Queues a fixed-size bus delivery in the current publication. The capture must own no
 /// variable-size allocations. A failed reservation latches the normal dispatch failure.
 #[doc(hidden)]
-pub fn queue_fixed_delivery<T: 'static>(value: T, run: fn(&mut T) -> bool) {
+pub(crate) fn queue_fixed_delivery<T: 'static>(value: T, run: fn(&mut T) -> bool) {
     if let Some(admission) = dispatch::reserve::<T>(0) {
         admission.commit(value, run);
     }
+}
+
+/// Reserves the next batch of an engine-owned replay cursor. The previous batch must have
+/// consumed input and queued its replies. The next batch is a new source of input, so give
+/// it its own chain at the back of the queue. Recursive actor work keeps the usual limit.
+/// The capture holds only a weak engine reference and fixed-size cursor keys.
+#[doc(hidden)]
+pub fn queue_replay_batch<T: 'static>(value: T, run: fn(&mut T) -> bool) {
+    dispatch::reserve_replay_batch(value, run);
 }
 
 /// Drains at most `budget` callback slots at a caller-established safe boundary.

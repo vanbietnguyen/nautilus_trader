@@ -162,6 +162,11 @@ impl Drop for PublicationScope {
     }
 }
 
+pub(super) fn reserve_replay_batch<T: 'static>(value: T, run: fn(&mut T) -> bool) {
+    let _batch = ChainScope::enter(None);
+    super::queue_fixed_delivery(value, run);
+}
+
 // Reserve before constructing owned captures; committing never rejects transferred ownership
 pub(super) fn reserve<T: 'static>(heap_bytes: usize) -> Option<Admission<T>> {
     DISPATCH

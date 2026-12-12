@@ -2791,7 +2791,7 @@ impl DataEngine {
         let answer = match result {
             Ok(None) => {
                 self.merging.insert(id, merge);
-                nautilus_common::actor::queue_fixed_delivery(
+                nautilus_common::actor::queue_replay_batch(
                     (self.registered.clone(), id),
                     |(engine, id)| {
                         if let Some(engine) = engine.upgrade() {

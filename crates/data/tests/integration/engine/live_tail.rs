@@ -533,7 +533,7 @@ impl TailObserver {
 /// before that trade arrives and the actor sees it after the terminal, even with a drain budget of one.
 #[rstest]
 #[case::one_turn(0)]
-#[case::pressure(32_769)]
+#[case::pressure(530_000)]
 fn test_queued_tail_precedes_the_first_live_trade(
     #[case] pairs: usize,
     stub_msgbus: Rc<RefCell<MessageBus>>,
@@ -570,7 +570,7 @@ fn test_queued_tail_precedes_the_first_live_trade(
         None,
     );
     rig.live_trade("overlap", 289);
-    // More alternating runs than the dispatcher has slots. These must yield between
+    // More alternating runs than the dispatcher permits in one chain. Yield between
     // batches, including while an arriving trade still belongs to the hold.
     for _ in 0..pairs {
         rig.live_quote(340);

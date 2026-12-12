@@ -477,7 +477,7 @@ impl DataEngine {
         if end < batch.records.len() {
             batch.next = end;
             self.releasing.insert(instrument, batch);
-            nautilus_common::actor::queue_fixed_delivery(
+            nautilus_common::actor::queue_replay_batch(
                 (self.registered.clone(), instrument, request_id),
                 |(weak, instrument, id)| {
                     if let Some(engine) = weak.upgrade() {
