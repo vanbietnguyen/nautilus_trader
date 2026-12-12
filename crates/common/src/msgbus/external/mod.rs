@@ -142,10 +142,28 @@ where
     true
 }
 
+pub(super) fn forward_bar_to_external_egress(topic: MStr<Topic>, bar: &Bar) {
+    if HAS_EXTERNAL_EGRESS.with(Cell::get) {
+        forward_message(topic, BusPayloadType::Bar, bar, Some(bar));
+    }
+}
+
+fn forward_external_message<T: serde::Serialize + Any>(
+    topic: MStr<Topic>,
+    payload_type: BusPayloadType,
+    message: &T,
+) {
+    forward_message(topic, payload_type, message, None);
+}
+
 #[cold]
 #[inline(never)]
-fn forward_external_message<T>(topic: MStr<Topic>, payload_type: BusPayloadType, message: &T)
-where
+fn forward_message<T>(
+    topic: MStr<Topic>,
+    payload_type: BusPayloadType,
+    message: &T,
+    live_bar: Option<&Bar>,
+) where
     T: serde::Serialize + Any,
 {
     if SUPPRESS_EXTERNAL_DEPTH.with(Cell::get) > 0 {
@@ -189,16 +207,12 @@ where
         return;
     }
 
-    // A completed Bar seals its drawables on the wire. Admit that seal after the queued
-    // subscribers of this exact publication, before the next bar even at equal timestamps.
-    // Preserve the destination and encoding, and number it only when it is sent. Forming
-    // snapshots queue too, so a new open cannot overtake the previous close here.
-    if payload_type == BusPayloadType::Bar
+    // Keep a live close and its forming snapshots on the same queue even when all local
+    // subscribers run inline. Only precomputed history seals its drawables immediately.
+    // Capture destination and encoding now, and number the entry only when sent.
+    if let Some(bar) = live_bar
         && crate::actor::callbacks_queued()
-        && let Some(bar) = (message as &dyn Any).downcast_ref::<Bar>()
-        && (topic == get_bars_forming_topic(bar.bar_type)
-            || (topic == get_bars_topic(bar.bar_type)
-                && crate::actor::PublicationScope::has_queued_recipients()))
+        && (topic == get_bars_forming_topic(bar.bar_type) || topic == get_bars_topic(bar.bar_type))
     {
         crate::actor::queue_fixed_delivery(
             (

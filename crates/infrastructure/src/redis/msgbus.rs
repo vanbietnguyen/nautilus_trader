@@ -885,7 +885,12 @@ impl PublishSender {
         let now = tokio::time::Instant::now();
         let accepted = RESERVED_AT
             .get()
-            .filter(|&(source, _)| message.source == Some(source))
+            // A forming snapshot carries the last stream number as a watermark only.
+            // Its admission clock is independent even after a long pause between closes.
+            .filter(|&(source, _)| {
+                message.source == Some(source)
+                    && pubsub_channel_suffix(message.topic.as_str()).is_none()
+            })
             .map_or(now, |(_, reserved_at)| reserved_at);
 
         let dropped = {
@@ -3651,6 +3656,28 @@ mod tests {
                 sequence: 1,
             }
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_fresh_forming_snapshot_after_a_quiet_stream() {
+        let (_, rx) = tokio::sync::mpsc::channel(1);
+        let mut backing = backing_with_stream_receiver(rx);
+        let (tx, receiver) = publish_channel();
+        backing.pub_tx = tx;
+        let topic = "data.bars.MNQ.XCME-1-MINUTE-LAST-INTERNAL".into();
+        let source = backing.reserve_source(topic).unwrap().unwrap();
+        tokio::time::advance(MAX_PENDING_AGE).await;
+
+        backing.publish(BusMessage::with_str_topic(
+            "data.bars.forming.MNQ.XCME-1-MINUTE-LAST-INTERNAL",
+            BusPayloadType::Bar,
+            Bytes::from("{}"),
+            SerializationEncoding::Json,
+        ));
+        let pending = receiver.pending.lock().unwrap();
+        assert_eq!(pending.discarded, 0);
+        assert_eq!(pending.buffer[0].message.source, Some(source));
+        assert_eq!(pending.buffer[0].accepted, tokio::time::Instant::now());
     }
 
     #[rstest]

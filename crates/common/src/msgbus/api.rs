@@ -1153,6 +1153,19 @@ pub fn publish_bar(topic: MStr<Topic>, bar: &Bar) {
     publish_bar_in_scope(topic, bar, PublicationScope::enter());
 }
 
+/// Publishes a historical display bar immediately after its precomputed drawables.
+/// Only use this before subscribing the live bar consumers. The next historical group
+/// may already be ready in this callback, without an intervening dispatcher drain.
+pub fn publish_display_bar(topic: MStr<Topic>, bar: &Bar) {
+    publish_typed(
+        topic,
+        &BAR_HANDLERS,
+        |bus, h| bus.router_bars.fill_matching_handlers(topic, h),
+        bar,
+    );
+    forward_to_external_egress(topic, BusPayloadType::Bar, bar);
+}
+
 /// Publishes an internal non-inclusive range close before subscribers receive the breaking tick.
 /// Forming bars and inclusive closes use the ordinary publication order.
 #[doc(hidden)]
@@ -1169,7 +1182,7 @@ fn publish_bar_in_scope(topic: MStr<Topic>, bar: &Bar, scope: PublicationScope) 
         bar,
     );
 
-    forward_to_external_egress(topic, BusPayloadType::Bar, bar);
+    super::external::forward_bar_to_external_egress(topic, bar);
 }
 
 /// Publishes a mark price update to subscribers on a topic.
@@ -3758,7 +3771,7 @@ mod tests {
         queue_fixed_delivery((), |()| true);
         for _ in 0..2 {
             publish_trade("drawable".into(), &TradeTick::default());
-            publish_bar(topic, &bar);
+            publish_display_bar(topic, &bar);
         }
         assert_eq!(
             sent.borrow()
@@ -3766,6 +3779,20 @@ mod tests {
                 .map(|entry| entry.topic.as_str())
                 .collect::<Vec<_>>(),
             ["drawable", topic.as_str(), "drawable", topic.as_str()]
+        );
+        sent.borrow_mut().clear();
+        // No queued receivers. The first close, next open and its close still share one wire order.
+        let forming = crate::msgbus::switchboard::get_bars_forming_topic(bar.bar_type);
+        publish_range_close(topic, &bar);
+        publish_bar(forming, &bar);
+        publish_bar(topic, &bar);
+        while drain_callbacks(1).unwrap() {}
+        assert_eq!(
+            sent.borrow()
+                .iter()
+                .map(|entry| entry.topic.as_str())
+                .collect::<Vec<_>>(),
+            [topic.as_str(), forming.as_str(), topic.as_str()]
         );
         sent.borrow_mut().clear();
         subscribe_bars(
@@ -3779,7 +3806,6 @@ mod tests {
             None,
         );
         // Two closes can share both timestamps. Each seals only its own records.
-        let forming = crate::msgbus::switchboard::get_bars_forming_topic(bar.bar_type);
         publish_range_close(topic, &bar);
         publish_bar(forming, &bar);
         publish_bar(topic, &bar);
