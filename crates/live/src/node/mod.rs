@@ -1293,10 +1293,12 @@ impl LiveNode {
                     .abort_startup("External message bus ingress failed to start")
                     .await;
 
-                let Ok(()) =
-                    Self::drain_receivers(&mut receivers, deferred_exec_events.into_iter(), || {
-                        Ok::<_, std::convert::Infallible>(())
-                    });
+                let Ok(()) = Self::drain_receivers(
+                    &mut receivers,
+                    deferred_exec_events.into_iter(),
+                    DrainMode::All,
+                    || Ok::<_, std::convert::Infallible>(()),
+                );
 
                 log::info!("Event loop stopped");
 
@@ -2427,7 +2429,14 @@ impl LiveNode {
         receivers: &mut RunnerReceivers<'_>,
     ) -> anyhow::Result<()> {
         let result = self.abort_startup(reason).await;
-        let drained = Self::drain_final_channels(receivers);
+        // Keep final client records even when the disconnect fails. Do not run commands
+        // or fire timers against clients that failed to disconnect during startup abort.
+        let mode = if result.is_err() {
+            DrainMode::EventsOnly
+        } else {
+            DrainMode::All
+        };
+        let drained = Self::drain_final_with_mode(receivers, mode);
         log::info!("Event loop stopped");
         Self::shutdown_result(drained, result)
     }
@@ -2727,14 +2736,21 @@ impl LiveNode {
     fn drain_final_channels(
         receivers: &mut RunnerReceivers<'_>,
     ) -> Result<(), actor::CallbackDispatchError> {
-        Self::drain_receivers(receivers, std::iter::empty(), || {
+        Self::drain_final_with_mode(receivers, DrainMode::All)
+    }
+
+    fn drain_final_with_mode(
+        receivers: &mut RunnerReceivers<'_>,
+        mode: DrainMode,
+    ) -> Result<(), actor::CallbackDispatchError> {
+        Self::drain_receivers(receivers, std::iter::empty(), mode, || {
             while drain_callback_batch()? {}
             Ok(())
         })
     }
 
     fn drain_channels(receivers: &mut RunnerReceivers<'_>) {
-        let Ok(()) = Self::drain_receivers(receivers, std::iter::empty(), || {
+        let Ok(()) = Self::drain_receivers(receivers, std::iter::empty(), DrainMode::All, || {
             Ok::<_, std::convert::Infallible>(())
         });
     }
@@ -2742,6 +2758,7 @@ impl LiveNode {
     fn drain_receivers<E>(
         receivers: &mut RunnerReceivers<'_>,
         deferred_exec_events: impl ExactSizeIterator<Item = DispatchMessage<ExecutionEvent>>,
+        mode: DrainMode,
         mut settle: impl FnMut() -> Result<(), E>,
     ) -> Result<(), E> {
         let metrics = receivers.metrics;
@@ -2769,7 +2786,9 @@ impl LiveNode {
         };
 
         while let Ok(handler) = receivers.time_evt.try_recv() {
-            let _ = AsyncRunner::handle_time_event(handler);
+            if mode == DrainMode::All {
+                let _ = AsyncRunner::handle_time_event(handler);
+            }
             after_message()?;
         }
 
@@ -2787,7 +2806,9 @@ impl LiveNode {
         }
 
         while let Ok(cmd) = receivers.data_cmd.try_recv() {
-            AsyncRunner::handle_data_command(cmd);
+            if mode == DrainMode::All {
+                AsyncRunner::handle_data_command(cmd);
+            }
             after_message()?;
         }
 
@@ -2798,7 +2819,9 @@ impl LiveNode {
         }
 
         while let Ok(cmd) = receivers.exec_cmd.try_recv() {
-            AsyncRunner::handle_trading_command(cmd);
+            if mode == DrainMode::All {
+                AsyncRunner::handle_trading_command(cmd);
+            }
             after_message()?;
         }
 
@@ -3457,6 +3480,12 @@ async fn recv_external_msgbus_message(
         Some(rx) => rx.recv().await,
         None => std::future::pending::<Option<BusMessage>>().await,
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DrainMode {
+    All,
+    EventsOnly,
 }
 
 struct RunnerReceivers<'a> {

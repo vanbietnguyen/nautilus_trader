@@ -534,10 +534,10 @@ mod dst {
 
 #[cfg(not(madsim))]
 #[tokio::test(start_paused = true)]
-async fn test_explicit_startup_stop_returns_disconnect_failure_before_draining_commands() {
+async fn test_explicit_startup_stop_drains_events_but_not_commands_on_disconnect_failure() {
     use nautilus_common::runner::get_data_cmd_sender;
 
-    use crate::dispatch_fixtures::stub_data_command;
+    use crate::dispatch_fixtures::{stub_data_command, stub_data_event};
 
     let config = LiveNodeConfig {
         timeout_connection: Duration::ZERO,
@@ -565,6 +565,14 @@ async fn test_explicit_startup_stop_returns_disconnect_failure_before_draining_c
         None,
     );
 
+    let events = Rc::new(Cell::new(0));
+    msgbus::register_data_endpoint(
+        MessagingSwitchboard::data_engine_process_data(),
+        TypedIntoHandler::from({
+            let events = Rc::clone(&events);
+            move |_| events.set(events.get() + 1)
+        }),
+    );
     let commands = Rc::new(Cell::new(0));
     msgbus::register_data_command_endpoint(
         MessagingSwitchboard::data_engine_execute(),
@@ -579,6 +587,7 @@ async fn test_explicit_startup_stop_returns_disconnect_failure_before_draining_c
     assert!(futures_util::poll!(run.as_mut()).is_pending());
     assert!(state.disconnect_attempted.load(Ordering::Relaxed));
     assert_eq!(handle.state(), NodeState::ShuttingDown);
+    get_data_event_sender().send(stub_data_event()).unwrap();
     get_data_cmd_sender().execute(stub_data_command());
 
     let error = run.await.unwrap_err();
@@ -587,6 +596,7 @@ async fn test_explicit_startup_stop_returns_disconnect_failure_before_draining_c
         "disconnect timeout while disconnecting clients; failed while awaiting engine disconnection: disconnect readiness timeout while waiting for engine disconnections"
     );
     assert_eq!(handle.state(), NodeState::Stopped);
+    assert_eq!(events.get(), 1);
     assert_eq!(commands.get(), 0);
 }
 
