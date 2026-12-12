@@ -92,6 +92,16 @@ pub(super) struct LiveHold {
     replay_end: Option<UnixNanos>,
 }
 
+/// Held records waiting for their turn on a queued runner. Arrivals during replay join
+/// the end, after the certified seam, until we hand the builders to live subscribers.
+#[derive(Debug)]
+pub(super) struct Releasing {
+    tail: TradesResponse,
+    records: Vec<Held>,
+    next: usize,
+    sub_correlation_id: Option<UUID4>,
+}
+
 /// A trade's `ts_event`, price and size, as the seam's reports compare them.
 type Fill = (UnixNanos, Price, Quantity);
 
@@ -183,11 +193,20 @@ impl DataEngine {
             );
         }
 
-        if let Some(hold) = self.live_holds.get(instrument_id) {
+        if let Some(request) = self
+            .live_holds
+            .get(instrument_id)
+            .map(|hold| hold.request_id)
+            .or_else(|| {
+                self.releasing
+                    .get(instrument_id)
+                    .map(|batch| batch.tail.correlation_id)
+            })
+        {
             anyhow::bail!(
                 "{HOLD_LIVE_REFUSED}: the live data of {instrument_id} is held already, for the \
                  request {}",
-                hold.request_id,
+                request,
             );
         }
 
@@ -234,7 +253,7 @@ impl DataEngine {
     /// Holds `data` when it is a live trade or quote of an instrument held by a `hold_live`
     /// request: before the cache and before any topic. Returns whether it was held.
     pub(super) fn hold_live_data(&mut self, data: &DataRef<'_>) -> bool {
-        if self.live_holds.is_empty() {
+        if self.live_holds.is_empty() && self.releasing.is_empty() {
             return false;
         }
 
@@ -244,6 +263,10 @@ impl DataEngine {
             _ => return false,
         };
 
+        if let Some(batch) = self.releasing.get_mut(&instrument_id) {
+            batch.records.push(held);
+            return true;
+        }
         let Some(hold) = self.live_holds.get_mut(&instrument_id) else {
             return false;
         };
@@ -262,6 +285,9 @@ impl DataEngine {
     /// still waiting for its first live record are not sent and end its answer with a failure
     /// (see `DataEngine::end_gated_client_legs`).
     pub(super) fn drop_live_hold(&mut self, request_id: UUID4) {
+        self.merging.remove(&request_id);
+        self.releasing
+            .retain(|_, batch| batch.tail.correlation_id != request_id);
         if let Some(hold) = self.take_live_hold(request_id) {
             log::warn!(
                 "Dropped the live data of {} held for the request {request_id}: {}",
@@ -351,9 +377,9 @@ impl DataEngine {
         request_id: UUID4,
         failure: Option<String>,
         mut closing: Option<&mut ClosingPart<'_>>,
-    ) -> (Option<String>, Option<TradesResponse>) {
+    ) -> Option<(Option<String>, Option<TradesResponse>)> {
         let Some(mut hold) = self.take_live_hold(request_id) else {
-            return (failure, None);
+            return Some((failure, None));
         };
         let held_back = std::mem::take(&mut hold.held_back);
 
@@ -364,7 +390,7 @@ impl DataEngine {
                 hold.instrument_id,
                 hold.counts(),
             );
-            return (failure, None);
+            return Some((failure, None));
         }
 
         let answer = closing.as_ref().map(|closing| closing.resp);
@@ -374,7 +400,7 @@ impl DataEngine {
             Err(reason) => {
                 log::warn!("{reason}");
                 self.release_held_back(&hold, closing, held_back);
-                return (Some(reason), None);
+                return Some((Some(reason), None));
             }
         }
 
@@ -410,6 +436,7 @@ impl DataEngine {
         };
         self.release_held_back(&hold, closing.as_deref_mut(), released);
 
+        let sub_correlation_id = closing.as_ref().and_then(|part| part.sub_correlation_id);
         if let Some(closing) = closing
             && !closing.pending.is_empty()
         {
@@ -426,14 +453,68 @@ impl DataEngine {
             .zip(kept)
             .filter_map(|(held, kept)| kept.then_some(held))
             .collect();
-        self.feed_live_tail(&tail, &records);
+        let batch = Releasing {
+            tail,
+            records,
+            next: 0,
+            sub_correlation_id,
+        };
+        self.pump_tail(hold.instrument_id, batch)
+            .map(|tail| (None, Some(tail)))
+    }
+
+    fn pump_tail(
+        &mut self,
+        instrument: InstrumentId,
+        mut batch: Releasing,
+    ) -> Option<TradesResponse> {
+        let request_id = batch.tail.correlation_id;
+        let end = batch
+            .records
+            .len()
+            .min(batch.next.saturating_add(self.replay_budget()));
+        self.feed_live_tail(&batch.tail, &batch.records[batch.next..end]);
+        if end < batch.records.len() {
+            batch.next = end;
+            self.releasing.insert(instrument, batch);
+            nautilus_common::actor::queue_fixed_delivery(
+                (self.registered.clone(), instrument, request_id),
+                |(weak, instrument, id)| {
+                    if let Some(engine) = weak.upgrade() {
+                        let Ok(mut engine) = engine.try_borrow_mut() else {
+                            return false;
+                        };
+                        if engine
+                            .releasing
+                            .get(instrument)
+                            .is_some_and(|batch| batch.tail.correlation_id == *id)
+                            && let Some(batch) = engine.releasing.remove(instrument)
+                        {
+                            let sub_correlation_id = batch.sub_correlation_id;
+                            if let Some(tail) = engine.pump_tail(*instrument, batch) {
+                                engine.complete_interleaved(
+                                    *id,
+                                    None,
+                                    Some(ClosingPart {
+                                        resp: &tail,
+                                        pending: Vec::new(),
+                                        sub_correlation_id,
+                                    }),
+                                );
+                            }
+                        }
+                    }
+                    true
+                },
+            );
+            return None;
+        }
 
         let now = self.clock.borrow().timestamp_ns();
         if let Some(state) = self.request_bar_aggregations.get_mut(&request_id) {
             state.end = Some(now);
         }
-
-        (None, Some(tail))
+        Some(batch.tail)
     }
 
     // Each run of held trades is cached and answered as an interleaved part, each run of held

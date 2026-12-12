@@ -1054,7 +1054,10 @@ impl DataEngine {
         mut closing: Option<ClosingPart<'_>>,
     ) {
         // A `hold_live` request's answer delivers its live tail first (see `live_tail`)
-        let (failure, tail) = self.deliver_live_tail(request_id, failure, closing.as_mut());
+        let Some((failure, tail)) = self.deliver_live_tail(request_id, failure, closing.as_mut())
+        else {
+            return;
+        };
         let closing = match &tail {
             Some(resp) => Some(ClosingPart {
                 resp,
@@ -1064,7 +1067,17 @@ impl DataEngine {
             None => closing,
         };
 
+        self.complete_interleaved(request_id, failure, closing);
+    }
+
+    pub(super) fn complete_interleaved(
+        &mut self,
+        request_id: UUID4,
+        failure: Option<String>,
+        closing: Option<ClosingPart<'_>>,
+    ) {
         let succeeded = failure.is_none();
+
         if succeeded {
             self.end_replay_coverage(request_id);
         }

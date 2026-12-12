@@ -162,7 +162,7 @@ impl Clock for LiveStandIn {
 /// one instrument, and savers on that instrument's trades and quotes topics and on the bars
 /// topic of [`Rig::minute`].
 struct Rig {
-    engine: DataEngine,
+    engine: Rc<RefCell<DataEngine>>,
     clock: Rc<RefCell<LiveStandIn>>,
     cache: Rc<RefCell<Cache>>,
     instrument_id: InstrumentId,
@@ -219,6 +219,8 @@ impl Rig {
         let (handler, bars) = get_typed_message_saving_handler::<Bar>(None);
         msgbus::subscribe_bars(switchboard::get_bars_topic(minute).into(), handler, None);
 
+        let engine = Rc::new(RefCell::new(engine));
+        DataEngine::register_msgbus_handlers(&engine);
         Self {
             engine,
             clock,
@@ -260,6 +262,7 @@ impl Rig {
         msgbus::register_response_handler(&request_id, handler);
         let _ = self
             .engine
+            .borrow_mut()
             .execute_request(RequestCommand::Trades(RequestTrades::new(
                 self.instrument_id,
                 Some(UnixNanos::from(OPEN + 240 * SECOND).to_datetime_utc()),
@@ -276,6 +279,7 @@ impl Rig {
     /// Subscribes the request's minute bars, as a member does after its last request.
     fn subscribe_minute_bars(&mut self) {
         self.engine
+            .borrow_mut()
             .execute(DataCommand::Subscribe(SubscribeCommand::Bars(
                 SubscribeBars::new(
                     self.minute,
@@ -291,12 +295,12 @@ impl Rig {
 
     fn live_trade(&mut self, trade_id: &str, second: u64) {
         let trade = make_trade(self.instrument_id, "100.00", 10, trade_id, at(second));
-        self.engine.process_data(Data::Trade(trade));
+        self.engine.borrow_mut().process_data(Data::Trade(trade));
     }
 
     fn live_quote(&mut self, second: u64) {
         let quote = make_quote(self.instrument_id, "99.99", "100.01", at(second));
-        self.engine.process_data(Data::Quote(quote));
+        self.engine.borrow_mut().process_data(Data::Quote(quote));
     }
 
     /// Answers `request_id` with `history`'s trades (named by their seconds after `OPEN`), its
@@ -329,20 +333,22 @@ impl Rig {
             .iter()
             .map(|(id, second)| make_trade(self.instrument_id, "100.00", 10, id, at(*second)))
             .collect();
-        self.engine.response_envelope(DataResponseEnvelope::new(
-            DataResponse::Trades(TradesResponse::new(
-                request_id,
-                self.client_id,
-                self.instrument_id,
-                trades,
-                Some(UnixNanos::from(OPEN + 240 * SECOND)),
-                Some(UnixNanos::from(end)),
-                UnixNanos::from(at(now)),
-                Some(params_from_json(params)),
-            )),
-            true,
-            None,
-        ));
+        self.engine
+            .borrow_mut()
+            .response_envelope(DataResponseEnvelope::new(
+                DataResponse::Trades(TradesResponse::new(
+                    request_id,
+                    self.client_id,
+                    self.instrument_id,
+                    trades,
+                    Some(UnixNanos::from(OPEN + 240 * SECOND)),
+                    Some(UnixNanos::from(end)),
+                    UnixNanos::from(at(now)),
+                    Some(params_from_json(params)),
+                )),
+                true,
+                None,
+            ));
     }
 
     /// Moves the engine clock to `second` after `OPEN`, firing its timers.
@@ -510,6 +516,9 @@ impl TailObserver {
         if let Some(DataResponse::Trades(response)) = part.response() {
             seen.extend(response.data.iter().map(|tick| tick.trade_id.to_string()));
         }
+        if matches!(part.response(), Some(DataResponse::Quotes(_))) {
+            seen.push("quote".to_owned());
+        }
         if part.completed() {
             seen.push("terminal".to_string());
         }
@@ -523,7 +532,10 @@ impl TailObserver {
 /// A runner can poll the next trade between callback batches. The bar builder has taken over
 /// before that trade arrives and the actor sees it after the terminal, even with a drain budget of one.
 #[rstest]
+#[case::one_turn(0)]
+#[case::pressure(32_769)]
 fn test_queued_tail_precedes_the_first_live_trade(
+    #[case] pairs: usize,
     stub_msgbus: Rc<RefCell<MessageBus>>,
     client_id: ClientId,
 ) {
@@ -558,15 +570,40 @@ fn test_queued_tail_precedes_the_first_live_trade(
         None,
     );
     rig.live_trade("overlap", 289);
+    // More alternating runs than the dispatcher has slots. These must yield between
+    // batches, including while an arriving trade still belongs to the hold.
+    for _ in 0..pairs {
+        rig.live_quote(340);
+        rig.live_trade("held", 340);
+    }
     rig.live_trade("tail", 350);
     rig.answer(request, &[("history", 290)], Some(290), None, 400);
     assert!(seen.borrow().is_empty());
     assert!(actor::drain_callbacks(1).unwrap());
     assert_eq!(&*seen.borrow(), &["history"]);
+    if pairs != 0 {
+        rig.live_trade("during", 355);
+        assert!(rig.trades.get_messages().is_empty());
+        while actor::drain_callbacks(128).unwrap() {}
+        let mut seen = seen.borrow_mut();
+        assert_eq!(seen.len(), 2 * pairs + 4);
+        assert!(
+            seen[1..1 + 2 * pairs]
+                .chunks_exact(2)
+                .all(|pair| pair == ["quote", "held"])
+        );
+        assert_eq!(&seen[1 + 2 * pairs..], &["tail", "during", "terminal"]);
+        seen.clear();
+    }
     rig.live_trade("live", 405);
     rig.advance_to(420);
     while actor::drain_callbacks(1).unwrap() {}
-    assert_eq!(&*seen.borrow(), &["history", "tail", "terminal", "live"]);
+    if pairs == 0 {
+        assert_eq!(&*seen.borrow(), &["history", "tail", "terminal", "live"]);
+    } else {
+        assert_eq!(&*seen.borrow(), &["live"]);
+    }
+    assert!(actor::callback_failure().is_none());
     assert_eq!(rig.bars.get_messages().len(), 1);
     assert_eq!(rig.bars.get_messages()[0].volume, Quantity::from(10));
     deregister_actor(&id);
@@ -729,7 +766,7 @@ fn test_failed_request_drops_its_hold(stub_msgbus: Rc<RefCell<MessageBus>>, clie
     let (request_id, saver) = rig.request(&json!({ "hold_live": true }));
 
     rig.live_trade("t0", 301);
-    rig.engine.request_failed(DataRequestFailed {
+    rig.engine.borrow_mut().request_failed(DataRequestFailed {
         request_id,
         reason: "source interrupted".to_owned(),
         response: None,
@@ -766,19 +803,21 @@ fn test_hold_live_request_refused_before_dispatch(
         "second" => {
             let _ = rig.request(&json!({ "hold_live": true }));
         }
-        "subscribed" => rig
-            .engine
-            .execute(DataCommand::Subscribe(SubscribeCommand::Trades(
-                SubscribeTrades::new(
-                    rig.instrument_id,
-                    Some(client_id),
-                    Some(rig.instrument_id.venue),
-                    UUID4::new(),
-                    UnixNanos::default(),
-                    None,
-                    None,
-                ),
-            ))),
+        "subscribed" => {
+            rig.engine
+                .borrow_mut()
+                .execute(DataCommand::Subscribe(SubscribeCommand::Trades(
+                    SubscribeTrades::new(
+                        rig.instrument_id,
+                        Some(client_id),
+                        Some(rig.instrument_id.venue),
+                        UUID4::new(),
+                        UnixNanos::default(),
+                        None,
+                        None,
+                    ),
+                )))
+        }
         "not_interleaved" => extra["interleave"] = json!(false),
         "not_a_boolean" => extra["hold_live"] = json!("yes"),
         "malformed_close" => extra["hold_live_close"] = json!("17:00"),

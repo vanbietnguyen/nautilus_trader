@@ -309,7 +309,7 @@ pub(super) fn rebuild_pipeline_response(
 /// ([`PARAMS_LAST_TRADE_EXCHANGE_TS`]): a leg's own param when that trade is the last of a leg
 /// carrying it, otherwise the trade's `ts_event` (a catalog stamps it with the exchange time).
 /// An answer none of whose trades legs carries either key (a catalog's alone) keeps its params.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(super) struct TradesRealEnd {
     end: Option<UnixNanos>,
     available_end: Option<u64>,
@@ -399,6 +399,17 @@ impl TradesRealEnd {
 /// is extended through its last stamp.
 const MERGED_PART_ROWS: usize = 10_000;
 
+/// Open merge state across callback drains. A yield never flushes an incomplete timestamp
+/// group or forgets which quote was in force at an unsided trade.
+#[derive(Debug)]
+pub(super) struct QuoteRuns {
+    replay: DataIterator,
+    mode: QuotesAt,
+    quotes: OpenRun<QuoteTick>,
+    trades: OpenRun<TradeTick>,
+    held: Vec<HeldQuote>,
+}
+
 /// Sends the rows of `quote_sources` and `trade_sources` in one time order through `send` as
 /// typed parts, and returns the last run of trades, possibly empty, which completes the answer.
 ///
@@ -422,25 +433,58 @@ const MERGED_PART_ROWS: usize = 10_000;
 ///
 /// Returns an error if a source cannot be admitted or the replay iterator fails; the parts sent
 /// before it stay sent.
-pub(super) fn quote_and_trade_runs(
+#[cfg(test)]
+fn quote_and_trade_runs(
     quotes: &QuotesResponse,
     trades: &TradesResponse,
     quote_sources: Vec<Box<dyn ReplaySource>>,
     trade_sources: Vec<Box<dyn ReplaySource>>,
     quotes_at: QuotesAt,
-    send: impl FnMut(DataResponse),
+    mut send: impl FnMut(DataResponse),
 ) -> anyhow::Result<TradesResponse> {
-    let mut replay = DataIterator::new();
-    let quote_sources = quote_sources.into_iter().map(|source| ("quotes", source));
-    let trade_sources = trade_sources.into_iter().map(|source| ("trades", source));
+    let mut runs = QuoteRuns::new(quote_sources, trade_sources, quotes_at)?;
+    loop {
+        // Exercise suspension in every merge fixture, including inside a timestamp.
+        if let Some(last) = runs.pump(quotes, trades, 2, &mut send)? {
+            return Ok(last);
+        }
+    }
+}
 
-    for (slot, (feed, source)) in quote_sources.chain(trade_sources).enumerate() {
-        replay.add_source(&format!("{feed}-{slot}"), source, true)?;
+impl QuoteRuns {
+    pub(super) fn new(
+        quote_sources: Vec<Box<dyn ReplaySource>>,
+        trade_sources: Vec<Box<dyn ReplaySource>>,
+        mode: QuotesAt,
+    ) -> anyhow::Result<Self> {
+        let mut replay = DataIterator::new();
+        let quote_sources = quote_sources.into_iter().map(|source| ("quotes", source));
+        let trade_sources = trade_sources.into_iter().map(|source| ("trades", source));
+
+        for (slot, (feed, source)) in quote_sources.chain(trade_sources).enumerate() {
+            replay.add_source(&format!("{feed}-{slot}"), source, true)?;
+        }
+
+        Ok(Self {
+            replay,
+            mode,
+            quotes: OpenRun::new(|quote| quote.instrument_id),
+            trades: OpenRun::new(|trade| trade.instrument_id),
+            held: Vec::new(),
+        })
     }
 
-    match quotes_at {
-        QuotesAt::Every => cut_quote_and_trade_runs(&mut replay, quotes, trades, send),
-        QuotesAt::UnsidedTrades => cut_unsided_trade_runs(&mut replay, quotes, trades, send),
+    pub(super) fn pump(
+        &mut self,
+        quotes: &QuotesResponse,
+        trades: &TradesResponse,
+        budget: usize,
+        send: impl FnMut(DataResponse),
+    ) -> anyhow::Result<Option<TradesResponse>> {
+        match self.mode {
+            QuotesAt::Every => cut_quote_and_trade_runs(self, quotes, trades, budget, send),
+            QuotesAt::UnsidedTrades => cut_unsided_trade_runs(self, quotes, trades, budget, send),
+        }
     }
 }
 
@@ -586,15 +630,23 @@ fn window_rows(
 
 // Takes `replay`'s rows in order, sending each run as it is cut (see `quote_and_trade_runs`)
 fn cut_quote_and_trade_runs(
-    replay: &mut DataIterator,
+    runs: &mut QuoteRuns,
     quotes: &QuotesResponse,
     trades: &TradesResponse,
+    mut budget: usize,
     mut send: impl FnMut(DataResponse),
-) -> anyhow::Result<TradesResponse> {
-    let mut quote_run = OpenRun::new(|quote: &QuoteTick| quote.instrument_id);
-    let mut trade_run = OpenRun::new(|trade: &TradeTick| trade.instrument_id);
-
+) -> anyhow::Result<Option<TradesResponse>> {
+    let QuoteRuns {
+        replay,
+        quotes: quote_run,
+        trades: trade_run,
+        ..
+    } = runs;
     loop {
+        if budget == 0 {
+            return Ok(None);
+        }
+        budget -= 1;
         match replay.next()? {
             ReplayPoll::Ready(Data::Quote(quote)) => {
                 if !trade_run.is_empty() {
@@ -628,7 +680,7 @@ fn cut_quote_and_trade_runs(
         send(DataResponse::Quotes(quotes_part(quotes, quote_run.take())));
     }
 
-    Ok(trades_part(trades, trade_run.take()))
+    Ok(Some(trades_part(trades, trade_run.take())))
 }
 
 /// Cuts the runs of a merged answer that keeps only the quotes its trades without an aggressor
@@ -648,15 +700,23 @@ fn cut_quote_and_trade_runs(
 /// or at 10,000 rows as above. Besides the open run it holds one quote and its place per
 /// instrument.
 fn cut_unsided_trade_runs(
-    replay: &mut DataIterator,
+    runs: &mut QuoteRuns,
     quotes: &QuotesResponse,
     trades: &TradesResponse,
+    mut budget: usize,
     mut send: impl FnMut(DataResponse),
-) -> anyhow::Result<TradesResponse> {
-    let mut held: Vec<HeldQuote> = Vec::new();
-    let mut trade_run = OpenRun::new(|trade: &TradeTick| trade.instrument_id);
-
+) -> anyhow::Result<Option<TradesResponse>> {
+    let QuoteRuns {
+        replay,
+        held,
+        trades: trade_run,
+        ..
+    } = runs;
     loop {
+        if budget == 0 {
+            return Ok(None);
+        }
+        budget -= 1;
         match replay.next()? {
             ReplayPoll::Ready(Data::Quote(quote)) => {
                 let quote = HeldQuote {
@@ -680,14 +740,14 @@ fn cut_unsided_trade_runs(
                         .position(|held| held.instrument_id() == trade.instrument_id)
                 {
                     let kept = held.swap_remove(index);
-                    send_trades_before(&mut trade_run, kept.at, &mut held, trades, &mut send);
+                    send_trades_before(trade_run, kept.at, held, trades, &mut send);
                     send(DataResponse::Quotes(quotes_part(quotes, vec![kept.quote])));
                 }
 
                 if let Some(run) = trade_run.push(trade) {
                     send(DataResponse::Trades(trades_part(trades, run)));
                     // The held quotes sat in the run sent, so before the trade that opens the next
-                    for held in &mut held {
+                    for held in held.iter_mut() {
                         held.at = 0;
                     }
                 }
@@ -704,19 +764,22 @@ fn cut_unsided_trade_runs(
 
     // Each instrument's last quote, unless sent above, so its reader ends holding it
     while let Some(at) = held.iter().map(|held| held.at).min() {
-        let (mut last, rest): (Vec<_>, Vec<_>) = held.into_iter().partition(|held| held.at == at);
-        held = rest;
-        send_trades_before(&mut trade_run, at, &mut held, trades, &mut send);
+        let (mut last, rest): (Vec<_>, Vec<_>) = std::mem::take(held)
+            .into_iter()
+            .partition(|held| held.at == at);
+        *held = rest;
+        send_trades_before(trade_run, at, held, trades, &mut send);
         last.sort_by_key(|held| (held.quote.ts_init, held.quote.instrument_id));
         let last = last.into_iter().map(|held| held.quote).collect();
         send(DataResponse::Quotes(quotes_part(quotes, last)));
     }
 
-    Ok(trades_part(trades, trade_run.take()))
+    Ok(Some(trades_part(trades, trade_run.take())))
 }
 
 /// A quote of a merged answer that keeps only the quotes its unsided trades read, held until it
 /// is sent or replaced: the latest of its instrument not yet sent.
+#[derive(Debug)]
 struct HeldQuote {
     quote: QuoteTick,
     /// Its place in the open run of trades: the count of the run's trades before it.
@@ -750,6 +813,7 @@ fn send_trades_before(
 
 /// The open run of one type of a merged answer: its rows, of which those from `group` on are the
 /// rows of its last stamp.
+#[derive(Debug)]
 struct OpenRun<T> {
     rows: Vec<T>,
     group: usize,

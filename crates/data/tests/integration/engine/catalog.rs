@@ -5004,6 +5004,61 @@ mod quotes_sessions {
         }
     }
 
+    /// More alternating parts than fit in one callback queue. Check the real registered
+    /// engine yields, retains both sessions across turns and issues one terminal at the end.
+    #[rstest]
+    fn test_queued_merged_catalog_yields_while_reading(
+        audusd_sim: CurrencyPair,
+        stub_msgbus: Rc<RefCell<MessageBus>>,
+        client_id: ClientId,
+        venue: Venue,
+    ) {
+        use nautilus_common::actor;
+
+        let _ = stub_msgbus;
+        let instrument_id = audusd_sim.id;
+        let rows = 32_769;
+        let fixture = Fixture::new(
+            vec![audusd_sim],
+            client_id,
+            venue,
+            feed(every(T0, 2, rows)),
+            feed(every(T0 + 1, 2, rows)),
+        );
+        let engine = Rc::new(RefCell::new(fixture.engine));
+        DataEngine::register_msgbus_handlers(&engine);
+        let _scope = actor::QueuedCallbackScope::enter();
+        let at = |ns: u64| Some(UnixNanos::from(ns).to_datetime_utc());
+        let id = UUID4::new();
+        let tapped = tap(id, &fixture.counts);
+        let request = RequestTrades::new(
+            instrument_id,
+            at(WINDOW.0),
+            at(WINDOW.1),
+            None,
+            Some(client_id),
+            id,
+            UnixNanos::default(),
+            Some(params_from_json(json!({"quotes":true}))),
+        );
+        engine
+            .borrow_mut()
+            .execute_request(RequestCommand::Trades(request))
+            .unwrap();
+        assert_eq!(fixture.counts.dropped(), 0);
+        assert!(actor::drain_callbacks(1).unwrap());
+        while actor::drain_callbacks(1).unwrap() {}
+        let tapped = tapped.borrow();
+        assert_eq!(tapped.sent.len(), 2 * rows as usize + 1);
+        for (row, pair) in tapped.sent.chunks_exact(2).enumerate() {
+            let stamp = T0 + 2 * row as u64;
+            assert_eq!(pair, [quotes_of(&[stamp]), trades_of(&[stamp + 1])]);
+        }
+        assert_eq!(tapped.sent.last(), Some(&Sent::End(None)));
+        assert_eq!(fixture.counts.dropped(), 2);
+        assert_eq!(engine.borrow().request_pipeline_count(), 0);
+    }
+
     /// Two hundred thousand quotes and as many trades, one after the other: the requester gets
     /// each row as its own part, in the generated order, under one identity, and one terminal.
     /// The rows read from the catalog and not yet delivered, on the engine's side (not the
