@@ -3779,7 +3779,9 @@ mod tests {
             None,
         );
         // Two closes can share both timestamps. Each seals only its own records.
-        publish_bar(topic, &bar);
+        let forming = crate::msgbus::switchboard::get_bars_forming_topic(bar.bar_type);
+        publish_range_close(topic, &bar);
+        publish_bar(forming, &bar);
         publish_bar(topic, &bar);
         assert!(sent.borrow().is_empty());
         while drain_callbacks(1).unwrap() {}
@@ -3788,7 +3790,13 @@ mod tests {
             sent.iter()
                 .map(|entry| entry.topic.as_str())
                 .collect::<Vec<_>>(),
-            ["drawable", topic.as_str(), "drawable", topic.as_str()]
+            [
+                "drawable",
+                topic.as_str(),
+                forming.as_str(),
+                "drawable",
+                topic.as_str()
+            ]
         );
         reset_message_bus();
     }

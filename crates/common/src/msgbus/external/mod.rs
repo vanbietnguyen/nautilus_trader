@@ -51,9 +51,9 @@ use super::{
     get_message_bus,
     mstr::{MStr, Topic},
     switchboard::{
-        get_bars_topic, get_book_deltas_topic, get_book_depth_topic, get_funding_rate_topic,
-        get_index_price_topic, get_instrument_topic, get_mark_price_topic, get_option_greeks_topic,
-        get_quotes_topic, get_trades_topic,
+        get_bars_forming_topic, get_bars_topic, get_book_deltas_topic, get_book_depth_topic,
+        get_funding_rate_topic, get_index_price_topic, get_instrument_topic, get_mark_price_topic,
+        get_option_greeks_topic, get_quotes_topic, get_trades_topic,
     },
 };
 use crate::{
@@ -192,12 +192,13 @@ where
     // A completed Bar seals its drawables on the wire. Admit that seal after the queued
     // subscribers of this exact publication, before the next bar even at equal timestamps.
     // Preserve the destination and encoding, and number it only when it is sent. Forming
-    // snapshots use a different topic and continue straight to Pub/Sub.
+    // snapshots queue too, so a new open cannot overtake the previous close here.
     if payload_type == BusPayloadType::Bar
         && crate::actor::callbacks_queued()
         && let Some(bar) = (message as &dyn Any).downcast_ref::<Bar>()
-        && topic == get_bars_topic(bar.bar_type)
-        && crate::actor::PublicationScope::has_queued_recipients()
+        && (topic == get_bars_forming_topic(bar.bar_type)
+            || (topic == get_bars_topic(bar.bar_type)
+                && crate::actor::PublicationScope::has_queued_recipients()))
     {
         crate::actor::queue_fixed_delivery(
             (

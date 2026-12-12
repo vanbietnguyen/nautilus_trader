@@ -103,7 +103,8 @@ impl PublicationScope {
     }
 
     /// An unsubscribed historical bar already follows its drawables. Only defer the
-    /// external copy when this publication (or a nested one) actually queued work.
+    /// external copy if work is queued at this ordinal (shared by a range close and its
+    /// breaking trade) or a nested publication's later ordinal.
     pub(crate) fn has_queued_recipients() -> bool {
         DISPATCH.with_borrow(|state| {
             matches!(
