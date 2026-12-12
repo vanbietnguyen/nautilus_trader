@@ -2122,3 +2122,81 @@ fn test_self_referencing_composite_subscription_after_stop(
 
     assert_eq!(clock.borrow().timer_count(), 1);
 }
+
+#[derive(Debug)]
+struct RangeObserver {
+    core: nautilus_common::actor::DataActorCore,
+    seen: Rc<RefCell<Vec<String>>>,
+}
+
+nautilus_common::nautilus_actor!(RangeObserver);
+impl nautilus_common::actor::DataActor for RangeObserver {}
+
+#[rstest]
+#[case::exclusive("RANGE", ["t1", "t2", "bar", "t3"])]
+#[case::inclusive("RANGE_INCLUSIVE", ["t1", "t2", "t3", "bar"])]
+fn test_queued_range_close_orders_the_breaking_trade(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+    #[case] aggregation: &str,
+    #[case] expected: [&str; 4],
+) {
+    use nautilus_common::{
+        actor::{
+            self, DataActor, DataActorConfig, DataActorCore,
+            data_actor::deliver,
+            registry::{deregister_actor, register_actor},
+        },
+        component::Component,
+    };
+
+    let _ = stub_msgbus;
+    let instrument = audusd_sim.id;
+    let (mut engine, cache) =
+        bar_test_engine(audusd_sim, client_id, venue, DataEngineConfig::default());
+    let bar_type = BarType::from(format!("{instrument}-10-{aggregation}-LAST-INTERNAL").as_str());
+    subscribe_bars(&mut engine, bar_type, client_id, venue);
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let mut observer = RangeObserver {
+        core: DataActorCore::new(DataActorConfig::default()),
+        seen: Rc::clone(&seen),
+    };
+    observer
+        .register(TraderId::test_default(), clock(), cache)
+        .unwrap();
+    observer.start().unwrap();
+    let id = observer.actor_id().inner();
+    register_actor(observer);
+    let _scope = actor::QueuedCallbackScope::enter();
+    msgbus::subscribe_trades(
+        switchboard::get_trades_topic(instrument).into(),
+        TypedHandler::from(move |trade: &TradeTick| {
+            assert!(deliver(id, trade, |actor: &mut RangeObserver, tick| {
+                actor.seen.borrow_mut().push(tick.trade_id.to_string());
+            }));
+        }),
+        None,
+    );
+    msgbus::subscribe_bars(
+        switchboard::get_bars_topic(bar_type).into(),
+        TypedHandler::from(move |bar: &Bar| {
+            assert!(deliver(id, bar, |actor: &mut RangeObserver, _| {
+                actor.seen.borrow_mut().push("bar".to_string());
+            }));
+        }),
+        None,
+    );
+    for (price, ts, trade) in [
+        ("0.65000", 1000, "t1"),
+        ("0.65009", 2000, "t2"),
+        ("0.65011", 3000, "t3"),
+    ] {
+        engine.process_data(Data::Trade(audusd_trade(instrument, price, ts, trade)));
+    }
+    assert!(seen.borrow().is_empty());
+    while actor::drain_callbacks(1).unwrap() {}
+    assert_eq!(&*seen.borrow(), &expected);
+    deregister_actor(&id);
+}

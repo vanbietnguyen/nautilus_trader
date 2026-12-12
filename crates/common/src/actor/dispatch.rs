@@ -92,9 +92,24 @@ pub(crate) struct PublicationScope {
 
 impl PublicationScope {
     pub(crate) fn enter() -> Self {
+        Self::begin(false)
+    }
+
+    // A non-inclusive range close belongs immediately before the triggering tick. Share
+    // its ordinal so the aggregator priority also orders queued recipients. A timer close
+    // has no enclosing publication and takes its own ordinal as usual.
+    pub(crate) fn range_close() -> Self {
+        Self::begin(true)
+    }
+
+    fn begin(range_close: bool) -> Self {
         let previous = DISPATCH.try_with(|state| {
             let mut state = state.borrow_mut();
-            let ordinal = state.sequence();
+            let ordinal = if range_close && state.publication.is_some() {
+                state.publication
+            } else {
+                state.sequence()
+            };
             state.depth += 1;
             let previous_chain = state.current.clone();
 

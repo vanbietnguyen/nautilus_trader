@@ -533,7 +533,13 @@ pub(super) fn process_engine_bar(
 
     if publish {
         let topic = switchboard::get_bars_topic(bar.bar_type);
-        msgbus::publish_bar(topic, &bar);
+        if bar.bar_type.is_internally_aggregated()
+            && bar.bar_type.spec().aggregation == nautilus_model::enums::BarAggregation::Range
+        {
+            msgbus::publish_range_close(topic, &bar);
+        } else {
+            msgbus::publish_bar(topic, &bar);
+        }
     }
 }
 

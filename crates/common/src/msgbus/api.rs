@@ -1150,7 +1150,19 @@ pub fn publish_trade(topic: MStr<Topic>, trade: &TradeTick) {
 
 /// Publishes a bar to subscribers on a topic.
 pub fn publish_bar(topic: MStr<Topic>, bar: &Bar) {
-    publish_typed(
+    publish_bar_in_scope(topic, bar, PublicationScope::enter());
+}
+
+/// Publishes an internal non-inclusive range close before subscribers receive the breaking tick.
+/// Forming bars and inclusive closes use the ordinary publication order.
+#[doc(hidden)]
+pub fn publish_range_close(topic: MStr<Topic>, bar: &Bar) {
+    publish_bar_in_scope(topic, bar, PublicationScope::range_close());
+}
+
+fn publish_bar_in_scope(topic: MStr<Topic>, bar: &Bar, scope: PublicationScope) {
+    publish_typed_in_scope(
+        scope,
         topic,
         &BAR_HANDLERS,
         |bus, h| bus.router_bars.fill_matching_handlers(topic, h),
@@ -1374,7 +1386,17 @@ fn publish_typed<T: 'static>(
     fill_fn: impl FnOnce(&mut MessageBus, &mut SmallVec<[TypedHandler<T>; HANDLER_BUFFER_CAP]>),
     message: &T,
 ) {
-    let _publication = PublicationScope::enter();
+    publish_typed_in_scope(PublicationScope::enter(), topic, tls, fill_fn, message);
+}
+
+#[inline]
+fn publish_typed_in_scope<T: 'static>(
+    _publication: PublicationScope,
+    topic: MStr<Topic>,
+    tls: &'static LocalKey<RefCell<SmallVec<[TypedHandler<T>; HANDLER_BUFFER_CAP]>>>,
+    fill_fn: impl FnOnce(&mut MessageBus, &mut SmallVec<[TypedHandler<T>; HANDLER_BUFFER_CAP]>),
+    message: &T,
+) {
     dispatch_tap_publish(topic, message);
 
     // Take buffer (re-entrancy safe)
