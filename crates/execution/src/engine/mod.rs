@@ -2657,9 +2657,9 @@ impl ExecutionEngine {
         }
 
         if let Some(reason) = self.check_position_id_against_oms(
-            cmd.instrument_id,
-            cmd.strategy_id,
+            (cmd.instrument_id, cmd.strategy_id),
             cmd.position_id,
+            Some(&order),
             client,
         ) {
             self.deny_order(&order, &reason.to_string());
@@ -2813,9 +2813,9 @@ impl ExecutionEngine {
         }
 
         if let Some(reason) = self.check_position_id_against_oms(
-            cmd.instrument_id,
-            cmd.strategy_id,
+            (cmd.instrument_id, cmd.strategy_id),
             cmd.position_id,
+            None,
             client,
         ) {
             let reason = reason.to_string();
@@ -3849,9 +3849,9 @@ impl ExecutionEngine {
 
     fn check_position_id_against_oms(
         &self,
-        instrument_id: InstrumentId,
-        strategy_id: StrategyId,
+        (instrument_id, strategy_id): (InstrumentId, StrategyId),
         position_id: Option<PositionId>,
+        order: Option<&OrderAny>,
         client: &dyn ExecutionClient,
     ) -> Option<OrderDeniedReason> {
         let position_id = position_id?;
@@ -3878,13 +3878,13 @@ impl ExecutionEngine {
             return None;
         }
 
-        let alternative = if strategy_id.is_external() {
+        let alternative = if strategy_id.is_external() || order.is_some_and(Order::is_reduce_only) {
             let account_id = client.account_id();
             if position_id == external_netting_position_id(instrument_id, account_id)
                 && cache.position_ref(&position_id).is_some_and(|position| {
                     position.account_id == account_id
                         && position.instrument_id == instrument_id
-                        && position.strategy_id == strategy_id
+                        && position.strategy_id.is_external()
                         && cache.oms_type(&position_id) == Some(OmsType::Netting)
                 })
             {
