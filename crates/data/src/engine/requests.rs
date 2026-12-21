@@ -304,9 +304,7 @@ pub(super) fn request_bar_aggregation_from_params(
 
     let bar_types = parse_bar_types(value)?;
 
-    // A `hold_live` request needs the kept, interleaved route for its live tail even when it
-    // aggregates no bars: its held trades and quotes are delivered through that route
-    if bar_types.is_empty() && params.get_bool(HOLD_LIVE) != Some(true) {
+    if aggregates_nothing(&bar_types, params) {
         return Ok(None);
     }
 
@@ -337,6 +335,15 @@ pub(super) fn request_bar_aggregation_from_params(
         interleave,
         end: None,
     }))
+}
+
+/// Whether a request naming `bar_types` aggregates nothing. A `hold_live` request with none still
+/// takes the kept, interleaved route, which alone delivers its held trades and quotes.
+fn aggregates_nothing(bar_types: &[BarType], params: &Params) -> bool {
+    if !bar_types.is_empty() {
+        return false;
+    }
+    params.get_bool(HOLD_LIVE) != Some(true)
 }
 
 fn parse_bar_types(value: &Value) -> anyhow::Result<Vec<BarType>> {
