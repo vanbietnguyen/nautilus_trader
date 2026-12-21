@@ -500,6 +500,49 @@ fn test_overlapping_answer_delivers_the_cut_live_tail_then_goes_live(
     assert_eq!(live_bars[0].volume, Quantity::from(10));
 }
 
+/// A `hold_live` request that aggregates no bars (an empty `bar_types`) holds and delivers its
+/// live tail as one that does: the held records after the answer's last trade, in arrival
+/// order, each part marked, then live trades flow again.
+#[rstest]
+fn test_barless_hold_delivers_the_cut_live_tail_then_goes_live(
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+) {
+    let _ = stub_msgbus;
+    let mut rig = Rig::new(true, client_id);
+    let (request_id, saver) = rig.request(&json!({ "hold_live": true, "bar_types": [] }));
+
+    rig.live_quote(285);
+    rig.live_trade("t0", 289);
+    rig.live_trade("t1", 295);
+    rig.live_quote(352);
+    rig.assert_nothing_live_seen();
+
+    rig.answer(
+        request_id,
+        &[("h0", 250), ("h1", 290)],
+        Some(290),
+        None,
+        400,
+    );
+
+    assert_eq!(
+        parts(&saver),
+        ["T[h0,h1]", "T[]*", "Q[285]*", "T[t1]*", "Q[352]*", "T[]*!"],
+    );
+    assert!(failure(&saver).is_none());
+
+    rig.live_trade("t2", 405);
+
+    let live: Vec<String> = rig
+        .trades
+        .get_messages()
+        .iter()
+        .map(|trade| trade.trade_id.to_string())
+        .collect();
+    assert_eq!(live, ["t2"]);
+}
+
 #[derive(Debug)]
 struct TailObserver {
     core: DataActorCore,

@@ -28,7 +28,7 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 use serde_json::Value;
 
-use super::time_range::TIME_RANGE_GENERATOR;
+use super::{live_tail::HOLD_LIVE, time_range::TIME_RANGE_GENERATOR};
 
 pub(super) const CONTINUOUS_FUTURE_PARENT_REQUEST_ID: &str = "continuous_future_parent_request_id";
 
@@ -304,7 +304,9 @@ pub(super) fn request_bar_aggregation_from_params(
 
     let bar_types = parse_bar_types(value)?;
 
-    if bar_types.is_empty() {
+    // A `hold_live` request needs the kept, interleaved route for its live tail even when it
+    // aggregates no bars: its held trades and quotes are delivered through that route
+    if bar_types.is_empty() && params.get_bool(HOLD_LIVE) != Some(true) {
         return Ok(None);
     }
 

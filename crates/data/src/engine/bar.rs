@@ -154,8 +154,10 @@ impl DataEngine {
     /// routing order: its kind, its client, the pipeline it is a leg of, the pipelines its params
     /// nest it in, its instruments, then its bar types.
     /// Without `interleave`, or with it `false`, the request is admitted at once, unread; so is
-    /// a request that aggregates no bars (no `bar_types`, or an empty list), whatever its kind,
-    /// route or `interleave` value, which nothing else reads then.
+    /// a request that aggregates no bars (no `bar_types`, or an empty list without `hold_live`),
+    /// whatever its kind, route or `interleave` value, which nothing else reads then. A
+    /// `hold_live` request with an empty list is admitted as one that aggregates bars: its live
+    /// tail is delivered through the interleave route.
     ///
     /// # Errors
     ///
@@ -176,8 +178,9 @@ impl DataEngine {
             return Ok(());
         };
 
-        // A request that aggregates no bars is answered as without the parameter: no bars to
-        // order. A malformed `bar_types` asks for bars, so it is admitted on and refused below
+        // A request that aggregates no bars (and holds no live tail) is answered as without the
+        // parameter: nothing to order. A malformed `bar_types` asks for bars, so it is admitted
+        // on and refused below
         let aggregation = request_bar_aggregation_from_params(params);
         if matches!(aggregation, Ok(None)) {
             return Ok(());

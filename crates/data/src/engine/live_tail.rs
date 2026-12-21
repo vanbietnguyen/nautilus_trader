@@ -135,7 +135,8 @@ impl DataEngine {
     /// # Errors
     ///
     /// Returns an error if the value is not a boolean; the engine's clock is virtual (a
-    /// backtest); the request is not a trades request setting `interleave`, `bar_types` and
+    /// backtest); the request is not a trades request setting `interleave`, `bar_types` (an
+    /// empty list holds the live tail of a request that aggregates no bars) and
     /// `update_subscriptions`; `hold_live_close` is not an integer; without it (an open session)
     /// the request sets `update_catalog`, whose write-back would claim the request's window for
     /// an answer that can end after it; or its instrument is held already, or has a live trades
