@@ -812,6 +812,11 @@ fn test_book_get_orders_at_level_fifo_and_side_convention() {
     // No level at this price
     let missing = book.get_orders_at_level(Price::from("1.500"), OrderSide::Buy);
     assert!(missing.is_empty());
+
+    // By ID the side is the resting order's own, and equal orders compare by ID only
+    let size = |order_id, side| book.get_order(order_id, side).map(|order| order.size);
+    assert_eq!(size(2, OrderSide::Sell), Some(ask2.size));
+    assert_eq!(size(2, OrderSide::Buy), None);
 }
 
 #[rstest]
