@@ -154,6 +154,15 @@ impl BookLadder {
         self.levels.is_empty()
     }
 
+    /// Returns the resting order with the `order_id`, if present.
+    #[must_use]
+    pub(crate) fn get_order(&self, order_id: OrderId) -> Option<&BookOrder> {
+        self.levels
+            .get(self.cache.get(&order_id)?)?
+            .orders
+            .get(&order_id)
+    }
+
     #[must_use]
     pub(crate) fn batch_state_code(&self) -> u8 {
         self.batch_state as u8

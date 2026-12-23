@@ -32,7 +32,10 @@ use super::{
     level::BookLevel, own::OwnOrderBook,
 };
 use crate::{
-    data::{BookOrder, OrderBookDelta, OrderBookDeltas, OrderBookDepth, QuoteTick, TradeTick},
+    data::{
+        BookOrder, OrderBookDelta, OrderBookDeltas, OrderBookDepth, QuoteTick, TradeTick,
+        order::OrderId,
+    },
     enums::{BookAction, BookType, OrderSide, OrderStatus, RecordFlag},
     identifiers::InstrumentId,
     orderbook::{
@@ -566,17 +569,8 @@ impl OrderBook {
 
         let order = pre_process_order(self.book_type, applied.order, delta.flags);
         let observed_order = if applied.action == BookAction::Delete {
-            let ladder = match order.side.expect("Delete side is resolved") {
-                OrderSide::Buy => &self.bids,
-                OrderSide::Sell => &self.asks,
-            };
-
-            ladder
-                .cache
-                .get(&order.order_id)
-                .and_then(|price| ladder.levels.get(price))
-                .and_then(|level| level.orders.get(&order.order_id))
-                .copied()
+            let side = order.side.expect("Delete side is resolved");
+            self.get_order(order.order_id, side).copied()
         } else {
             Some(order)
         };
@@ -1245,6 +1239,18 @@ impl OrderBook {
         levels
             .get(&book_price)
             .map_or_else(Vec::new, BookLevel::get_orders)
+    }
+
+    /// Returns the resting order with the `order_id` on the `side` of the book, if present.
+    ///
+    /// The `side` is that of the resting order: `Buy` reads the bids, unlike
+    /// [`Self::get_orders_at_level`], whose side is that of an incoming order.
+    #[must_use]
+    pub fn get_order(&self, order_id: OrderId, side: OrderSide) -> Option<&BookOrder> {
+        match side {
+            OrderSide::Buy => self.bids.get_order(order_id),
+            OrderSide::Sell => self.asks.get_order(order_id),
+        }
     }
 
     /// Simulates fills for an order, returning list of (price, quantity) tuples.
