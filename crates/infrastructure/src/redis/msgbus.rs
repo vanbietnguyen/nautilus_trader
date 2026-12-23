@@ -362,7 +362,7 @@ pub struct RedisMessageBusBacking {
     heartbeat_handle: Option<tokio::task::JoinHandle<()>>,
     heartbeat_signal: Arc<AtomicBool>,
     sources: StreamSources,
-    config: RedisMessageBusConfig,
+    depth_pubsub: bool,
 }
 
 impl Debug for RedisMessageBusBacking {
@@ -405,7 +405,7 @@ impl RedisMessageBusBacking {
         let external_streams = config.external_streams.clone().unwrap_or_default();
         let heartbeat_interval_secs = config.heartbeat_interval_secs;
         let publish = backing.clone();
-        let routes = backing.clone();
+        let depth_pubsub = backing.depth_pubsub;
         let sources = StreamSources::new(trader_id, instance_id, &config);
 
         let (pub_tx, pub_rx) = publish_channel();
@@ -470,7 +470,7 @@ impl RedisMessageBusBacking {
             heartbeat_handle,
             heartbeat_signal,
             sources,
-            config: routes,
+            depth_pubsub,
         })
     }
 }
@@ -500,7 +500,7 @@ impl MessageBusBacking for RedisMessageBusBacking {
     /// Returns whether `topic` is published via Redis Pub/Sub whatever the types filter
     /// ([`RedisMessageBusConfig::routes_to_pubsub`]).
     fn routes_to_pubsub(&self, topic: Ustr) -> bool {
-        self.config.routes_to_pubsub(topic.as_str())
+        pubsub_channel_suffix(&topic, self.depth_pubsub).is_some()
     }
 
     /// Queues a serialized bus message for external publication.
@@ -4591,7 +4591,7 @@ mod tests {
             heartbeat_handle,
             heartbeat_signal,
             sources,
-            config: RedisMessageBusConfig::default(),
+            depth_pubsub: false,
         };
         (backing, read_tasks)
     }
@@ -4794,7 +4794,7 @@ mod tests {
                 UUID4::new(),
                 &MessageBusConfig::default(),
             ),
-            config: RedisMessageBusConfig::default(),
+            depth_pubsub: false,
         }
     }
 
