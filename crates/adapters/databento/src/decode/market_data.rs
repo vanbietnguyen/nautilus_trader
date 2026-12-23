@@ -241,6 +241,10 @@ pub struct MboDeltaBuffer {
 
 impl MboDeltaBuffer {
     /// Queues the `delta` decoded from `msg`, if any, and applies the `F_LAST` boundary of `msg`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if more than `u64::MAX` deltas are queued.
     pub fn push(
         &mut self,
         msg: &dbn::MboMsg,
@@ -266,6 +270,10 @@ impl MboDeltaBuffer {
     }
 
     /// Returns the next delta in source order, or `None` while its boundary is unresolved.
+    ///
+    /// # Panics
+    ///
+    /// Panics if more than `u64::MAX` deltas are taken.
     pub fn pop_ready(&mut self) -> Option<OrderBookDelta> {
         if !self.queue.front().is_some_and(|queued| queued.ready) {
             return None;
