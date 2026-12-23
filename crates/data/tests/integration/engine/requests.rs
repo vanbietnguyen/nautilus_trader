@@ -690,6 +690,103 @@ fn test_update_subscriptions_request_aggregator_can_be_started_live_after_respon
 }
 
 #[rstest]
+#[case::disabled(None, 0)]
+#[case::enabled(Some(100), 1)]
+fn test_subscription_publishes_the_open_bar_it_takes_over_once(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+    #[case] forming_bar_interval_ms: Option<u64>,
+    #[case] published: usize,
+) {
+    let _ = stub_msgbus;
+    let instrument_id = audusd_sim.id;
+    let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+    let cache: Rc<RefCell<Cache>> = Rc::new(RefCell::new(Cache::default()));
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
+        .unwrap();
+    let config = DataEngineConfig::builder()
+        .maybe_forming_bar_interval_ms(forming_bar_interval_ms)
+        .build();
+    let mut data_engine = DataEngine::new(clock, Rc::clone(&cache), Some(config));
+    let recorder: Rc<RefCell<Vec<DataCommand>>> = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        Rc::new(RefCell::new(VirtualClock::new())),
+        cache,
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut data_engine,
+    );
+
+    let bar_type = BarType::from(format!("{instrument_id}-5000-VOLUME-LAST-INTERNAL").as_str());
+    let (handler, forming) = get_typed_message_saving_handler::<Bar>(None);
+    let topic = switchboard::get_bars_forming_topic(bar_type);
+    msgbus::subscribe_bars(topic.into(), handler, None);
+
+    let request_id = UUID4::new();
+    let params: Params = serde_json::from_value(json!({
+        "bar_types": [bar_type.to_string()],
+        "update_subscriptions": true,
+    }))
+    .unwrap();
+    data_engine.execute(DataCommand::Request(RequestCommand::Trades(
+        RequestTrades::new(
+            instrument_id,
+            None,
+            None,
+            None,
+            Some(client_id),
+            request_id,
+            UnixNanos::default(),
+            Some(params.clone()),
+        ),
+    )));
+    let trade = TradeTick::new(
+        instrument_id,
+        Price::from("0.65000"),
+        Quantity::from("1000"),
+        AggressorSide::Buy,
+        TradeId::new("historical-1"),
+        UnixNanos::from(1_000),
+        UnixNanos::from(1_000),
+    );
+    data_engine.response(DataResponse::Trades(TradesResponse::new(
+        request_id,
+        client_id,
+        instrument_id,
+        vec![trade],
+        None,
+        None,
+        UnixNanos::from(1_000),
+        Some(params),
+    )));
+    assert!(forming.get_messages().is_empty());
+
+    for _ in 0..2 {
+        data_engine.execute(DataCommand::Subscribe(SubscribeCommand::Bars(
+            SubscribeBars::new(
+                bar_type,
+                Some(client_id),
+                Some(venue),
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ),
+        )));
+    }
+
+    let forming = forming.get_messages();
+    assert_eq!(forming.len(), published);
+    assert!(forming.iter().all(|bar| bar.volume == Quantity::from(1000)));
+}
+
+#[rstest]
 fn test_update_subscriptions_request_aggregator_can_subscribe_before_response(
     audusd_sim: CurrencyPair,
     stub_msgbus: Rc<RefCell<MessageBus>>,
