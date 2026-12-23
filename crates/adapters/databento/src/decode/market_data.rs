@@ -283,6 +283,12 @@ impl MboDeltaBuffer {
         self.queue.pop_front().map(|queued| queued.delta)
     }
 
+    /// Returns whether no delta is queued.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
     /// Releases every queued delta at the end of the source.
     pub fn finish(&mut self) {
         self.tail = None;
