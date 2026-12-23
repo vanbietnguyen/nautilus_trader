@@ -74,6 +74,7 @@ pyo3 = { workspace = true, optional = true }
 pyo3-stub-gen = { workspace = true, optional = true }
 
 [dev-dependencies]
+nautilus-common = { workspace = true, features = ["live"] }
 nautilus-model = { workspace = true, features = ["test-support"] }
 nautilus-serialization = { workspace = true, features = ["arrow"] }
 
