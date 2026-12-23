@@ -452,7 +452,7 @@ where
                 })();
 
                 if let Err(e) = result {
-                    log::warn!("{worker_name} timer failed: {e}");
+                    log::error!("{worker_name} timer failed: {e}");
                     let _ = error_tx.send(e.to_string());
                 }
             },

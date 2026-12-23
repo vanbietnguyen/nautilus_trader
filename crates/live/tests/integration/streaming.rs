@@ -501,6 +501,7 @@ async fn test_livenode_streaming_stop_returns_recorded_write_error() {
 
     let config = LiveNodeConfig {
         environment: Environment::Live,
+        shutdown_on_error: true,
         instance_id: Some(instance_id),
         exec_engine: LiveExecutionEngineConfig {
             reconciliation: false,
@@ -530,6 +531,7 @@ async fn test_livenode_streaming_stop_returns_recorded_write_error() {
     );
 
     msgbus::publish_quote(switchboard::get_quotes_topic(instrument_id), &invalid);
+    assert!(node.kernel().is_shutdown_requested());
 
     let error = node.stop().await.unwrap_err();
     node.dispose();

@@ -242,7 +242,7 @@ fn write_bus_message(
     refresh_writer_clock(clock_bridge);
 
     if let Err(e) = sink.borrow_mut().write_any(message) {
-        log::warn!(
+        log::error!(
             "Failed to write {name} {} message: {e}",
             streaming_message_label(message)
         );
