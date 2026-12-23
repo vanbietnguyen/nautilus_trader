@@ -1349,6 +1349,7 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "jiff",
+ "libc",
  "log",
  "nautilus-core",
  "nautilus-cryptography",
