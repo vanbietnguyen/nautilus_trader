@@ -669,6 +669,39 @@ impl OrderBook {
         OrderBookDeltas::new(self.instrument_id, deltas)
     }
 
+    /// Creates an `OrderBookDepth` snapshot of the best price levels per side, at most `depth` of
+    /// them.
+    ///
+    /// This is the reverse operation of `apply_depth` for an L2 or L3 book: each level becomes one
+    /// order without an ID, holding the total size of the level's orders, beside their count.
+    #[must_use]
+    pub fn to_depth(
+        &self,
+        depth: Option<usize>,
+        ts_event: UnixNanos,
+        ts_init: UnixNanos,
+    ) -> OrderBookDepth {
+        let aggregate = |level: &BookLevel| {
+            let size: Quantity = level.iter().map(|order| order.size).sum();
+            let order = BookOrder::new(level.side(), level.price.value, size, 0);
+            (order, u32::try_from(level.len()).unwrap_or(u32::MAX))
+        };
+        let (bids, bid_counts): (Vec<_>, Vec<_>) = self.bids(depth).map(aggregate).unzip();
+        let (asks, ask_counts): (Vec<_>, Vec<_>) = self.asks(depth).map(aggregate).unzip();
+
+        OrderBookDepth::new(
+            self.instrument_id,
+            bids,
+            asks,
+            bid_counts,
+            ask_counts,
+            0,
+            self.sequence,
+            ts_event,
+            ts_init,
+        )
+    }
+
     /// Replaces current book state with a depth snapshot.
     ///
     /// # Errors
