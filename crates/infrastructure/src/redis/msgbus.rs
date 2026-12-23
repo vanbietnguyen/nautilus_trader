@@ -130,16 +130,16 @@ const HEARTBEAT_TOPIC: &str = "health:heartbeat";
 const FORMING_BAR_CHANNEL_SUFFIX: &str = ":forming";
 const DEPTH_CHANNEL_SUFFIX: &str = ":depth";
 /// The topic prefixes of ephemeral payloads published via Redis Pub/Sub, each with the suffix its
-/// channel adds to the stream key: forming bar snapshots, and order book depth snapshots on both
-/// depth topic families (live and pipeline), with anything a publisher sends beside them under
-/// those prefixes (such as a book's last trade on `data.book.depth.last.<venue>.<symbol>`).
+/// channel adds to the stream key: forming bar snapshots, and live order book depth snapshots
+/// with anything a publisher sends beside them under that prefix (such as a book's last trade on
+/// `data.book.depth.last.<venue>.<symbol>`).
 ///
 /// They are the only topics published whatever the types filter, which keeps payload types off
-/// the stream: ordinary market data topics (`data.trades.*`, `data.quotes.*`) stay filtered.
-const PUBSUB_ROUTES: [(&str, &str); 3] = [
+/// the stream, and depth only with [`RedisMessageBusConfig::depth_pubsub`]. Ordinary market data
+/// topics (`data.trades.*`, `data.quotes.*`) stay filtered.
+const PUBSUB_ROUTES: [(&str, &str); 2] = [
     ("data.bars.forming.", FORMING_BAR_CHANNEL_SUFFIX),
     ("data.book.depth.", DEPTH_CHANNEL_SUFFIX),
-    ("data.pipeline.book.depth.", DEPTH_CHANNEL_SUFFIX),
 ];
 const TRIM_BUFFER_SECS: u64 = 60;
 const PUBLISH_BATCH_SIZE: usize = 1_000;
@@ -204,6 +204,9 @@ pub struct RedisMessageBusConfig {
     pub max_delay: u64,
     /// The multiplication factor for retry delay calculation.
     pub factor: u64,
+    /// If live order book depth snapshots are published via Redis Pub/Sub whatever the types
+    /// filter, as forming bar snapshots are.
+    pub depth_pubsub: bool,
 }
 
 impl Debug for RedisMessageBusConfig {
@@ -221,6 +224,7 @@ impl Debug for RedisMessageBusConfig {
             .field("exponent_base", &self.exponent_base)
             .field("max_delay", &self.max_delay)
             .field("factor", &self.factor)
+            .field("depth_pubsub", &self.depth_pubsub)
             .finish()
     }
 }
@@ -239,7 +243,18 @@ impl Default for RedisMessageBusConfig {
             exponent_base: 2,
             max_delay: 1000,
             factor: 2,
+            depth_pubsub: false,
         }
+    }
+}
+
+impl RedisMessageBusConfig {
+    /// Returns whether a backing of this config publishes `topic` via Redis Pub/Sub whatever the
+    /// types filter, which then keeps types off the stream only.
+    #[must_use]
+    pub fn routes_to_pubsub(&self, topic: &str) -> bool {
+        pubsub_channel_suffix(topic)
+            .is_some_and(|suffix| suffix != DEPTH_CHANNEL_SUFFIX || self.depth_pubsub)
     }
 }
 
@@ -346,6 +361,7 @@ pub struct RedisMessageBusBacking {
     heartbeat_handle: Option<tokio::task::JoinHandle<()>>,
     heartbeat_signal: Arc<AtomicBool>,
     sources: StreamSources,
+    config: RedisMessageBusConfig,
 }
 
 impl Debug for RedisMessageBusBacking {
@@ -388,6 +404,7 @@ impl RedisMessageBusBacking {
         let external_streams = config.external_streams.clone().unwrap_or_default();
         let heartbeat_interval_secs = config.heartbeat_interval_secs;
         let publish = backing.clone();
+        let routes = backing.clone();
         let sources = StreamSources::new(trader_id, instance_id, &config);
 
         let (pub_tx, pub_rx) = publish_channel();
@@ -452,6 +469,7 @@ impl RedisMessageBusBacking {
             heartbeat_handle,
             heartbeat_signal,
             sources,
+            config: routes,
         })
     }
 }
@@ -466,8 +484,8 @@ impl MessageBusBacking for RedisMessageBusBacking {
     /// instance ID, the key the entry is written on, and the next number of that key.
     ///
     /// Ephemeral forming bar snapshots (`data.bars.forming.*`) and order book depth snapshots
-    /// (`data.book.depth.*`, `data.pipeline.book.depth.*`) are published via Redis Pub/Sub
-    /// rather than appended to a stream, so they reserve no stream sequence number.
+    /// (`data.book.depth.*`) are published via Redis Pub/Sub rather than appended to a stream, so
+    /// they reserve no stream sequence number.
     ///
     /// The entry's age runs from this call.
     fn reserve_source(&self, topic: Ustr) -> anyhow::Result<Option<BusMessageSource>> {
@@ -479,10 +497,10 @@ impl MessageBusBacking for RedisMessageBusBacking {
         Ok(Some(source))
     }
 
-    /// Returns whether `topic` is published via Redis Pub/Sub ([`PUBSUB_ROUTES`]): the bus then
-    /// publishes its payload whatever the types filter, which keeps types off the stream only.
+    /// Returns whether `topic` is published via Redis Pub/Sub whatever the types filter
+    /// ([`RedisMessageBusConfig::routes_to_pubsub`]).
     fn routes_to_pubsub(&self, topic: Ustr) -> bool {
-        pubsub_channel_suffix(topic.as_str()).is_some()
+        self.config.routes_to_pubsub(topic.as_str())
     }
 
     /// Queues a serialized bus message for external publication.
@@ -2612,6 +2630,7 @@ mod tests {
         assert_eq!(config.exponent_base, 2);
         assert_eq!(config.max_delay, 1000);
         assert_eq!(config.factor, 2);
+        assert!(!config.depth_pubsub);
     }
 
     #[rstest]
@@ -3483,7 +3502,7 @@ mod tests {
             stream_per_topic,
             ..Default::default()
         };
-        install_way_out(&fake, instance_id, config);
+        install_way_out(fake.config(), instance_id, config);
 
         publish_quote("data.quotes.A".into(), &QuoteTick::default());
         publish_quote("data.quotes.A".into(), &QuoteTick::default());
@@ -3529,7 +3548,7 @@ mod tests {
             heartbeat_interval_secs,
             ..Default::default()
         };
-        install_way_out(&fake, instance_id, config);
+        install_way_out(fake.config(), instance_id, config);
 
         // The heartbeat's first tick is at once
         wait_until(
@@ -3586,7 +3605,7 @@ mod tests {
             stream_per_topic: false,
             ..Default::default()
         };
-        install_way_out(&fake, UUID4::new(), config);
+        install_way_out(fake.config(), UUID4::new(), config);
 
         publish_quote("data.quotes.A".into(), &QuoteTick::default());
         wait_until(
@@ -3694,7 +3713,7 @@ mod tests {
             stream_per_topic,
             ..Default::default()
         };
-        install_way_out(&fake, instance_id, config);
+        install_way_out(fake.config(), instance_id, config);
 
         let forming_topic = "data.bars.forming.MNQ.XCME-1-MINUTE-LAST-INTERNAL";
         let bar = nautilus_model::data::Bar::default();
@@ -3752,7 +3771,7 @@ mod tests {
             stream_per_topic,
             ..Default::default()
         };
-        install_way_out(&fake, instance_id, config);
+        install_way_out(fake.config(), instance_id, config);
 
         let instrument_id = InstrumentId::from("MNQZ6.XCME");
         let depth = OrderBookDepth::new(
@@ -3773,19 +3792,13 @@ mod tests {
             UnixNanos::from(2_000),
         );
         let depth_topic = switchboard::get_book_depth_topic(instrument_id);
-        let pipeline_depth_topic = switchboard::get_pipeline_book_depth_topic(instrument_id);
         assert_eq!(depth_topic.as_ref(), "data.book.depth.XCME.MNQZ6");
-        assert_eq!(
-            pipeline_depth_topic.as_ref(),
-            "data.pipeline.book.depth.XCME.MNQZ6"
-        );
         publish_quote("data.quotes.A".into(), &QuoteTick::default());
         publish_depth(depth_topic, &depth);
-        publish_depth(pipeline_depth_topic, &depth);
         publish_quote("data.quotes.A".into(), &QuoteTick::default());
 
         wait_until(
-            || fake.written().len() == 2 && fake.published().len() == 2,
+            || fake.written().len() == 2 && fake.published().len() == 1,
             Duration::from_secs(5),
         );
         close_way_out();
@@ -3803,25 +3816,33 @@ mod tests {
         );
 
         let published = fake.published();
-        assert_eq!(published.len(), 2);
-        assert!(
-            published
-                .iter()
-                .all(|publish| publish.channel == "trader-TESTER-007:stream:depth")
-        );
-        let envelopes: Vec<serde_json::Value> = published
-            .iter()
-            .map(|publish| serde_json::from_slice(&publish.payload).unwrap())
-            .collect();
-        assert_eq!(envelopes[0]["topic"], "data.book.depth.XCME.MNQZ6");
-        assert_eq!(envelopes[1]["topic"], "data.pipeline.book.depth.XCME.MNQZ6");
-        for envelope in &envelopes {
-            assert_eq!(envelope["type"], "OrderBookDepth");
-            assert_eq!(envelope["encoding"], "Json");
-            assert_eq!(envelope["publisher_id"], "TESTER-007");
-            assert_eq!(envelope["instance_id"], instance_id.as_str());
-            assert_eq!(envelope["payload"], serde_json::to_value(&depth).unwrap());
-        }
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].channel, "trader-TESTER-007:stream:depth");
+        let envelope: serde_json::Value = serde_json::from_slice(&published[0].payload).unwrap();
+        assert_eq!(envelope["topic"], "data.book.depth.XCME.MNQZ6");
+        assert_eq!(envelope["type"], "OrderBookDepth");
+        assert_eq!(envelope["encoding"], "Json");
+        assert_eq!(envelope["publisher_id"], "TESTER-007");
+        assert_eq!(envelope["instance_id"], instance_id.as_str());
+        assert_eq!(envelope["payload"], serde_json::to_value(&depth).unwrap());
+    }
+
+    #[rstest]
+    #[case::forming_bar("data.bars.forming.MNQZ6.XCME-1-MINUTE-LAST-INTERNAL", false, true)]
+    #[case::depth("data.book.depth.XCME.MNQZ6", false, false)]
+    #[case::depth_enabled("data.book.depth.XCME.MNQZ6", true, true)]
+    #[case::pipeline_depth("data.pipeline.book.depth.XCME.MNQZ6", true, false)]
+    fn test_topics_published_whatever_the_types_filter(
+        #[case] topic: &str,
+        #[case] depth_pubsub: bool,
+        #[case] expected: bool,
+    ) {
+        let config = RedisMessageBusConfig {
+            depth_pubsub,
+            ..Default::default()
+        };
+
+        assert_eq!(config.routes_to_pubsub(topic), expected);
     }
 
     /// With `TradeTick`, `OrderBookDepth` and `Bar` in the types filter, a trade on its ordinary
@@ -3840,7 +3861,11 @@ mod tests {
             stream_per_topic,
             ..Default::default()
         };
-        install_way_out(&fake, instance_id, config);
+        let redis = RedisMessageBusConfig {
+            depth_pubsub: true,
+            ..fake.config()
+        };
+        install_way_out(redis, instance_id, config);
         get_message_bus().borrow_mut().set_types_filter(vec![
             "TradeTick".to_string(),
             "OrderBookDepth".to_string(),
@@ -4529,6 +4554,7 @@ mod tests {
             heartbeat_handle,
             heartbeat_signal,
             sources,
+            config: RedisMessageBusConfig::default(),
         };
         (backing, read_tasks)
     }
@@ -4693,16 +4719,12 @@ mod tests {
         }
     }
 
-    /// Installs a Redis backing for `fake`, as trader `TESTER-007` with `instance_id`, as this
+    /// Installs a Redis backing for `redis`, as trader `TESTER-007` with `instance_id`, as this
     /// thread's message bus way out.
-    fn install_way_out(fake: &FakeRedis, instance_id: UUID4, config: MessageBusConfig) {
-        let backing = RedisMessageBusBacking::new(
-            TraderId::from("TESTER-007"),
-            instance_id,
-            config,
-            fake.config(),
-        )
-        .unwrap();
+    fn install_way_out(redis: RedisMessageBusConfig, instance_id: UUID4, config: MessageBusConfig) {
+        let backing =
+            RedisMessageBusBacking::new(TraderId::from("TESTER-007"), instance_id, config, redis)
+                .unwrap();
         let mut bus = MessageBus::default();
         bus.set_external_egress(
             external_egress_from_backing(Box::new(backing)),
@@ -4735,6 +4757,7 @@ mod tests {
                 UUID4::new(),
                 &MessageBusConfig::default(),
             ),
+            config: RedisMessageBusConfig::default(),
         }
     }
 
