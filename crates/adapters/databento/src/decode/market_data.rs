@@ -231,7 +231,7 @@ struct QueuedMboDelta {
 /// Preserves source order while retaining each instrument's unresolved tail until its raw
 /// `F_LAST` boundary can be attached.
 #[derive(Debug, Default)]
-pub(crate) struct MboDeltaBuffer {
+pub struct MboDeltaBuffer {
     queue: VecDeque<QueuedMboDelta>,
     tail: Option<(InstrumentId, u64)>,
     tails: AHashMap<InstrumentId, u64>,
@@ -240,7 +240,8 @@ pub(crate) struct MboDeltaBuffer {
 }
 
 impl MboDeltaBuffer {
-    pub(crate) fn push(
+    /// Queues the `delta` decoded from `msg`, if any, and applies the `F_LAST` boundary of `msg`.
+    pub fn push(
         &mut self,
         msg: &dbn::MboMsg,
         instrument_id: InstrumentId,
@@ -264,7 +265,8 @@ impl MboDeltaBuffer {
         }
     }
 
-    pub(crate) fn pop_ready(&mut self) -> Option<OrderBookDelta> {
+    /// Returns the next delta in source order, or `None` while its boundary is unresolved.
+    pub fn pop_ready(&mut self) -> Option<OrderBookDelta> {
         if !self.queue.front().is_some_and(|queued| queued.ready) {
             return None;
         }
@@ -273,7 +275,8 @@ impl MboDeltaBuffer {
         self.queue.pop_front().map(|queued| queued.delta)
     }
 
-    pub(crate) fn finish(&mut self) {
+    /// Releases every queued delta at the end of the source.
+    pub fn finish(&mut self) {
         self.tail = None;
         self.tails.clear();
 
