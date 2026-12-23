@@ -1161,6 +1161,15 @@ mod connection_error_tests {
         TransportError::Io(io::Error::from(io::ErrorKind::ConnectionReset)),
         true
     )]
+    #[case(
+        TransportError::Io(io::Error::from(io::ErrorKind::HostUnreachable)),
+        true
+    )]
+    #[case(TransportError::Io(io::Error::from(io::ErrorKind::NetworkDown)), true)]
+    #[case(
+        TransportError::Io(io::Error::from(io::ErrorKind::NetworkUnreachable)),
+        true
+    )]
     #[case(TransportError::Io(io::Error::from(io::ErrorKind::TimedOut)), true)]
     #[case(
         TransportError::Io(io::Error::from(io::ErrorKind::UnexpectedEof)),
@@ -1183,6 +1192,17 @@ mod connection_error_tests {
         #[case] expected: bool,
     ) {
         assert_eq!(is_connection_drop_transport_error(&err), expected);
+    }
+
+    #[cfg(unix)]
+    #[rstest]
+    fn connection_drop_transport_delegates_unix_os_errors() {
+        assert!(is_connection_drop_transport_error(&TransportError::Io(
+            io::Error::from_raw_os_error(libc::ENETUNREACH)
+        )));
+        assert!(is_connection_drop_transport_error(&TransportError::Io(
+            io::Error::from_raw_os_error(libc::ENETRESET)
+        )));
     }
 
     #[rstest]

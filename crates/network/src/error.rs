@@ -109,11 +109,34 @@ pub(crate) fn is_connection_drop_io_error(err: &io::Error) -> bool {
         err.kind(),
         io::ErrorKind::BrokenPipe
             | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionRefused
             | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::NetworkDown
+            | io::ErrorKind::NetworkUnreachable
             | io::ErrorKind::NotConnected
             | io::ErrorKind::TimedOut
             | io::ErrorKind::UnexpectedEof
-    )
+    ) || is_uncategorized_network_drop_os_error(err)
+}
+
+// Rust's stdlib leaves ENETRESET and EHOSTDOWN uncategorized on Unix and Windows;
+// match their raw OS codes so transient route/link drops warn and reconnect.
+#[cfg(unix)]
+fn is_uncategorized_network_drop_os_error(err: &io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(libc::ENETRESET | libc::EHOSTDOWN))
+}
+
+#[cfg(windows)]
+fn is_uncategorized_network_drop_os_error(err: &io::Error) -> bool {
+    const WSAENETRESET: i32 = 10_052;
+    const WSAEHOSTDOWN: i32 = 10_064;
+    matches!(err.raw_os_error(), Some(WSAENETRESET | WSAEHOSTDOWN))
+}
+
+#[cfg(not(any(unix, windows)))]
+const fn is_uncategorized_network_drop_os_error(_err: &io::Error) -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -125,7 +148,11 @@ mod tests {
     #[rstest]
     #[case(io::ErrorKind::BrokenPipe, true)]
     #[case(io::ErrorKind::ConnectionAborted, true)]
+    #[case(io::ErrorKind::ConnectionRefused, true)]
     #[case(io::ErrorKind::ConnectionReset, true)]
+    #[case(io::ErrorKind::HostUnreachable, true)]
+    #[case(io::ErrorKind::NetworkDown, true)]
+    #[case(io::ErrorKind::NetworkUnreachable, true)]
     #[case(io::ErrorKind::NotConnected, true)]
     #[case(io::ErrorKind::TimedOut, true)]
     #[case(io::ErrorKind::UnexpectedEof, true)]
@@ -136,6 +163,21 @@ mod tests {
         #[case] expected: bool,
     ) {
         let err = io::Error::from(kind);
+
+        assert_eq!(is_connection_drop_io_error(&err), expected);
+    }
+
+    #[cfg(unix)]
+    #[rstest]
+    #[case(libc::ENETUNREACH, true)]
+    #[case(libc::EHOSTUNREACH, true)]
+    #[case(libc::ENETDOWN, true)]
+    #[case(libc::ENETRESET, true)]
+    #[case(libc::EHOSTDOWN, true)]
+    #[case(libc::EINVAL, false)]
+    #[case(libc::EACCES, false)]
+    fn connection_drop_unix_os_error_classification(#[case] errno: i32, #[case] expected: bool) {
+        let err = io::Error::from_raw_os_error(errno);
 
         assert_eq!(is_connection_drop_io_error(&err), expected);
     }
