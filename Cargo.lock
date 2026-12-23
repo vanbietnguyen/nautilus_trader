@@ -6769,6 +6769,7 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "jiff 0.2.46",
+ "libc",
  "log",
  "madsim",
  "nautilus-common",
