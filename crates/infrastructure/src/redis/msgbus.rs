@@ -127,6 +127,7 @@ const MSGBUS_PUBLISH: &str = "msgbus-publish";
 const MSGBUS_STREAM: &str = "msgbus-stream";
 const MSGBUS_HEARTBEAT: &str = "msgbus-heartbeat";
 const HEARTBEAT_TOPIC: &str = "health:heartbeat";
+const FORMING_BAR_TOPIC_PREFIX: &str = "data.bars.forming.";
 const FORMING_BAR_CHANNEL_SUFFIX: &str = ":forming";
 const DEPTH_CHANNEL_SUFFIX: &str = ":depth";
 /// The topic prefixes of ephemeral payloads published via Redis Pub/Sub, each with the suffix its
@@ -135,10 +136,10 @@ const DEPTH_CHANNEL_SUFFIX: &str = ":depth";
 /// `data.book.depth.last.<venue>.<symbol>`).
 ///
 /// They are the only topics published whatever the types filter, which keeps payload types off
-/// the stream, and depth only with [`RedisMessageBusConfig::depth_pubsub`]. Ordinary market data
-/// topics (`data.trades.*`, `data.quotes.*`) stay filtered.
+/// the stream, and depth only with [`RedisMessageBusConfig::depth_pubsub`]: without it depth is an
+/// ordinary market data topic, as `data.trades.*` and `data.quotes.*` are.
 const PUBSUB_ROUTES: [(&str, &str); 2] = [
-    ("data.bars.forming.", FORMING_BAR_CHANNEL_SUFFIX),
+    (FORMING_BAR_TOPIC_PREFIX, FORMING_BAR_CHANNEL_SUFFIX),
     ("data.book.depth.", DEPTH_CHANNEL_SUFFIX),
 ];
 const TRIM_BUFFER_SECS: u64 = 60;
@@ -205,7 +206,8 @@ pub struct RedisMessageBusConfig {
     /// The multiplication factor for retry delay calculation.
     pub factor: u64,
     /// If live order book depth snapshots are published via Redis Pub/Sub whatever the types
-    /// filter, as forming bar snapshots are.
+    /// filter, as forming bar snapshots are, rather than appended to the stream as other market
+    /// data the filter lets pass.
     pub depth_pubsub: bool,
 }
 
@@ -253,8 +255,7 @@ impl RedisMessageBusConfig {
     /// types filter, which then keeps types off the stream only.
     #[must_use]
     pub fn routes_to_pubsub(&self, topic: &str) -> bool {
-        pubsub_channel_suffix(topic)
-            .is_some_and(|suffix| suffix != DEPTH_CHANNEL_SUFFIX || self.depth_pubsub)
+        pubsub_channel_suffix(topic, self.depth_pubsub).is_some()
     }
 }
 
@@ -483,13 +484,12 @@ impl MessageBusBacking for RedisMessageBusBacking {
     /// Reserves the source of the next entry written for `topic`: this backing's trader ID and
     /// instance ID, the key the entry is written on, and the next number of that key.
     ///
-    /// Ephemeral forming bar snapshots (`data.bars.forming.*`) and order book depth snapshots
-    /// (`data.book.depth.*`) are published via Redis Pub/Sub rather than appended to a stream, so
-    /// they reserve no stream sequence number.
+    /// A topic published via Redis Pub/Sub rather than appended to a stream
+    /// ([`RedisMessageBusConfig::routes_to_pubsub`]) reserves no stream sequence number.
     ///
     /// The entry's age runs from this call.
     fn reserve_source(&self, topic: Ustr) -> anyhow::Result<Option<BusMessageSource>> {
-        if pubsub_channel_suffix(topic.as_str()).is_some() {
+        if self.routes_to_pubsub(topic) {
             return Ok(None);
         }
         let source = self.sources.reserve(topic)?;
@@ -507,7 +507,11 @@ impl MessageBusBacking for RedisMessageBusBacking {
     fn publish(&self, mut message: BusMessage) {
         // Capture the preceding stream number at publication, before batching or retries.
         // This snapshot consumes no number and the depth envelope remains unchanged.
-        if let Some(bar_type) = message.topic.as_str().strip_prefix("data.bars.forming.") {
+        if let Some(bar_type) = message
+            .topic
+            .as_str()
+            .strip_prefix(FORMING_BAR_TOPIC_PREFIX)
+        {
             message.source = Some(self.sources.before_forming(bar_type));
         }
         if let Err(e) = self.pub_tx.send(message) {
@@ -722,12 +726,13 @@ thread_local! {
 }
 
 /// Returns the suffix of the Redis Pub/Sub channel an ephemeral `topic` is published on, or
-/// `None` for a topic appended to a stream.
-fn pubsub_channel_suffix(topic: &str) -> Option<&'static str> {
+/// `None` for a topic appended to a stream, as depth is without `depth_pubsub`.
+fn pubsub_channel_suffix(topic: &str, depth_pubsub: bool) -> Option<&'static str> {
     PUBSUB_ROUTES
         .iter()
         .find(|(prefix, _)| topic.starts_with(prefix))
         .map(|&(_, suffix)| suffix)
+        .filter(|&suffix| suffix != DEPTH_CHANNEL_SUFFIX || depth_pubsub)
 }
 
 /// Returns the Redis Pub/Sub channel carrying forming bar snapshots for `stream_key`:
@@ -907,7 +912,7 @@ impl PublishSender {
             // Its admission clock is independent even after a long pause between closes.
             .filter(|&(source, _)| {
                 message.source == Some(source)
-                    && pubsub_channel_suffix(message.topic.as_str()).is_none()
+                    && !message.topic.as_str().starts_with(FORMING_BAR_TOPIC_PREFIX)
             })
             .map_or(now, |(_, reserved_at)| reserved_at);
 
@@ -1152,7 +1157,7 @@ struct PendingMessage {
     message: BusMessage,
 }
 
-/// The stream keys and trimming the publish task writes with.
+/// The stream keys, trimming and Pub/Sub routing the publish task writes with.
 #[derive(Clone)]
 struct StreamTarget {
     stream_key: String,
@@ -1161,6 +1166,7 @@ struct StreamTarget {
     stream_per_topic: bool,
     autotrim_duration: Option<Duration>,
     autotrim_maxlen: Option<usize>,
+    depth_pubsub: bool,
 }
 
 /// How one connect or write attempt of the publish task ended.
@@ -1196,6 +1202,8 @@ impl StreamWriter {
             .map(usize::try_from)
             .transpose()?;
 
+        let depth_pubsub = backing.depth_pubsub;
+
         Ok(Self {
             con: None,
             // Every connection, the first included, fails fast, so this task's backoff governs
@@ -1212,6 +1220,7 @@ impl StreamWriter {
                 stream_per_topic: config.stream_per_topic,
                 autotrim_duration,
                 autotrim_maxlen,
+                depth_pubsub,
             },
             last_trim_index: HashMap::new(),
             pending,
@@ -1699,7 +1708,7 @@ async fn write_buffer(
     pipe.atomic();
 
     for msg in messages {
-        if let Some(suffix) = pubsub_channel_suffix(msg.topic.as_str()) {
+        if let Some(suffix) = pubsub_channel_suffix(&msg.topic, target.depth_pubsub) {
             let payload = encode_pubsub_payload(msg, target.publisher_id, target.instance_id);
             pipe.publish(format!("{}{suffix}", target.stream_key), payload);
             continue;
@@ -2590,9 +2599,7 @@ fn create_heartbeat_msg(source: BusMessageSource) -> BusMessage {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicUsize;
-
-    use std::{cell::RefCell, rc::Rc};
+    use std::{cell::RefCell, rc::Rc, sync::atomic::AtomicUsize};
 
     use nautilus_common::{
         msgbus::{
@@ -2603,7 +2610,7 @@ mod tests {
     };
     use nautilus_core::UnixNanos;
     use nautilus_model::{
-        data::{BookOrder, OrderBookDepth, QuoteTick, TradeTick},
+        data::{BookOrder, OrderBookDepth, QuoteTick, TradeTick, stubs::stub_depth},
         enums::{AggressorSide, OrderSide},
         identifiers::{InstrumentId, TradeId},
         types::{Price, Quantity},
@@ -3771,7 +3778,11 @@ mod tests {
             stream_per_topic,
             ..Default::default()
         };
-        install_way_out(fake.config(), instance_id, config);
+        let redis = RedisMessageBusConfig {
+            depth_pubsub: true,
+            ..fake.config()
+        };
+        install_way_out(redis, instance_id, config);
 
         let instrument_id = InstrumentId::from("MNQZ6.XCME");
         let depth = OrderBookDepth::new(
@@ -3791,10 +3802,8 @@ mod tests {
             UnixNanos::from(1_000),
             UnixNanos::from(2_000),
         );
-        let depth_topic = switchboard::get_book_depth_topic(instrument_id);
-        assert_eq!(depth_topic.as_ref(), "data.book.depth.XCME.MNQZ6");
         publish_quote("data.quotes.A".into(), &QuoteTick::default());
-        publish_depth(depth_topic, &depth);
+        publish_depth(switchboard::get_book_depth_topic(instrument_id), &depth);
         publish_quote("data.quotes.A".into(), &QuoteTick::default());
 
         wait_until(
@@ -3825,6 +3834,34 @@ mod tests {
         assert_eq!(envelope["publisher_id"], "TESTER-007");
         assert_eq!(envelope["instance_id"], instance_id.as_str());
         assert_eq!(envelope["payload"], serde_json::to_value(&depth).unwrap());
+    }
+
+    #[rstest]
+    fn test_depth_is_a_stream_entry_when_not_configured_for_pubsub() {
+        let fake = get_runtime().block_on(FakeRedis::start("unused"));
+        fake.accept_writes.store(true, Ordering::SeqCst);
+        let config = MessageBusConfig {
+            encoding: SerializationEncoding::Json,
+            ..Default::default()
+        };
+        install_way_out(fake.config(), UUID4::new(), config);
+
+        let depth = stub_depth(2);
+        let topic = switchboard::get_book_depth_topic(depth.instrument_id);
+        publish_depth(topic, &depth);
+        publish_depth(topic, &depth);
+
+        wait_until(|| fake.written().len() == 2, Duration::from_secs(5));
+        close_way_out();
+
+        assert_eq!(
+            fake.written()
+                .iter()
+                .map(|xadd| (xadd.sequence(), xadd.field("type")))
+                .collect::<Vec<_>>(),
+            [1, 2].map(|sequence| (sequence, Some("OrderBookDepth".to_string())))
+        );
+        assert!(fake.published().is_empty());
     }
 
     #[rstest]
