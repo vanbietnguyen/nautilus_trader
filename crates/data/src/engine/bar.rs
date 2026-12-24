@@ -48,7 +48,8 @@ use super::{
     VolumeImbalanceBarAggregator, VolumeRunsBarAggregator,
     handlers::{Released, WarmupBuffer, WarmupData},
     has_continuous_future_params, has_time_range_pipeline_params, log_error_on_cache_insert,
-    process_engine_bar, request_bar_aggregation_from_params, request_params,
+    process_engine_bar, process_engine_bar_closed_before_update,
+    request_bar_aggregation_from_params, request_params,
     requests::{
         FILTER_EXPR, INTERLEAVE, INTERLEAVE_REFUSED, time_zone_from_params,
         validate_reference_bar_sources,
@@ -2050,12 +2051,22 @@ impl DataEngine {
 
         if defer_until_update_delivered {
             let deferred_bars = Rc::clone(&self.deferred_bars);
-            Box::new(move |bar: Bar| deferred_bars.borrow_mut().push_back(bar))
-        } else {
-            Box::new(move |bar: Bar| {
-                process_engine_bar(&cache, validate_sequence, publish, bar);
-            })
+            return Box::new(move |bar: Bar| deferred_bars.borrow_mut().push_back(bar));
         }
+
+        // A time bar built from ticks is closed by its timer or by the first later tick, which is
+        // not in it, so its close goes out ahead of that tick. A time bar built from other bars
+        // keeps the ordinary order: its handler runs beside the source bar's other recipients, so
+        // a shared ordinal would not put its close ahead of them.
+        if bar_type.spec().is_time_aggregated() && !bar_type.is_composite() {
+            return Box::new(move |bar: Bar| {
+                process_engine_bar_closed_before_update(&cache, validate_sequence, publish, bar);
+            });
+        }
+
+        Box::new(move |bar: Bar| {
+            process_engine_bar(&cache, validate_sequence, publish, bar);
+        })
     }
 
     fn connect_time_bar_sources(&self, bar_type: BarType) {

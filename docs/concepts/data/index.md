@@ -462,8 +462,9 @@ config = DataEngineConfig(
   Other timers at that timestamp, including strategy timers, also run after the rows. Keep all
   rows with the same `ts_init` in the same streaming batch.
 - **Live subscriptions** assign ticks by `ts_init`. A tick from a later interval can close a
-  due bar before the timer is dispatched. Actors and strategies can receive that tick's callback
-  and see it in the cache before the bar callback. After a bar closes, ticks from that interval
+  due bar before the timer is dispatched. Actors and strategies receive the callback of a bar
+  built from ticks before that tick's callback, and already see the tick in the cache; a bar
+  built from other bars can follow the tick's callback. After a bar closes, ticks from that interval
   still reach subscribers but are excluded from aggregation. This includes a tick stamped at
   the close for `LEFT_OPEN`. For `RIGHT_OPEN`, a tick stamped at the close belongs to the next bar.
 

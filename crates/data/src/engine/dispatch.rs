@@ -512,6 +512,29 @@ pub(super) fn process_engine_bar(
     publish: bool,
     bar: Bar,
 ) {
+    let closed_before_update = bar.bar_type.is_internally_aggregated()
+        && bar.bar_type.spec().aggregation == nautilus_model::enums::BarAggregation::Range;
+    cache_and_publish_bar(cache, validate_sequence, publish, closed_before_update, bar);
+}
+
+/// As [`process_engine_bar`], for a bar whose close precedes the update that ended it: published,
+/// it goes out ahead of that update (see [`msgbus::publish_range_close`]).
+pub(super) fn process_engine_bar_closed_before_update(
+    cache: &Rc<RefCell<Cache>>,
+    validate_sequence: bool,
+    publish: bool,
+    bar: Bar,
+) {
+    cache_and_publish_bar(cache, validate_sequence, publish, true, bar);
+}
+
+fn cache_and_publish_bar(
+    cache: &Rc<RefCell<Cache>>,
+    validate_sequence: bool,
+    publish: bool,
+    closed_before_update: bool,
+    bar: Bar,
+) {
     debug_assert!(
         bar.bar_type.is_standard(),
         "bars must be published and cached under the standard bar type"
@@ -527,9 +550,7 @@ pub(super) fn process_engine_bar(
 
     if publish {
         let topic = switchboard::get_bars_topic(bar.bar_type);
-        if bar.bar_type.is_internally_aggregated()
-            && bar.bar_type.spec().aggregation == nautilus_model::enums::BarAggregation::Range
-        {
+        if closed_before_update {
             msgbus::publish_range_close(topic, &bar);
         } else {
             msgbus::publish_bar(topic, &bar);

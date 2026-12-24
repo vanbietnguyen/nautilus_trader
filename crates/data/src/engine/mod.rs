@@ -76,7 +76,9 @@ use book::{
 };
 pub(crate) use commands::{DeferredCommand, DeferredCommandQueue};
 use config::DataEngineConfig;
-use dispatch::{log_error_on_cache_insert, process_engine_bar};
+use dispatch::{
+    log_error_on_cache_insert, process_engine_bar, process_engine_bar_closed_before_update,
+};
 use futures::{ContinuousFutureRoller, ContinuousFutureSubscriptionState, datetime_to_unix_nanos};
 use handlers::{
     BAR_AGGREGATOR_PRIORITY, BarBarHandler, BarQuoteHandler, BarTradeHandler, SpreadQuoteHandler,

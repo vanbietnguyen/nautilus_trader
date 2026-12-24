@@ -1166,7 +1166,8 @@ pub fn publish_display_bar(topic: MStr<Topic>, bar: &Bar) {
     forward_to_external_egress(topic, BusPayloadType::Bar, bar);
 }
 
-/// Publishes an internal non-inclusive range close before subscribers receive the breaking tick.
+/// Publishes an internal close that precedes the update that ended the bar (a non-inclusive range
+/// close, a time bar closed by a later tick) before subscribers receive that update.
 /// Forming bars and inclusive closes use the ordinary publication order.
 #[doc(hidden)]
 pub fn publish_range_close(topic: MStr<Topic>, bar: &Bar) {

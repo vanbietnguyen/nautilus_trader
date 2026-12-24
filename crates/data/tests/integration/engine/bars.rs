@@ -2782,6 +2782,81 @@ fn test_queued_range_close_orders_the_breaking_trade(
     #[case] aggregation: &str,
     #[case] expected: [&str; 4],
 ) {
+    let _ = stub_msgbus;
+    let instrument = audusd_sim.id;
+    let (mut engine, cache) =
+        bar_test_engine(audusd_sim, client_id, venue, DataEngineConfig::default());
+    let bar_type = BarType::from(format!("{instrument}-10-{aggregation}-LAST-INTERNAL").as_str());
+    subscribe_bars(&mut engine, bar_type, client_id, venue);
+
+    let seen = queued_order(&mut engine, cache, bar_type, [1000, 2000, 3000]);
+
+    assert_eq!(seen, expected);
+}
+
+/// A time bar built from ticks, closed by the first tick after its close with its timer not yet
+/// run, reaches a queued recipient before that tick. A tick stamped on the close is in the bar.
+#[rstest]
+fn test_queued_time_close_precedes_the_tick_that_ends_the_bar(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    const SECOND: u64 = 1_000_000_000;
+    let _ = stub_msgbus;
+    let instrument = audusd_sim.id;
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    // Off the grid and past the epoch (a timer started at the epoch takes the clock's time as its
+    // start), so the bar open at the subscription closes at 11 s
+    let _ = clock
+        .borrow_mut()
+        .advance_time(UnixNanos::from(10 * SECOND + SECOND / 4), true);
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
+        .unwrap();
+    let mut engine = DataEngine::new(
+        Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
+        Rc::clone(&cache),
+        Some(DataEngineConfig::default()),
+    );
+    let recorder = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        clock,
+        Rc::clone(&cache),
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut engine,
+    );
+    let bar_type = BarType::from(format!("{instrument}-1-SECOND-LAST-INTERNAL").as_str());
+    subscribe_bars(&mut engine, bar_type, client_id, venue);
+
+    let seen = queued_order(
+        &mut engine,
+        cache,
+        bar_type,
+        [
+            10 * SECOND + SECOND / 2,
+            11 * SECOND,
+            11 * SECOND + SECOND / 2,
+        ],
+    );
+
+    assert_eq!(seen, ["t1", "t2", "bar", "t3"]);
+}
+
+/// Feeds three trades stamped `stamps` under queued callback delivery and returns the order in
+/// which one actor receives them and the closes of `bar_type`.
+fn queued_order(
+    engine: &mut DataEngine,
+    cache: Rc<RefCell<Cache>>,
+    bar_type: BarType,
+    stamps: [u64; 3],
+) -> Vec<String> {
     use nautilus_common::{
         actor::{
             self, DataActor, DataActorConfig, DataActorCore,
@@ -2791,12 +2866,7 @@ fn test_queued_range_close_orders_the_breaking_trade(
         component::Component,
     };
 
-    let _ = stub_msgbus;
-    let instrument = audusd_sim.id;
-    let (mut engine, cache) =
-        bar_test_engine(audusd_sim, client_id, venue, DataEngineConfig::default());
-    let bar_type = BarType::from(format!("{instrument}-10-{aggregation}-LAST-INTERNAL").as_str());
-    subscribe_bars(&mut engine, bar_type, client_id, venue);
+    let instrument = bar_type.instrument_id();
     let seen = Rc::new(RefCell::new(Vec::new()));
     let mut observer = RangeObserver {
         core: DataActorCore::new(DataActorConfig::default()),
@@ -2827,15 +2897,14 @@ fn test_queued_range_close_orders_the_breaking_trade(
         }),
         None,
     );
-    for (price, ts, trade) in [
-        ("0.65000", 1000, "t1"),
-        ("0.65009", 2000, "t2"),
-        ("0.65011", 3000, "t3"),
-    ] {
+    for ((price, trade), ts) in [("0.65000", "t1"), ("0.65009", "t2"), ("0.65011", "t3")]
+        .into_iter()
+        .zip(stamps)
+    {
         engine.process_data(Data::Trade(audusd_trade(instrument, price, ts, trade)));
     }
     assert!(seen.borrow().is_empty());
     while actor::drain_callbacks(1).unwrap() {}
-    assert_eq!(&*seen.borrow(), &expected);
     deregister_actor(&id);
+    seen.take()
 }

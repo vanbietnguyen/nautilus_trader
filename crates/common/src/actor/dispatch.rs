@@ -95,9 +95,10 @@ impl PublicationScope {
         Self::begin(false)
     }
 
-    // A non-inclusive range close belongs immediately before the triggering tick. Share
-    // its ordinal so the aggregator priority also orders queued recipients. A timer close
-    // has no enclosing publication and takes its own ordinal as usual.
+    // A close that precedes the update that ended the bar (a non-inclusive range close, a time
+    // bar closed by a later tick) belongs immediately before that update. Share its ordinal so
+    // the aggregator priority also orders queued recipients. A timer close shares its timer's
+    // ordinal, and a close outside any publication takes its own as usual.
     pub(crate) fn range_close() -> Self {
         Self::begin(true)
     }
