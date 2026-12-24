@@ -812,6 +812,11 @@ fn test_book_get_orders_at_level_fifo_and_side_convention() {
     // No level at this price
     let missing = book.get_orders_at_level(Price::from("1.500"), OrderSide::Buy);
     assert!(missing.is_empty());
+
+    // By ID the side is the resting order's own, and equal orders compare by ID only
+    let size = |order_id, side| book.get_order(order_id, side).map(|order| order.size);
+    assert_eq!(size(2, OrderSide::Sell), Some(ask2.size));
+    assert_eq!(size(2, OrderSide::Buy), None);
 }
 
 #[rstest]
@@ -10454,6 +10459,51 @@ fn test_to_deltas_non_empty_book_has_f_last_on_last_order() {
     assert_eq!(deltas.deltas[2].action, BookAction::Add);
     assert!(RecordFlag::F_LAST.matches(deltas.deltas[2].flags));
     assert!(RecordFlag::F_SNAPSHOT.matches(deltas.deltas[2].flags));
+}
+
+#[rstest]
+fn test_to_depth_sums_orders_of_best_levels() {
+    let instrument_id = InstrumentId::from("AAPL.XNAS");
+    let mut book = OrderBook::new(instrument_id, BookType::L3_MBO);
+
+    for (order_id, (side, price, size)) in (1..).zip([
+        (OrderSide::Buy, "98.00", 1),
+        (OrderSide::Buy, "100.00", 10),
+        (OrderSide::Buy, "99.00", 7),
+        (OrderSide::Buy, "100.00", 5),
+        (OrderSide::Sell, "101.00", 3),
+    ]) {
+        let order = BookOrder::new(side, Price::from(price), Quantity::from(size), order_id);
+        book.add(order, 0, order_id, order_id.into());
+    }
+
+    let depth = book.to_depth(Some(2), 6.into(), 7.into());
+
+    // Equal orders compare by ID only
+    let levels = |orders: &[BookOrder]| {
+        orders
+            .iter()
+            .map(|order| (order.side, order.price, order.size))
+            .collect::<Vec<_>>()
+    };
+    let level = |side: OrderSide, price: &str, size: i32| {
+        (Some(side), Price::from(price), Quantity::from(size))
+    };
+    assert_eq!(
+        levels(&depth.bids),
+        vec![
+            level(OrderSide::Buy, "100.00", 15),
+            level(OrderSide::Buy, "99.00", 7),
+        ],
+    );
+    assert_eq!(
+        levels(&depth.asks),
+        vec![level(OrderSide::Sell, "101.00", 3)]
+    );
+    assert_eq!(depth.bid_counts.as_slice(), &[2, 1]);
+    assert_eq!(depth.ask_counts.as_slice(), &[1]);
+    assert_eq!(depth.sequence, 5);
+    assert_eq!((depth.ts_event, depth.ts_init), (6.into(), 7.into()));
 }
 
 fn make_delta(

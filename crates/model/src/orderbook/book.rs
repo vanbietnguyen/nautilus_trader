@@ -32,7 +32,10 @@ use super::{
     level::BookLevel, own::OwnOrderBook,
 };
 use crate::{
-    data::{BookOrder, OrderBookDelta, OrderBookDeltas, OrderBookDepth, QuoteTick, TradeTick},
+    data::{
+        BookOrder, OrderBookDelta, OrderBookDeltas, OrderBookDepth, QuoteTick, TradeTick,
+        order::OrderId,
+    },
     enums::{BookAction, BookType, OrderSide, OrderStatus, RecordFlag},
     identifiers::InstrumentId,
     orderbook::{
@@ -566,17 +569,8 @@ impl OrderBook {
 
         let order = pre_process_order(self.book_type, applied.order, delta.flags);
         let observed_order = if applied.action == BookAction::Delete {
-            let ladder = match order.side.expect("Delete side is resolved") {
-                OrderSide::Buy => &self.bids,
-                OrderSide::Sell => &self.asks,
-            };
-
-            ladder
-                .cache
-                .get(&order.order_id)
-                .and_then(|price| ladder.levels.get(price))
-                .and_then(|level| level.orders.get(&order.order_id))
-                .copied()
+            let side = order.side.expect("Delete side is resolved");
+            self.get_order(order.order_id, side).copied()
         } else {
             Some(order)
         };
@@ -673,6 +667,39 @@ impl OrderBook {
         }
 
         OrderBookDeltas::new(self.instrument_id, deltas)
+    }
+
+    /// Creates an `OrderBookDepth` snapshot of the best price levels per side, at most `depth` of
+    /// them.
+    ///
+    /// This is the reverse operation of `apply_depth` for an L2 or L3 book: each level becomes one
+    /// order without an ID, holding the total size of the level's orders, beside their count.
+    #[must_use]
+    pub fn to_depth(
+        &self,
+        depth: Option<usize>,
+        ts_event: UnixNanos,
+        ts_init: UnixNanos,
+    ) -> OrderBookDepth {
+        let aggregate = |level: &BookLevel| {
+            let size: Quantity = level.iter().map(|order| order.size).sum();
+            let order = BookOrder::new(level.side(), level.price.value, size, 0);
+            (order, u32::try_from(level.len()).unwrap_or(u32::MAX))
+        };
+        let (bids, bid_counts): (Vec<_>, Vec<_>) = self.bids(depth).map(aggregate).unzip();
+        let (asks, ask_counts): (Vec<_>, Vec<_>) = self.asks(depth).map(aggregate).unzip();
+
+        OrderBookDepth::new(
+            self.instrument_id,
+            bids,
+            asks,
+            bid_counts,
+            ask_counts,
+            0,
+            self.sequence,
+            ts_event,
+            ts_init,
+        )
     }
 
     /// Replaces current book state with a depth snapshot.
@@ -1245,6 +1272,18 @@ impl OrderBook {
         levels
             .get(&book_price)
             .map_or_else(Vec::new, BookLevel::get_orders)
+    }
+
+    /// Returns the resting order with the `order_id` on the `side` of the book, if present.
+    ///
+    /// The `side` is that of the resting order: `Buy` reads the bids, unlike
+    /// [`Self::get_orders_at_level`], whose side is that of an incoming order.
+    #[must_use]
+    pub fn get_order(&self, order_id: OrderId, side: OrderSide) -> Option<&BookOrder> {
+        match side {
+            OrderSide::Buy => self.bids.get_order(order_id),
+            OrderSide::Sell => self.asks.get_order(order_id),
+        }
     }
 
     /// Simulates fills for an order, returning list of (price, quantity) tuples.

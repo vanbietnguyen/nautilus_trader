@@ -2630,15 +2630,19 @@ fn test_request_book_depth_catalog_only_serves_from_disk(
     advance_clock_to(&clock, 10_000_000_000);
     let mut data_engine = DataEngine::new(clock, cache, None);
 
-    let _catalog_dir = register_depth_catalog_with_depths(
+    let catalog_dir = register_depth_catalog_with_depths(
         &mut data_engine,
         "depth-catalog-only",
-        &[
-            book_depth_at(instrument_id, 1_000),
-            book_depth_at(instrument_id, 2_000),
-        ],
-        Some((1_000, 2_000)),
+        &[book_depth_at(instrument_id, 1_000)],
+        Some((1_000, 1_499)),
     );
+    let second_file = book_depth_at(instrument_id, 2_000);
+    ParquetDataCatalog::builder()
+        .uri(catalog_dir.path())
+        .build()
+        .unwrap()
+        .write_to_parquet(&[second_file], Some(1_500.into()), Some(2_000.into()), None)
+        .unwrap();
 
     let parent_id = UUID4::new();
     let (handler, saver) =
