@@ -148,7 +148,7 @@ Every adapter must produce these outcomes, whichever
 | Missing or late snapshot    | The snapshot deadline starts or retries recovery. A snapshot accepted between attempts ends it.                                                         |
 | Recovery cannot start       | The book stays unowned and requests recovery again on its next frame. A refused task cancels its claimed episode.                                       |
 | Rejected replacement        | Recovery retries. An error the classifier marks permanent skips the budget and retries at the ceiling.                                                  |
-| Retry budget exhausted      | One error log, then retries at the ceiling until a snapshot is accepted.                                                                                |
+| Retry budget exhausted      | One warning, then retries at the ceiling until a snapshot is accepted.                                                                                  |
 | Reconnect mid-recovery      | The running recovery keeps its budget, ownership, and in-flight write, and its next ceiling wait ends at once. Other books resync from fresh snapshots. |
 | Unsubscribe during recovery | Recovery and its pending writes stop, and the book emits nothing further.                                                                               |
 
