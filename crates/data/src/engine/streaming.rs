@@ -1470,7 +1470,8 @@ impl DataEngine {
                     catalog.query_batch(
                         &CatalogQuery::new(NautilusDataType::OrderBookDepth)
                             .with_identifiers(Some(vec![cmd.single_instrument_id()?.to_string()]))
-                            .with_range(Some(start_ns), Some(end_ns)),
+                            .with_range(Some(start_ns), Some(end_ns))
+                            .with_params(Some(per_file_params())),
                     )?,
                 )?;
                 build_book_depth_catalog_response(
@@ -1539,15 +1540,11 @@ impl DataEngine {
             anyhow::anyhow!("Catalog {catalog_name} disappeared between intervals query and read")
         })?;
 
-        let per_file = Params::new(IndexMap::from([(
-            QUERY_OPTIMIZE_FILE_LOADING.to_owned(),
-            Value::Bool(false),
-        )]));
         let query = |data_type| {
             CatalogQuery::new(data_type)
                 .with_identifiers(Some(vec![identifier.clone()]))
                 .with_range(Some(start_ns), Some(end_ns))
-                .with_params(Some(per_file.clone()))
+                .with_params(Some(per_file_params()))
         };
         let trades = catalog.query_batch_session(&query(NautilusDataType::TradeTick), None)?;
         let quotes = catalog.query_batch_session(&query(NautilusDataType::QuoteTick), None)?;
@@ -2201,6 +2198,17 @@ fn catalog_missing_intervals(
         key.catalog_data_type(),
         key.identifier.as_deref(),
     )
+}
+
+/// Returns the catalog query params that read each file as its own table, as it is reached.
+///
+/// Read as one table, an instrument's folder costs memory out of proportion to a short range: a day
+/// of 200-level depth requested a quarter hour at a time held 2 GB that way and 0.2 GB per file.
+fn per_file_params() -> Params {
+    Params::new(IndexMap::from([(
+        QUERY_OPTIMIZE_FILE_LOADING.to_owned(),
+        Value::Bool(false),
+    )]))
 }
 
 fn tick_catalog_query(
