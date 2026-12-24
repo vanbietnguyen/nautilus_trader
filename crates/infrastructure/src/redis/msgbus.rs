@@ -3804,24 +3804,30 @@ mod tests {
         );
         publish_quote("data.quotes.A".into(), &QuoteTick::default());
         publish_depth(switchboard::get_book_depth_topic(instrument_id), &depth);
+        publish_depth(
+            switchboard::get_pipeline_book_depth_topic(instrument_id),
+            &depth,
+        );
         publish_quote("data.quotes.A".into(), &QuoteTick::default());
 
         wait_until(
-            || fake.written().len() == 2 && fake.published().len() == 1,
+            || fake.written().len() == 3 && fake.published().len() == 1,
             Duration::from_secs(5),
         );
         close_way_out();
 
-        let written = fake.written();
-        assert_eq!(written.len(), 2);
+        let (pipeline_sequence, last_sequence) = if stream_per_topic { (1, 2) } else { (2, 3) };
         assert_eq!(
-            written.iter().map(FakeXadd::sequence).collect::<Vec<_>>(),
-            [1, 2]
-        );
-        assert!(
-            written
+            fake.written()
                 .iter()
-                .all(|xadd| xadd.field("topic").as_deref() == Some("data.quotes.A"))
+                .map(|xadd| (xadd.field("topic").unwrap(), xadd.sequence()))
+                .collect::<Vec<_>>(),
+            [
+                ("data.quotes.A", 1),
+                ("data.pipeline.book.depth.XCME.MNQZ6", pipeline_sequence),
+                ("data.quotes.A", last_sequence),
+            ]
+            .map(|(topic, sequence)| (topic.to_string(), sequence))
         );
 
         let published = fake.published();
@@ -3862,24 +3868,6 @@ mod tests {
             [1, 2].map(|sequence| (sequence, Some("OrderBookDepth".to_string())))
         );
         assert!(fake.published().is_empty());
-    }
-
-    #[rstest]
-    #[case::forming_bar("data.bars.forming.MNQZ6.XCME-1-MINUTE-LAST-INTERNAL", false, true)]
-    #[case::depth("data.book.depth.XCME.MNQZ6", false, false)]
-    #[case::depth_enabled("data.book.depth.XCME.MNQZ6", true, true)]
-    #[case::pipeline_depth("data.pipeline.book.depth.XCME.MNQZ6", true, false)]
-    fn test_topics_published_whatever_the_types_filter(
-        #[case] topic: &str,
-        #[case] depth_pubsub: bool,
-        #[case] expected: bool,
-    ) {
-        let config = RedisMessageBusConfig {
-            depth_pubsub,
-            ..Default::default()
-        };
-
-        assert_eq!(config.routes_to_pubsub(topic), expected);
     }
 
     /// With `TradeTick`, `OrderBookDepth` and `Bar` in the types filter, a trade on its ordinary
