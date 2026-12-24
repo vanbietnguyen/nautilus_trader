@@ -2355,6 +2355,14 @@ impl BarAggregator for TimeBarAggregator {
 
         if accepted {
             self.core.builder.update(price, size, ts_init);
+        } else if !self.historical_mode {
+            // Named one by one, so a run can count what its closed intervals left out of the bars
+            log::warn!(
+                "{} refused a live update stamped {ts_init}: its last close was {}, \
+                 price {price}, size {size}",
+                self.bar_type(),
+                self.last_close_ns.unwrap_or_default(),
+            );
         }
     }
 
