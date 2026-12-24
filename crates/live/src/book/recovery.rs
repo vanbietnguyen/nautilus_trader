@@ -34,7 +34,7 @@
 //! interval that doubles from one minute to fifteen minutes, which bounds subscription traffic for
 //! a book that keeps failing. Each such attempt is bounded by `max(snapshot_timeout, 60 seconds)`,
 //! so a stalled write or a disabled snapshot deadline cannot end the retries. The runner logs the
-//! transition as an error, each later failed attempt as a warning, and completion as info.
+//! transition and each later failed attempt as a warning, and completion as info.
 //!
 //! # Adapters
 //!
@@ -196,7 +196,7 @@ impl<E: Clone + std::error::Error> BookRecovery<E> {
                 return;
             }
 
-            log::error!(
+            log::warn!(
                 "Book recovery for {book} did not complete within its retry budget; retrying at \
                  intervals growing from {}s to {}s until a snapshot is accepted: {e}",
                 RETRY_DELAY_CEILING_INITIAL_MS / 1_000,
