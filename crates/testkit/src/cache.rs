@@ -62,6 +62,7 @@ struct TestCacheDatabaseState {
     fail_update_strategy: bool,
     fail_update_position: bool,
     fail_update_position_id: Option<PositionId>,
+    fail_close: bool,
     updated_positions: Vec<Position>,
 }
 
@@ -169,6 +170,11 @@ impl TestCacheDatabaseControl {
         self.state.lock().fail_update_position_id = position_id;
     }
 
+    /// Configures the database close to fail.
+    pub fn set_fail_close(&self, fail: bool) {
+        self.state.lock().fail_close = fail;
+    }
+
     /// Returns the positions persisted by successful updates, in update order.
     #[must_use]
     pub fn updated_positions(&self) -> Vec<Position> {
@@ -186,6 +192,11 @@ pub struct TestCacheDatabase {
 impl CacheDatabaseAdapter for TestCacheDatabase {
     fn close(&mut self) -> anyhow::Result<()> {
         self.control.record("database.close");
+
+        if self.control.state.lock().fail_close {
+            anyhow::bail!("database close failed");
+        }
+
         Ok(())
     }
 

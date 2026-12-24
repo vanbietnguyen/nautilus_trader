@@ -2389,6 +2389,23 @@ mod lifecycle_tests {
     }
 
     #[rstest]
+    fn test_try_dispose_returns_a_failed_cache_database_close() {
+        let (database, control) = TestCacheDatabaseControl::create();
+        control.set_fail_close(true);
+        let mut kernel = NautilusKernelBuilder::default()
+            .with_cache_database(Box::new(database))
+            .build()
+            .unwrap();
+
+        let error = kernel.try_dispose().unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Failed to close database during dispose: database close failed"
+        );
+    }
+
+    #[rstest]
     fn test_start_trader_starts_order_emulator_for_cached_emulated_orders() {
         let mut kernel = NautilusKernelBuilder::default().build().unwrap();
         let data_commands = register_data_command_handler("DataEngine.queue_execute.kernel_start");
