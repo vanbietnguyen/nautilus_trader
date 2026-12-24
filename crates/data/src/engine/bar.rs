@@ -21,37 +21,44 @@ use nautilus_common::{
     cache::Cache,
     clock::{Clock, VirtualClock},
     messages::data::{
-        BarsResponse, DataResponseEnvelope, PARAMS_AVAILABLE_END, QuotesResponse, SubscribeBars,
-        SubscribeCommand, TradesResponse,
+        BarsResponse, DataResponseEnvelope, PARAMS_AVAILABLE_END, QuoteRouting, QuotesResponse,
+        SubscribeBars, SubscribeCommand, SubscribeIndexPrices, SubscribeMarkPrices, TradesResponse,
+        quote_routing,
     },
     msgbus::{self, MStr, Topic, TypedHandler},
+    timer::TimeEventHandler,
 };
 use nautilus_core::{
     DurationNanos, Params, UUID4, UnixNanos,
     datetime::{NANOSECONDS_IN_MILLISECOND, get_timezone},
 };
 use nautilus_model::{
-    data::{Bar, BarType, QuoteTick, TradeTick},
+    data::{Bar, BarType, HasTsInit, IndexPriceUpdate, MarkPriceUpdate, QuoteTick, TradeTick},
     identifiers::{ClientId, InstrumentId},
+    types::Quantity,
 };
 
 use super::{
-    AggregationSource, BAR_AGGREGATOR_PRIORITY, BarAggregation, BarAggregator, BarBarHandler,
-    BarQuoteHandler, BarTradeHandler, DataCommand, DataEngine, DataResponse, Instrument,
-    InstrumentAny, PriceType, RangeBarAggregator, RangeInclusiveBarAggregator, Rc, RefCell,
-    RenkoBarAggregator, RequestBarAggregation, RequestCommand, SubscribeQuotes, SubscribeTrades,
-    TickBarAggregator, TickImbalanceBarAggregator, TickRunsBarAggregator, TimeBarAggregator,
-    UnsubscribeBars, UnsubscribeCommand, UnsubscribeQuotes, UnsubscribeTrades, ValueBarAggregator,
-    ValueImbalanceBarAggregator, ValueRunsBarAggregator, VolumeBarAggregator,
+    BAR_AGGREGATOR_PRIORITY, BarAggregation, BarAggregator, BarBarHandler, BarQuoteHandler,
+    BarTradeHandler, DataCommand, DataEngine, DataResponse, Instrument, Price, PriceType,
+    RangeBarAggregator, RangeInclusiveBarAggregator, Rc, RefCell, RenkoBarAggregator,
+    RequestBarAggregation, RequestCommand, SubscribeQuotes, SubscribeTrades, TickBarAggregator,
+    TickImbalanceBarAggregator, TickRunsBarAggregator, TimeBarAggregator, UnsubscribeBars,
+    ValueBarAggregator, ValueImbalanceBarAggregator, ValueRunsBarAggregator, VolumeBarAggregator,
     VolumeImbalanceBarAggregator, VolumeRunsBarAggregator,
     handlers::{Released, WarmupBuffer, WarmupData},
     has_continuous_future_params, has_time_range_pipeline_params, log_error_on_cache_insert,
     process_engine_bar, request_bar_aggregation_from_params, request_params,
-    requests::{FILTER_EXPR, INTERLEAVE, INTERLEAVE_REFUSED, time_zone_from_params},
+    requests::{
+        FILTER_EXPR, INTERLEAVE, INTERLEAVE_REFUSED, time_zone_from_params,
+        validate_reference_bar_sources,
+    },
     responses::{parent_request_window, quotes_part},
     switchboard,
+    synthetic::synthetic_size,
     time_range::TIME_RANGE_POINT_DATA,
 };
+use crate::aggregation::TIME_BAR_TIMER_PREFIX;
 
 /// An interleaving request's own state, from before its aggregators start until its bars and its
 /// one terminal are out.
@@ -281,6 +288,40 @@ impl DataEngine {
         Ok(())
     }
 
+    /// Returns whether a registered tick-sourced bar closes before replay data at the same time.
+    ///
+    /// `is_replayed` identifies bar types supplied by the replay input.
+    #[must_use]
+    pub fn is_time_bar_close_before_data(
+        &self,
+        handler: &TimeEventHandler,
+        is_replayed: impl Fn(BarType) -> bool,
+    ) -> bool {
+        let Some(bar_type) = handler
+            .event
+            .name
+            .strip_prefix(TIME_BAR_TIMER_PREFIX)
+            .and_then(|name| name.parse::<BarType>().ok())
+        else {
+            return false;
+        };
+
+        let key = bar_aggregator_key(bar_type, None);
+        if self.bar_aggregators_pending_stop.contains(&key) {
+            return false;
+        }
+
+        self.bar_aggregators.get(&key).is_some_and(|aggregator| {
+            aggregator
+                .borrow()
+                .as_any()
+                .downcast_ref::<TimeBarAggregator>()
+                .is_some_and(|bar| {
+                    bar.closes_before_data(handler.event.ts_event, &handler.callback, &is_replayed)
+                })
+        })
+    }
+
     /// Prepares the aggregators of `request_id` (for a pipeline, its parent) as `state`
     /// describes them. Without `update_subscriptions` they are the request's own and end with it,
     /// on a replay (see [`RequestReplay`]) whose window [`Self::open_request_replay`] records.
@@ -336,6 +377,13 @@ impl DataEngine {
             return Ok(());
         };
         state.end = parent_request_window(Some(req)).1;
+
+        let source = match req {
+            RequestCommand::Bars(command) => Some(command.single_bar_type()?),
+            _ => None,
+        };
+
+        validate_reference_bar_sources(&state.bar_types, source)?;
 
         // The entry exists before the aggregators that deliver into it
         if state.interleave {
@@ -395,8 +443,12 @@ impl DataEngine {
         let owner = self
             .time_range_pipeline_parent_request_id
             .get(&request_id)
-            .or_else(|| self.continuous_future_parent_request_id.get(&request_id))
             .copied()
+            .or_else(|| {
+                self.continuous_future_child_requests
+                    .get(&request_id)
+                    .map(|(parent, _)| *parent)
+            })
             .unwrap_or(request_id);
 
         if let Some(replay) = self.request_replays.get_mut(&owner) {
@@ -476,7 +528,8 @@ impl DataEngine {
     /// clock for a datum: arms it at `ts` when it is not armed yet, otherwise fires every
     /// deadline strictly before `ts` (see [`Self::drive_replay`]), then sets the replay clock
     /// to `ts`. A deadline at `ts` stays armed until a later record or the end of coverage, so
-    /// it fires after every record of its instant. The clock never moves back: a record stamped
+    /// it fires after every record of its instant (a right-open time bar does not wait for it:
+    /// the first record stamped at its close ends it). The clock never moves back: a record stamped
     /// before it fires nothing and is the builders' stale case. Does nothing for a request
     /// without a replay.
     pub(super) fn replay_until(&mut self, request_id: UUID4, ts: UnixNanos) {
@@ -760,8 +813,18 @@ impl DataEngine {
 
             self.finish_historical_bar_aggregator(&key, has_live_handlers, drain_through);
 
+            let live_bar_type =
+                self.subscriptions_bar_aggregation
+                    .get(&key.0)
+                    .map_or(bar_type, |subscription| {
+                        subscription
+                            .command
+                            .single_bar_type()
+                            .expect("retained aggregation has one bar type")
+                    });
+
             let keep_running = has_live_handlers
-                && match self.setup_bar_aggregator(bar_type, false, None) {
+                && match self.setup_bar_aggregator(live_bar_type, false, None) {
                     Ok(()) => true,
                     Err(e) => {
                         log::error!(
@@ -976,7 +1039,9 @@ impl DataEngine {
     /// with the identity of the answer's `trades` and entering the cache as it is sent (see
     /// [`send_interleaved_bars`]); the quotes before them are sent first, as one part. A close
     /// at the quote's own instant stays armed, so the quote comes before the bar closing then,
-    /// as a backtest runs a timer due at a datum's stamp after that datum. Otherwise the quotes
+    /// as a backtest runs a timer due at a datum's stamp after that datum (a left-open bar; a
+    /// backtest closes a right-open bar before the data stamped at its close, and here the quote
+    /// still comes first). Otherwise the quotes
     /// go out as before: in their order, each stretch one quotes part through the route, which
     /// caches it. Any other request's run goes out whole.
     ///
@@ -1138,7 +1203,10 @@ impl DataEngine {
         for bar_type in &state.bar_types {
             if bar_type.is_composite()
                 || bar_type.instrument_id() != quote.instrument_id
-                || bar_type.spec().price_type == PriceType::Last
+                || !matches!(
+                    bar_type.spec().price_type,
+                    PriceType::Bid | PriceType::Ask | PriceType::Mid,
+                )
             {
                 continue;
             }
@@ -1250,15 +1318,17 @@ impl DataEngine {
             .single_bar_type()
             .expect("native engine receives one bar type");
 
-        match bar_type.aggregation_source() {
-            AggregationSource::Internal => self.start_bar_aggregation(cmd)?,
-            AggregationSource::External => {
-                if bar_type.instrument_id().is_synthetic() {
-                    anyhow::bail!(
-                        "Cannot subscribe for externally aggregated synthetic instrument bar data"
-                    );
-                }
-            }
+        if bar_type.instrument_id().is_synthetic()
+            && (bar_type.is_externally_aggregated()
+                || bar_type.composite().is_externally_aggregated())
+        {
+            anyhow::bail!(
+                "Cannot subscribe for externally aggregated synthetic instrument bar data"
+            );
+        }
+
+        if bar_type.is_internally_aggregated() {
+            self.start_bar_aggregation(cmd)?;
         }
 
         Ok(())
@@ -1272,6 +1342,14 @@ impl DataEngine {
         // Don't remove aggregator if other exact-topic subscribers still exist
         let topic = switchboard::get_bars_topic(bar_type.standard());
         if msgbus::exact_subscriber_count_bars(topic) > 0 {
+            return;
+        }
+
+        if self
+            .continuous_future_subscriptions
+            .contains_key(&bar_type.standard())
+        {
+            self.unsubscribe_continuous_future_bars(cmd);
             return;
         }
 
@@ -1314,9 +1392,17 @@ impl DataEngine {
 
             match result {
                 Ok(()) => {
-                    self.subscriptions_bar_aggregation
-                        .remove(&bar_type.standard());
-                    self.unsubscribe_bar_aggregator(&command);
+                    if let Some(subscription) = self
+                        .subscriptions_bar_aggregation
+                        .remove(&bar_type.standard())
+                        && let Some(source) = subscription.source
+                    {
+                        self.release_source_subscription(
+                            source,
+                            command.ts_init,
+                            Some(command.command_id),
+                        );
+                    }
                 }
                 Err(e) => log::error!("Error stopping bar aggregator for {bar_type}: {e}"),
             }
@@ -1367,8 +1453,10 @@ impl DataEngine {
 
     fn create_bar_aggregator(
         &self,
-        instrument: &InstrumentAny,
         bar_type: BarType,
+        price_precision: u8,
+        size_precision: u8,
+        price_increment: Price,
         skip_first_non_full_bar: Option<bool>,
         time_zone: TimeZone,
     ) -> Box<dyn BarAggregator> {
@@ -1381,10 +1469,6 @@ impl DataEngine {
 
         let clock = Rc::clone(&self.clock);
         let config = self.config.clone();
-
-        let price_precision = instrument.price_precision();
-        let size_precision = instrument.size_precision();
-
         if bar_type.spec().is_time_aggregated() {
             let time_bars_origin_offset = config
                 .time_bars_origin_offset
@@ -1465,14 +1549,14 @@ impl DataEngine {
                     bar_type,
                     price_precision,
                     size_precision,
-                    instrument.price_increment(),
+                    price_increment,
                     handler,
                 )) as Box<dyn BarAggregator>,
                 BarAggregation::Range => Box::new(RangeBarAggregator::new(
                     bar_type,
                     price_precision,
                     size_precision,
-                    instrument.price_increment(),
+                    price_increment,
                     time_zone,
                     config
                         .time_bars_origin_offset
@@ -1486,7 +1570,7 @@ impl DataEngine {
                     bar_type,
                     price_precision,
                     size_precision,
-                    instrument.price_increment(),
+                    price_increment,
                     time_zone,
                     config
                         .time_bars_origin_offset
@@ -1510,6 +1594,13 @@ impl DataEngine {
         skip_first_non_full_bar: Option<bool>,
         time_zone: Option<TimeZone>,
     ) -> anyhow::Result<()> {
+        let spec = bar_type.spec();
+        anyhow::ensure!(
+            !matches!(spec.price_type, PriceType::Mark | PriceType::Index)
+                || spec.is_time_aggregated(),
+            "Cannot aggregate {bar_type}: MARK and INDEX require time aggregation",
+        );
+
         let key = bar_aggregator_key(bar_type, request_id);
         let time_zone = self.bar_aggregator_time_zone(time_zone)?;
 
@@ -1522,21 +1613,35 @@ impl DataEngine {
             return Ok(());
         }
 
-        let instrument = {
+        let id = bar_type.instrument_id();
+
+        let (price_precision, size_precision, price_increment) = {
             let cache = self.cache.borrow();
-            cache
-                .instrument(&bar_type.instrument_id())
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "Cannot start bar aggregation: no instrument found for {}",
-                        bar_type.instrument_id(),
-                    )
-                })?
-                .clone()
+            if let Some(instrument) = cache.instrument(&id) {
+                (
+                    instrument.price_precision(),
+                    instrument.size_precision(),
+                    instrument.price_increment(),
+                )
+            } else if let Some(synthetic) = cache.synthetic(&id) {
+                (
+                    synthetic.price_precision,
+                    synthetic_size().precision,
+                    synthetic.price_increment,
+                )
+            } else {
+                anyhow::bail!("Cannot start bar aggregation: no instrument found for {id}");
+            }
         };
 
-        let aggregator =
-            self.create_bar_aggregator(&instrument, bar_type, skip_first_non_full_bar, time_zone);
+        let aggregator = self.create_bar_aggregator(
+            bar_type,
+            price_precision,
+            size_precision,
+            price_increment,
+            skip_first_non_full_bar,
+            time_zone,
+        );
         debug_assert_eq!(
             aggregator.bar_type(),
             key.0,
@@ -1597,12 +1702,25 @@ impl DataEngine {
             .is_some_and(|aggregator| aggregator.borrow().is_running())
             && self.bar_aggregator_handlers.contains_key(&key)
         {
-            if let Some(source_command) = self
-                .subscriptions_bar_aggregation
-                .get(&bar_type.standard())
-                .and_then(|subscription| subscription.source.clone())
+            // Engine-owned sources have one owner per bar aggregator.
+            if !bar_type.instrument_id().is_synthetic()
+                && let Some(source_command) = self
+                    .subscriptions_bar_aggregation
+                    .get(&bar_type.standard())
+                    .and_then(|subscription| subscription.source.clone())
             {
-                self.execute(DataCommand::Subscribe(source_command));
+                if let SubscribeCommand::Quotes(quotes) = &source_command
+                    && quote_routing(
+                        &quotes.instrument_ids,
+                        quotes.client_id.as_ref(),
+                        quotes.params.as_ref(),
+                        &self.cache.borrow(),
+                    )? == QuoteRouting::Spread
+                {
+                    self.subscribe_spread_quotes(quotes, false);
+                } else {
+                    self.retry_source_subscription(source_command);
+                }
             }
 
             log::debug!("Reusing running bar aggregator for {bar_type}");
@@ -1675,9 +1793,6 @@ impl DataEngine {
         aggregator: &Rc<RefCell<Box<dyn BarAggregator>>>,
         defer: bool,
     ) {
-        // Subscribe to underlying data topics
-        let mut subscriptions = Vec::new();
-
         let bar_type_std = bar_type.standard();
         let forming_interval_ns = self
             .config
@@ -1696,62 +1811,86 @@ impl DataEngine {
             }
         });
 
-        if bar_type.is_composite() {
-            let topic = switchboard::get_bars_topic(bar_type.composite());
-            let buffer = warmup.and_then(Bar::warmup_buffer).cloned();
+        let input = BarInput::from(bar_type);
+        let subscription = match input {
+            BarInput::Bar(source) => {
+                let topic = switchboard::get_bars_topic(source);
+                let buffer = warmup.and_then(Bar::warmup_buffer).cloned();
 
-            let handler = TypedHandler::new(
-                BarBarHandler::new(aggregator, bar_type_std)
-                    .with_warmup(buffer)
-                    .with_forming(forming_interval_ns),
-            );
+                let handler = TypedHandler::new(
+                    BarBarHandler::new(aggregator, bar_type_std)
+                        .with_warmup(buffer)
+                        .with_forming(forming_interval_ns),
+                );
 
-            msgbus::subscribe_bars(topic.into(), handler.clone(), None);
-            subscriptions.push(BarAggregatorSubscription::Bar { topic, handler });
-        } else if bar_type.spec().price_type == PriceType::Last {
-            let topic = switchboard::get_trades_topic(bar_type.instrument_id());
-            let buffer = warmup.and_then(TradeTick::warmup_buffer).cloned();
+                msgbus::subscribe_bars(topic.into(), handler.clone(), None);
+                BarAggregatorSubscription::Bar { topic, handler }
+            }
+            BarInput::Trade => {
+                let topic = switchboard::get_trades_topic(bar_type.instrument_id());
+                let buffer = warmup.and_then(TradeTick::warmup_buffer).cloned();
 
-            let handler = TypedHandler::new(
-                BarTradeHandler::new(aggregator, bar_type_std)
-                    .with_warmup(buffer)
-                    .with_forming(forming_interval_ns),
-            );
+                let handler = TypedHandler::new(
+                    BarTradeHandler::new(aggregator, bar_type_std)
+                        .with_warmup(buffer)
+                        .with_forming(forming_interval_ns),
+                );
 
-            msgbus::subscribe_trades(topic.into(), handler.clone(), Some(BAR_AGGREGATOR_PRIORITY));
-            subscriptions.push(BarAggregatorSubscription::Trade { topic, handler });
-        } else {
-            // Warn if imbalance/runs aggregation is wired to quotes (needs aggressor_side from trades)
-            if matches!(
-                bar_type.spec().aggregation,
-                BarAggregation::TickImbalance
-                    | BarAggregation::VolumeImbalance
-                    | BarAggregation::ValueImbalance
-                    | BarAggregation::TickRuns
-                    | BarAggregation::VolumeRuns
-                    | BarAggregation::ValueRuns
-            ) {
-                log::warn!(
-                    "Bar type {bar_type} uses imbalance/runs aggregation which requires trade \
+                msgbus::subscribe_trades(
+                    topic.into(),
+                    handler.clone(),
+                    Some(BAR_AGGREGATOR_PRIORITY),
+                );
+                BarAggregatorSubscription::Trade { topic, handler }
+            }
+            BarInput::Quote => {
+                // Warn if imbalance/runs aggregation is wired to quotes (needs aggressor_side from trades)
+                if matches!(
+                    bar_type.spec().aggregation,
+                    BarAggregation::TickImbalance
+                        | BarAggregation::VolumeImbalance
+                        | BarAggregation::ValueImbalance
+                        | BarAggregation::TickRuns
+                        | BarAggregation::VolumeRuns
+                        | BarAggregation::ValueRuns
+                ) {
+                    log::warn!(
+                        "Bar type {bar_type} uses imbalance/runs aggregation which requires trade \
                      data with `aggressor_side`, but `price_type` is not LAST so it will receive \
                      quote data: bars will not emit correctly",
+                    );
+                }
+
+                let topic = switchboard::get_quotes_topic(bar_type.instrument_id());
+                let buffer = warmup.and_then(QuoteTick::warmup_buffer).cloned();
+
+                let handler = TypedHandler::new(
+                    BarQuoteHandler::new(aggregator, bar_type_std)
+                        .with_warmup(buffer)
+                        .with_forming(forming_interval_ns),
                 );
+
+                msgbus::subscribe_quotes(
+                    topic.into(),
+                    handler.clone(),
+                    Some(BAR_AGGREGATOR_PRIORITY),
+                );
+                BarAggregatorSubscription::Quote { topic, handler }
             }
+            BarInput::Mark | BarInput::Index => {
+                subscribe_reference_price(input, aggregator, bar_type, warmup)
+            }
+        };
 
-            let topic = switchboard::get_quotes_topic(bar_type.instrument_id());
-            let buffer = warmup.and_then(QuoteTick::warmup_buffer).cloned();
-
-            let handler = TypedHandler::new(
-                BarQuoteHandler::new(aggregator, bar_type_std)
-                    .with_warmup(buffer)
-                    .with_forming(forming_interval_ns),
-            );
-
-            msgbus::subscribe_quotes(topic.into(), handler.clone(), Some(BAR_AGGREGATOR_PRIORITY));
-            subscriptions.push(BarAggregatorSubscription::Quote { topic, handler });
+        if let Some(aggregator) = aggregator
+            .borrow_mut()
+            .as_any_mut()
+            .downcast_mut::<TimeBarAggregator>()
+        {
+            aggregator.set_subscription_source(!bar_type.is_composite());
         }
 
-        self.bar_aggregator_handlers.insert(key, subscriptions);
+        self.bar_aggregator_handlers.insert(key, vec![subscription]);
     }
 
     fn subscribe_bar_aggregator(&mut self, cmd: &SubscribeBars) -> Option<SubscribeCommand> {
@@ -1770,45 +1909,64 @@ impl DataEngine {
             return None;
         }
 
-        if bar_type.is_composite() {
-            let composite_bar_type = bar_type.composite();
-            if composite_bar_type.is_externally_aggregated() {
-                let subscribe = SubscribeBars::new(
-                    composite_bar_type,
-                    cmd.client_id,
-                    cmd.venue,
-                    UUID4::new(),
-                    cmd.ts_init,
-                    Some(cmd.command_id),
-                    cmd.params.clone(),
-                );
-                return Some(SubscribeCommand::Bars(subscribe));
-            }
-        } else if bar_type.spec().price_type == PriceType::Last {
-            let subscribe = SubscribeTrades::new(
-                bar_type.instrument_id(),
-                cmd.client_id,
-                cmd.venue,
-                UUID4::new(),
-                cmd.ts_init,
-                Some(cmd.command_id),
-                cmd.params.clone(),
-            );
-            return Some(SubscribeCommand::Trades(subscribe));
-        } else {
-            let subscribe = SubscribeQuotes::new(
-                bar_type.instrument_id(),
-                cmd.client_id,
-                cmd.venue,
-                UUID4::new(),
-                cmd.ts_init,
-                Some(cmd.command_id),
-                cmd.params.clone(),
-            );
-            return Some(SubscribeCommand::Quotes(subscribe));
-        }
+        let instrument_id = bar_type.instrument_id();
+        let command_id = UUID4::new();
+        let correlation_id = Some(cmd.command_id);
+        let params = cmd.params.clone();
+        let (client, venue, ts) = (cmd.client_id, cmd.venue, cmd.ts_init);
 
-        None
+        let source = match BarInput::from(bar_type) {
+            BarInput::Bar(source) if source.is_externally_aggregated() => {
+                SubscribeCommand::Bars(SubscribeBars::new(
+                    source,
+                    client,
+                    venue,
+                    command_id,
+                    ts,
+                    correlation_id,
+                    params,
+                ))
+            }
+            BarInput::Bar(_) => return None,
+            BarInput::Quote => SubscribeCommand::Quotes(SubscribeQuotes::new(
+                instrument_id,
+                client,
+                venue,
+                command_id,
+                ts,
+                correlation_id,
+                params,
+            )),
+            BarInput::Trade => SubscribeCommand::Trades(SubscribeTrades::new(
+                instrument_id,
+                client,
+                venue,
+                command_id,
+                ts,
+                correlation_id,
+                params,
+            )),
+            BarInput::Mark => SubscribeCommand::MarkPrices(SubscribeMarkPrices::new(
+                instrument_id,
+                client,
+                venue,
+                command_id,
+                ts,
+                correlation_id,
+                params,
+            )),
+            BarInput::Index => SubscribeCommand::IndexPrices(SubscribeIndexPrices::new(
+                instrument_id,
+                client,
+                venue,
+                command_id,
+                ts,
+                correlation_id,
+                params,
+            )),
+        };
+
+        Some(source)
     }
 
     /// Sets up a bar aggregator.
@@ -1953,56 +2111,6 @@ impl DataEngine {
         }
     }
 
-    fn unsubscribe_bar_aggregator(&mut self, cmd: &UnsubscribeBars) {
-        let bar_type = cmd
-            .single_bar_type()
-            .expect("native engine receives one bar type");
-
-        if bar_type.is_composite() {
-            let composite_bar_type = bar_type.composite();
-            if composite_bar_type.is_externally_aggregated() {
-                let unsubscribe = UnsubscribeBars::new(
-                    composite_bar_type,
-                    cmd.client_id,
-                    cmd.venue,
-                    UUID4::new(),
-                    cmd.ts_init,
-                    Some(cmd.command_id),
-                    cmd.params.clone(),
-                );
-                self.execute(DataCommand::Unsubscribe(UnsubscribeCommand::Bars(
-                    unsubscribe,
-                )));
-            }
-        } else if bar_type.spec().price_type == PriceType::Last {
-            let unsubscribe = UnsubscribeTrades::new(
-                bar_type.instrument_id(),
-                cmd.client_id,
-                cmd.venue,
-                UUID4::new(),
-                cmd.ts_init,
-                Some(cmd.command_id),
-                cmd.params.clone(),
-            );
-            self.execute(DataCommand::Unsubscribe(UnsubscribeCommand::Trades(
-                unsubscribe,
-            )));
-        } else {
-            let unsubscribe = UnsubscribeQuotes::new(
-                bar_type.instrument_id(),
-                cmd.client_id,
-                cmd.venue,
-                UUID4::new(),
-                cmd.ts_init,
-                Some(cmd.command_id),
-                cmd.params.clone(),
-            );
-            self.execute(DataCommand::Unsubscribe(UnsubscribeCommand::Quotes(
-                unsubscribe,
-            )));
-        }
-    }
-
     pub(super) fn clear_bar_aggregators(&mut self) {
         let keys: Vec<BarAggregatorKey> = self.bar_aggregators.keys().copied().collect();
         for (bar_type, request_id) in keys {
@@ -2044,20 +2152,100 @@ impl DataEngine {
         // Unsubscribe any registered message handlers
         if let Some(subs) = self.bar_aggregator_handlers.remove(key) {
             for sub in subs {
-                match sub {
-                    BarAggregatorSubscription::Bar { topic, handler } => {
-                        msgbus::unsubscribe_bars(topic.into(), &handler);
-                    }
-                    BarAggregatorSubscription::Trade { topic, handler } => {
-                        msgbus::unsubscribe_trades(topic.into(), &handler);
-                    }
-                    BarAggregatorSubscription::Quote { topic, handler } => {
-                        msgbus::unsubscribe_quotes(topic.into(), &handler);
-                    }
-                }
+                sub.unsubscribe();
             }
         }
     }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum BarInput {
+    Bar(BarType),
+    Quote,
+    Trade,
+    Mark,
+    Index,
+}
+
+impl From<BarType> for BarInput {
+    fn from(bar_type: BarType) -> Self {
+        if bar_type.is_composite() {
+            return Self::Bar(bar_type.composite());
+        }
+
+        match bar_type.spec().price_type {
+            PriceType::Bid | PriceType::Ask | PriceType::Mid => Self::Quote,
+            PriceType::Last => Self::Trade,
+            PriceType::Mark => Self::Mark,
+            PriceType::Index => Self::Index,
+        }
+    }
+}
+
+pub(super) fn ensure_historical_bar_source(bar_type: BarType) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !bar_type.is_internally_aggregated()
+            || !matches!(BarInput::from(bar_type), BarInput::Mark | BarInput::Index),
+        "Cannot request {bar_type}: historical MARK and INDEX aggregation requires source bars",
+    );
+    Ok(())
+}
+
+fn subscribe_reference_price(
+    input: BarInput,
+    aggregator: &Rc<RefCell<Box<dyn BarAggregator>>>,
+    bar_type: BarType,
+    warmup: Option<&BarAggregatorWarmup>,
+) -> BarAggregatorSubscription {
+    let volume = reference_bar_volume(aggregator.borrow().as_ref());
+    let aggregator = Rc::downgrade(aggregator);
+    let buffer = warmup.and_then(ReferencePrice::warmup_buffer).cloned();
+
+    let update = move |value, ts_init| {
+        let update = ReferencePrice { value, ts_init };
+
+        if buffer.as_ref().is_some_and(|buffer| buffer.hold(&update)) {
+            return;
+        }
+
+        if let Some(aggregator) = aggregator.upgrade() {
+            aggregator.borrow_mut().update(value, volume, ts_init);
+        }
+    };
+
+    let priority = Some(BAR_AGGREGATOR_PRIORITY);
+
+    match input {
+        BarInput::Mark => {
+            let topic = switchboard::get_mark_price_topic(bar_type.instrument_id());
+
+            let handler = TypedHandler::from(move |mark: &MarkPriceUpdate| {
+                update(mark.value, mark.ts_init);
+            });
+
+            msgbus::subscribe_mark_prices(topic.into(), handler.clone(), priority);
+            BarAggregatorSubscription::Mark { topic, handler }
+        }
+        BarInput::Index => {
+            let topic = switchboard::get_index_price_topic(bar_type.instrument_id());
+
+            let handler = TypedHandler::from(move |index: &IndexPriceUpdate| {
+                update(index.value, index.ts_init);
+            });
+
+            msgbus::subscribe_index_prices(topic.into(), handler.clone(), priority);
+            BarAggregatorSubscription::Index { topic, handler }
+        }
+        _ => unreachable!("only reference price inputs have quantity-free updates"),
+    }
+}
+
+fn reference_bar_volume(aggregator: &dyn BarAggregator) -> Quantity {
+    aggregator
+        .as_any()
+        .downcast_ref::<TimeBarAggregator>()
+        .expect("reference prices only feed time bar aggregators")
+        .zero_volume()
 }
 
 #[derive(Clone, Debug)]
@@ -2138,7 +2326,9 @@ fn why_not_fed_by_trades(bar_type: &BarType, instrument_id: InstrumentId) -> Opt
 /// one trade completes, so its aggregators are fed, and produce their bars, in that order.
 ///
 /// Every bar type admitted is fed by the trades (see [`why_not_fed_by_trades`]). A request's
-/// builders build no time bar from a trade: its own run on a replay (see [`RequestReplay`]),
+/// builders build no left-open time bar from a trade (a trade stamped at a right-open bar's
+/// close ends it, and that bar goes out before the trade): its own run on a replay (see
+/// [`RequestReplay`]),
 /// which fires every close before the trade, in close order, ties in timer name order
 /// (`RANGE_BAR_<bar type>` before `TIME_BAR_<bar type>`), and builders kept by request are
 /// advanced before the trade in this order, time bars first; so the key orders only the other
@@ -2251,17 +2441,17 @@ pub(super) enum BarAggregatorWarmup {
     Bar(WarmupBuffer<Bar>),
     Trade(WarmupBuffer<TradeTick>),
     Quote(WarmupBuffer<QuoteTick>),
+    Reference(WarmupBuffer<ReferencePrice>),
 }
 
 impl BarAggregatorWarmup {
     /// Creates the warm-up for the data that `bar_type` aggregates.
     pub(super) fn new(bar_type: BarType) -> Self {
-        if bar_type.is_composite() {
-            Self::Bar(WarmupBuffer::new())
-        } else if bar_type.spec().price_type == PriceType::Last {
-            Self::Trade(WarmupBuffer::new())
-        } else {
-            Self::Quote(WarmupBuffer::new())
+        match BarInput::from(bar_type) {
+            BarInput::Bar(_) => Self::Bar(WarmupBuffer::new()),
+            BarInput::Trade => Self::Trade(WarmupBuffer::new()),
+            BarInput::Quote => Self::Quote(WarmupBuffer::new()),
+            BarInput::Mark | BarInput::Index => Self::Reference(WarmupBuffer::new()),
         }
     }
 
@@ -2271,6 +2461,7 @@ impl BarAggregatorWarmup {
             Self::Bar(buffer) => buffer.drop_held(),
             Self::Trade(buffer) => buffer.drop_held(),
             Self::Quote(buffer) => buffer.drop_held(),
+            Self::Reference(buffer) => buffer.drop_held(),
         }
     }
 
@@ -2287,6 +2478,39 @@ impl BarAggregatorWarmup {
             Self::Quote(buffer) => replay(buffer, aggregator, false, |aggregator, quote| {
                 aggregator.handle_quote(quote);
             }),
+            Self::Reference(buffer) => {
+                let volume = reference_bar_volume(aggregator);
+                replay(buffer, aggregator, false, |aggregator, price| {
+                    aggregator.update(price.value, volume, price.ts_init);
+                });
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ReferencePrice {
+    value: Price,
+    ts_init: UnixNanos,
+}
+
+impl HasTsInit for ReferencePrice {
+    fn ts_init(&self) -> UnixNanos {
+        self.ts_init
+    }
+}
+
+impl WarmupData for ReferencePrice {
+    type Key = ();
+
+    fn warmup_key(&self) -> Option<Self::Key> {
+        None
+    }
+
+    fn warmup_buffer(warmup: &BarAggregatorWarmup) -> Option<&WarmupBuffer<Self>> {
+        match warmup {
+            BarAggregatorWarmup::Reference(buffer) => Some(buffer),
+            _ => None,
         }
     }
 }
@@ -2323,27 +2547,46 @@ pub enum BarAggregatorSubscription {
         topic: MStr<Topic>,
         handler: TypedHandler<QuoteTick>,
     },
+    Mark {
+        topic: MStr<Topic>,
+        handler: TypedHandler<MarkPriceUpdate>,
+    },
+    Index {
+        topic: MStr<Topic>,
+        handler: TypedHandler<IndexPriceUpdate>,
+    },
+}
+
+impl BarAggregatorSubscription {
+    pub(super) fn unsubscribe(self) {
+        match self {
+            Self::Bar { topic, handler } => msgbus::unsubscribe_bars(topic.into(), &handler),
+            Self::Trade { topic, handler } => msgbus::unsubscribe_trades(topic.into(), &handler),
+            Self::Quote { topic, handler } => msgbus::unsubscribe_quotes(topic.into(), &handler),
+            Self::Mark { topic, handler } => {
+                msgbus::unsubscribe_mark_prices(topic.into(), &handler);
+            }
+            Self::Index { topic, handler } => {
+                msgbus::unsubscribe_index_prices(topic.into(), &handler);
+            }
+        }
+    }
 }
 
 impl Debug for BarAggregatorSubscription {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Bar { topic, handler } => f
-                .debug_struct(stringify!(Bar))
-                .field("topic", topic)
-                .field("handler_id", &handler.id())
-                .finish(),
-            Self::Trade { topic, handler } => f
-                .debug_struct(stringify!(Trade))
-                .field("topic", topic)
-                .field("handler_id", &handler.id())
-                .finish(),
-            Self::Quote { topic, handler } => f
-                .debug_struct(stringify!(Quote))
-                .field("topic", topic)
-                .field("handler_id", &handler.id())
-                .finish(),
-        }
+        let (name, topic, handler_id) = match self {
+            Self::Bar { topic, handler } => ("Bar", topic, handler.id()),
+            Self::Trade { topic, handler } => ("Trade", topic, handler.id()),
+            Self::Quote { topic, handler } => ("Quote", topic, handler.id()),
+            Self::Mark { topic, handler } => ("Mark", topic, handler.id()),
+            Self::Index { topic, handler } => ("Index", topic, handler.id()),
+        };
+
+        f.debug_struct(name)
+            .field("topic", topic)
+            .field("handler_id", &handler_id)
+            .finish()
     }
 }
 

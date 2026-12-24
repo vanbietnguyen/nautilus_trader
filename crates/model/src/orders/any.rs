@@ -16,16 +16,24 @@
 use std::fmt::Display;
 
 use enum_dispatch::enum_dispatch;
+use nautilus_core::UnixNanos;
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::{
-    Order, OrderCore, OrderError, limit::LimitOrder, limit_if_touched::LimitIfTouchedOrder,
-    market::MarketOrder, market_if_touched::MarketIfTouchedOrder,
-    market_to_limit::MarketToLimitOrder, stop_limit::StopLimitOrder, stop_market::StopMarketOrder,
+    FillTotals, Order, OrderCore, OrderError, limit::LimitOrder,
+    limit_if_touched::LimitIfTouchedOrder, market::MarketOrder,
+    market_if_touched::MarketIfTouchedOrder, market_to_limit::MarketToLimitOrder,
+    stop_limit::StopLimitOrder, stop_market::StopMarketOrder,
     trailing_stop_limit::TrailingStopLimitOrder, trailing_stop_market::TrailingStopMarketOrder,
 };
-use crate::{enums::LiquiditySide, events::OrderEventAny, identifiers::OrderListId, types::Price};
+use crate::{
+    enums::LiquiditySide,
+    events::OrderEventAny,
+    identifiers::OrderListId,
+    types::{Price, Quantity},
+};
 
 /// Error returned when [`OrderAny::from_events`] cannot replay order events.
 #[derive(Debug, Error)]
@@ -123,6 +131,32 @@ impl OrderAny {
         self.core().events()
     }
 
+    /// Returns the quantity and average price of trades executed at or before `ts`.
+    ///
+    /// Uses the latest price and void corrections for each trade.
+    #[must_use]
+    pub fn fill_totals_through(&self, ts: UnixNanos) -> (Quantity, Option<Decimal>) {
+        if !self
+            .events_ref()
+            .iter()
+            .any(|event| matches!(event, OrderEventAny::Filled(fill) if fill.ts_event > ts))
+        {
+            return (self.filled_qty(), self.avg_px());
+        }
+
+        let mut quantity = Quantity::zero(self.quantity().precision);
+        let mut totals = FillTotals::default();
+
+        for (ts_event, qty, price) in self.core().effective_fills() {
+            if ts_event <= ts {
+                quantity = quantity.saturating_add(qty);
+                totals.add(qty.as_decimal(), price);
+            }
+        }
+
+        (quantity, totals.average())
+    }
+
     /// Returns the liquidity side for simulated matching, falling back to the order's recorded side.
     #[must_use]
     pub fn matching_liquidity_side(&self) -> Option<LiquiditySide> {
@@ -202,7 +236,6 @@ impl PartialEq for OrderAny {
     }
 }
 
-// TODO: fix equality
 impl Eq for OrderAny {}
 
 impl Display for OrderAny {
@@ -331,7 +364,6 @@ impl PassiveOrderAny {
     }
 }
 
-// TODO: Derive equality
 impl PartialEq for PassiveOrderAny {
     fn eq(&self, rhs: &Self) -> bool {
         match self {
@@ -412,7 +444,6 @@ impl StopOrderAny {
     }
 }
 
-// TODO: Derive equality
 impl PartialEq for StopOrderAny {
     fn eq(&self, rhs: &Self) -> bool {
         match self {

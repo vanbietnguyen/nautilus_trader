@@ -40,7 +40,7 @@ Coinbase provides documentation for the Advanced Trade API:
 
 - [REST API reference](https://docs.cdp.coinbase.com/api-reference/advanced-trade-api/rest-api/introduction)
 - [Order management guide](https://docs.cdp.coinbase.com/coinbase-app/advanced-trade-apis/guides/orders)
-- [WebSocket channels](https://docs.cdp.coinbase.com/coinbase-app/advanced-trade-apis/websocket/websocket-channels)
+- [WebSocket endpoints](https://docs.cdp.coinbase.com/coinbase-app/advanced-trade-apis/websocket/websocket-endpoints)
 - [API key authentication](https://docs.cdp.coinbase.com/coinbase-app/authentication-authorization/api-key-authentication)
 - [Rate limiting](https://docs.cdp.coinbase.com/coinbase-app/api-architecture/rate-limiting)
 
@@ -341,8 +341,8 @@ inspecting the portfolio wallet list.
 
 ## Market data
 
-The data client serves everything except derivatives index and funding data
-from WebSocket channels. Coinbase Advanced Trade does not publish index
+The data client serves live subscriptions from WebSocket channels, except for
+derivatives index and funding data. Coinbase Advanced Trade does not publish index
 prices or funding rates on any WebSocket channel, so those two streams are
 sourced from REST polling instead.
 
@@ -350,8 +350,8 @@ sourced from REST polling instead.
 | --------------------- | --------------------------- | --------------------------------------------------------------------------- |
 | Book deltas           | `level2` channel            | `L2_MBP` only; other book types are rejected.                               |
 | Quotes                | `ticker` channel            | Top-of-book from the venue's ticker payload.                                |
-| Trades                | `market_trades` channel     | Also available as a REST request.                                           |
-| Bars                  | `candles` channel           | Fixed five-minute buckets; the venue accepts no granularity parameter.      |
+| Trades                | `market_trades` channel     | Also available as a REST request. See [Trades](#trades).                    |
+| Bars                  | `candles` channel           | `5-MINUTE-LAST-EXTERNAL` only. See [Bars](#bars).                           |
 | Instrument status     | `status` channel            | See [Instrument status](#instrument-status).                                |
 | Index prices          | REST `/products/{id}` poll  | Derivatives only, at `derivatives_poll_interval_secs`.                      |
 | Funding rates         | REST `/products/{id}` poll  | Perpetuals only; see [Funding rates](#funding-rates).                       |
@@ -360,6 +360,14 @@ sourced from REST polling instead.
 A `heartbeats` subscription is always sent on connect and replayed on every
 reconnect. It satisfies the venue's five-second subscribe deadline and keeps
 the connection alive when the subscribed product topics are quiet.
+
+### REST data requests
+
+The data client completes each accepted REST data request once with its original request ID.
+When an instrument list, historical trade, or historical bar request fails with usable rows,
+`DataEvent::RequestFailed` carries them in its `response` field. A successful request for one of
+these collections returns an empty collection when no rows match. See the
+[request completion contract](../developer_guide/adapters.md#request-completion).
 
 ### Order book recovery
 
@@ -407,18 +415,33 @@ CARGO_BUILD_JOBS=4 bash scripts/strip-adapter-env.bash \
 Every scenario checks bounded shutdown with a recovery running. See
 [Stress harnesses](../developer_guide/spec_data_testing.md#stress-harnesses) for shared flags and output.
 
+### Trades
+
+Historical trade requests accept either or both of `start` and `end`. Omit both to request the
+latest trades. The adapter filters trades to the original inclusive bounds and returns them in
+ascending timestamp order.
+
+Coinbase accepts only whole-second bounds. The adapter rounds fractional `start` down and
+fractional `end` up for the REST request. Coinbase applies `limit` (100 by default in the adapter)
+to that range, so filtering can leave fewer trades within the original bounds. See
+[Coinbase's public market trades endpoint](https://docs.cdp.coinbase.com/api-reference/advanced-trade-api/rest-api/public/get-public-market-trades).
+
 ### Bars
 
-Historical bar requests accept EXTERNAL aggregation at the granularities the
-adapter maps: 1m, 5m, 15m, 30m, 1h, 2h, 6h, and 1d. Any other step or
-aggregation is rejected. Coinbase's `/products/{id}/candles` endpoint also
-accepts `FOUR_HOUR`, which the adapter does not currently map.
-
-Live bar subscriptions are different: the WebSocket `candles` channel takes no granularity parameter and
-publishes five-minute buckets only. The adapter stamps each received candle with the `BarType` registered for
-that product. Thus, other subscription specifications yield five-minute bars labeled with the requested type.
-Request a `5-MINUTE-LAST-EXTERNAL` bar type for live subscriptions, and use historical requests for the other
-granularities.
+- **Live subscriptions (WebSocket).** The `candles` channel groups trades into fixed five-minute
+  buckets and takes no granularity parameter. Subscribe with a `5-MINUTE-LAST-EXTERNAL` bar type
+  such as `BTC-USD.COINBASE-5-MINUTE-LAST-EXTERNAL`. The adapter rejects other bar types. See
+  [Coinbase WebSocket candles](https://docs.cdp.coinbase.com/api-reference/advanced-trade-api/websocket/candles).
+- **Historical requests (REST).** The adapter uses
+  [Coinbase's public product candles endpoint](https://docs.cdp.coinbase.com/api-reference/advanced-trade-api/rest-api/public/get-public-product-candles).
+  - **Bar types.** Request `LAST` bars with `EXTERNAL` aggregation at 1m, 5m, 15m, 30m, 1h, 2h,
+    4h, 6h, or 1d. For 4h, use a standard `4-HOUR-LAST-EXTERNAL` bar type. The adapter rejects
+    unsupported bar types before sending a REST request.
+  - **Timestamps.** Each bar uses the candle open time for `ts_event` and the exact close time for
+    `ts_init`.
+  - **Bounds and ordering.** Inclusive `start` and `end` bounds apply to `ts_init`. The adapter
+    caps the upper bound at request time to exclude candles still in progress. It returns bars in
+    ascending `ts_init` order and keeps the newest matching bars when you set `limit`.
 
 ### Funding rates
 
@@ -468,14 +491,8 @@ type. The product family is selected by the `account_type` field on
 Other account types are rejected at factory creation. OMS is always
 `Netting` because the venue does not expose hedge mode.
 
-To prevent cross-account bleed-through:
-
-1. Connect-time instrument bootstrap is limited to the configured product family. The other family's products
-   never enter the in-process cache.
-2. `submit_order` denies any order whose instrument is outside that cache.
-3. `generate_order_status_report(s)` and `generate_fill_reports` post-filter their output through the same
-   cache. Thus, a single client never exposes the other scope's reports, even for an account with both spot
-   and derivative activity.
+The Margin client requests the futures catalog and loads supported crypto contracts. `submit_order`
+denies orders whose instrument is absent from the client's execution cache.
 
 Run one execution client per scope. For both spot and CFM activity on the same trader, create two clients with
 distinct `account_type` values and `account_id`s. Configure an explicit `COINBASE` venue route or a default
@@ -558,6 +575,14 @@ for the underlying venue specification.
 | Query order history  | ✓    | ✓         | ✓      | Historical order data with cursor paging.   |
 | Order status updates | ✓    | ✓         | ✓      | Real-time state changes via `user` channel. |
 | Trade history        | ✓    | ✓         | ✓      | Execution and fill reports.                 |
+
+Bulk order reports include working and in-flight orders regardless of when they were created.
+The creation-time window applies only to closed orders. For open-only and time-bounded checks,
+the client queries each active status separately because Coinbase rejects combined active status
+filters. An order that changes status during the scan can fall between those requests.
+
+Direct bulk reports and unbounded mass status fail when a required order request or its pagination
+fails. See [Bounded mass status](#bounded-mass-status) for how reconciliation handles partial history.
 
 ### Spot trading limitations
 
@@ -713,17 +738,57 @@ Live recovery publishes each fill separately after order context is established.
 uses fill reports and native lifecycle events without replaying REST price or trigger terms or treating
 a lower cumulative fill total as a fill correction.
 
+### Bounded mass status
+
+The historical List Orders and List Fills queries share the declared `lookback_start`. List Orders
+filters by order creation time and List Fills by trade time. The [active-order queries](#order-querying)
+omit date filters.
+
+- A recent fill brings its matching older closed order into the report. If the order report is
+  missing, or if a matching order report lacks a side, the client attempts one Get Order lookup per
+  venue order ID per batch. Lookups follow the client's retry policy and count toward the startup
+  reconciliation timeout.
+- A failed or incomplete history query or a required historical record that cannot be mapped makes
+  the window incomplete. The client keeps available reports.
+- A fill makes the window incomplete if its quantity is zero, it lacks a matching order with a
+  known side, or it contradicts the order's instrument or side. The client withholds fills in the
+  last case. For orders created within the window, a venue fill count above the number of distinct
+  nonzero fills makes the window incomplete. When a terminal order in that window reports a fill
+  count, a shortfall in its reported filled quantity also makes the window incomplete.
+- For the same venue order ID and trade ID, equivalent copies count once within a batch. The client
+  compares decoded prices, commissions, and sizes in the same units before rounding, along with
+  parsed fill reports. It ignores generated report IDs and initialization timestamps. Conflicting
+  copies fail the request.
+- Errors in active-order coverage, position collection, or fill commission decoding or construction
+  also fail the request. A failed mass-status request prevents startup from completing.
+
+See [Bounded history safety](../concepts/execution/reconciliation_startup.md#bounded-history-safety)
+for how reconciliation applies these reports.
+
 ### Position reconciliation
 
 For Cash (spot) accounts the client returns no position reports. Periodic position checks retain
 cached spot positions when reports omit them. For Margin accounts position reports come
 from the REST `cfm/positions` (list) and `cfm/positions/{product_id}` (single) endpoints.
-Periodic position checks treat an absent report as flat only for instruments in the Margin client's
-bootstrapped futures scope.
+After a successful bulk position check, the engine can infer flatness from a Margin client's omission
+only for futures in that client's execution cache.
 
 Open orders and historical fills are reconciled from REST via
 `generate_order_status_report(s)` and `generate_fill_reports` on connect
 and on the standard reconciliation interval set by `LiveExecutionEngineConfig`.
+
+Cash reports cover spot instruments. Margin reports cover supported CFM derivatives. The client drops
+out-of-scope records with a debug log and resolves in-scope instruments from its execution cache.
+Startup reconciliation also filters by `reconciliation_instrument_ids` when configured. During
+periodic checks, the manager applies these IDs after report collection. A missing instrument in the
+client's product scope can fail a periodic report request before the manager applies the filter.
+When an in-scope instrument is missing, the outcome depends on the report.
+
+- **Nonterminal order or position.** The client returns an error.
+- **Closed order or fill in bulk history.** The client logs a warning, skips that record, and marks
+  bounded mass status incomplete.
+- **Targeted lookup for a closed order or fill.** The client returns an error because an empty result
+  signals a successful lookup with no matching record.
 
 ## Rate limiting
 
@@ -806,11 +871,14 @@ command lost a race with the shutdown signal.
 | `proxy_url`                        | `None`    | Optional proxy URL for HTTP and WebSocket transports.                           |
 | `environment`                      | `Live`    | `Live` or `Sandbox`.                                                            |
 | `http_timeout_secs`                | `10`      | HTTP request timeout (seconds).                                                 |
-| `ws_timeout_secs`                  | `30`      | WebSocket timeout (seconds).                                                    |
+| `ws_timeout_secs`                  | `30`      | Market-data WebSocket connection timeout (positive seconds).                    |
 | `update_instruments_interval_mins` | `60`      | Interval (minutes) between instrument refreshes. `0` disables periodic refresh. |
 | `derivatives_poll_interval_secs`   | `15`      | Interval (seconds) to poll REST for `IndexPriceUpdate` and `FundingRateUpdate`. |
 | `book_snapshot_timeout_secs`       | `10`      | Initial, reconnect, and recovery snapshot wait; `0` disables the deadlines.     |
 | `transport_backend`                | `Sockudo` | WebSocket transport backend.                                                    |
+
+`ws_timeout_secs` limits the initial WebSocket dial and each reconnect dial, including the handshake.
+It also limits how long a subscription command waits for an active connection during a reconnect.
 
 ### Execution client configuration options
 
@@ -869,6 +937,7 @@ The current Python examples show how to pair these configs with
   not supported by Coinbase.
 - Mark prices are not published on REST or WebSocket, so mark price
   subscriptions are rejected.
+- Live candles use fixed five-minute buckets. See [Bars](#bars).
 - Batch submit and batch modify are not available. Only batch cancel is.
 - Sandbox is a static-mock environment (Accounts and Orders endpoints only,
   pre-defined responses, no real market data).
@@ -902,11 +971,6 @@ The current Python examples show how to pair these configs with
   with `UNSUPPORTED_ORDER_CONFIGURATION`. `Day` and `Gtd` are rejected at submit time.
 - **Historical funding rate requests are not implemented.** Funding rates
   are available only as live updates from the derivatives REST poll.
-- **Live bar subscriptions ignore the requested granularity.** The venue's
-  `candles` channel publishes five-minute buckets and accepts no granularity
-  parameter, and `subscribe_bars` does not reject other bar specifications.
-  A subscription at any other step receives five-minute bars stamped with the
-  requested `BarType`. See [Bars](#bars).
 
 ## Diagnostic binaries
 

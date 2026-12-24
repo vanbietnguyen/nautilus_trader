@@ -29,7 +29,7 @@ use nautilus_model::{
     },
     enums::{
         AggressorSide, AssetClass, BarAggregation, BookAction, LiquiditySide, OrderSide,
-        OrderStatus, OrderType, RecordFlag, TimeInForce, TriggerType,
+        OrderStatus, OrderType, PriceType, RecordFlag, TimeInForce, TriggerType,
     },
     identifiers::{AccountId, InstrumentId, OrderListId, Symbol, TradeId, Venue, VenueOrderId},
     instruments::{
@@ -486,6 +486,14 @@ pub(crate) fn parse_coinm_instrument_with_fees(
     ts_event: UnixNanos,
     ts_init: UnixNanos,
 ) -> anyhow::Result<InstrumentAny> {
+    if symbol.contract_status != Some(BinanceContractStatus::Trading) {
+        anyhow::bail!(
+            "Symbol '{}' is not trading (status: {:?})",
+            symbol.symbol,
+            symbol.contract_status
+        );
+    }
+
     let is_perpetual = symbol.contract_type == CONTRACT_TYPE_PERPETUAL;
     let is_delivery = matches!(
         symbol.contract_type.as_str(),
@@ -497,14 +505,6 @@ pub(crate) fn parse_coinm_instrument_with_fees(
             "Unsupported COIN-M contract type '{}' for symbol '{}'",
             symbol.contract_type,
             symbol.symbol,
-        );
-    }
-
-    if symbol.contract_status != Some(BinanceContractStatus::Trading) {
-        anyhow::bail!(
-            "Symbol '{}' is not trading (status: {:?})",
-            symbol.symbol,
-            symbol.contract_status
         );
     }
 
@@ -1604,6 +1604,12 @@ pub fn parse_klines_to_bars(
 pub fn bar_spec_to_binance_interval(
     bar_spec: BarSpecification,
 ) -> anyhow::Result<BinanceKlineInterval> {
+    anyhow::ensure!(
+        !matches!(bar_spec.price_type, PriceType::Mark | PriceType::Index),
+        "Binance trade klines do not support {} bars",
+        bar_spec.price_type
+    );
+
     let step = bar_spec.step.get();
     let interval = match bar_spec.aggregation {
         BarAggregation::Second => match step {
@@ -2529,7 +2535,8 @@ mod tests {
         let usdm_err = parse_usdm_instrument(&usdm, ts, ts).unwrap_err();
 
         let mut coinm = sample_coinm_symbol();
-        coinm.contract_status = Some(BinanceContractStatus::TradingHalt);
+        coinm.contract_status = Some(BinanceContractStatus::Delivering);
+        coinm.contract_type = "CURRENT_QUARTER DELIVERING".to_string();
         let coinm_err = parse_coinm_instrument(&coinm, ts, ts).unwrap_err();
 
         for error in [&sbe_err, &json_err, &usdm_err, &coinm_err] {
@@ -2896,6 +2903,19 @@ mod tests {
             let bar_spec = make_bar_spec(step, aggregation);
             let result = bar_spec_to_binance_interval(bar_spec).unwrap();
             assert_eq!(result, expected);
+        }
+
+        #[rstest]
+        #[case(PriceType::Mark)]
+        #[case(PriceType::Index)]
+        fn test_binance_interval_rejects_reference_candles(#[case] price_type: PriceType) {
+            let spec = BarSpecification::new(1, BarAggregation::Minute, price_type);
+            let error = bar_spec_to_binance_interval(spec).unwrap_err();
+
+            assert_eq!(
+                error.to_string(),
+                format!("Binance trade klines do not support {price_type} bars")
+            );
         }
 
         #[rstest]
