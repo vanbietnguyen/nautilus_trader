@@ -380,10 +380,12 @@ impl ParquetDataCatalog {
         let start_u64 = start.map(|s| s.as_u64());
         let end_u64 = end.map(|e| e.as_u64());
 
-        let base_dir = self.make_path(data_cls, None)?;
+        let mut all_files = Vec::new();
 
-        // Use recursive listing to match Python's glob behavior
-        let mut all_files = self.list_parquet_files(&base_dir)?;
+        for directory in self.listed_directories(data_cls, identifiers)? {
+            // Use recursive listing to match Python's glob behavior
+            all_files.extend(self.list_parquet_files(&directory)?);
+        }
 
         if let Some(identifiers) = identifiers {
             all_files =
@@ -392,6 +394,26 @@ impl ParquetDataCatalog {
 
         all_files.retain(|path| query_intersects_filename(path, start_u64, end_u64));
         Ok(all_files)
+    }
+
+    /// The directories a query of `data_cls` for `identifiers` lists: each identifier's own, which
+    /// holds every file its exact match keeps. Without identifiers the whole class is listed, and
+    /// for bars too, whose identifier can also name the bar-type directories of its instrument.
+    pub(super) fn listed_directories(
+        &self,
+        data_cls: &str,
+        identifiers: Option<&[String]>,
+    ) -> anyhow::Result<Vec<String>> {
+        let Some(identifiers) = identifiers.filter(|_| !is_parquet_bar_prefix(data_cls)) else {
+            return Ok(vec![self.make_path(data_cls, None)?]);
+        };
+        let mut directories = identifiers
+            .iter()
+            .map(|identifier| self.make_path(data_cls, Some(identifier.as_str())))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        directories.sort();
+        directories.dedup();
+        Ok(directories)
     }
 
     fn is_windows_local(&self) -> bool {
