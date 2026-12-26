@@ -14,7 +14,6 @@
 // -------------------------------------------------------------------------------------------------
 
 #[cfg(feature = "streaming")]
-#[cfg(feature = "streaming")]
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -29,6 +28,7 @@ use nautilus_persistence::catalog::{
     types::{CatalogInstrumentQuery, CatalogQuery},
 };
 
+#[cfg(feature = "streaming")]
 use super::*;
 
 #[cfg(feature = "streaming")]
