@@ -10411,8 +10411,8 @@ fn test_session_bar_leaves_out_what_trades_outside_its_hours(
     venue: Venue,
     #[case] requested: bool,
 ) {
-    let _ = stub_msgbus;
     const HOUR: u64 = 3_600_000_000_000;
+    let _ = stub_msgbus;
     // 1970-01-02 09:30 and 16:00 in New York
     let (open, close) = (38 * HOUR + HOUR / 2, 45 * HOUR);
     let instrument_id = audusd_sim.id;
@@ -10427,7 +10427,7 @@ fn test_session_bar_leaves_out_what_trades_outside_its_hours(
         time_bars_session_windows: session_windows(),
         ..DataEngineConfig::default()
     };
-    let engine_clock: Rc<RefCell<dyn Clock>> = clock.clone();
+    let engine_clock = Rc::clone(&clock) as Rc<RefCell<dyn Clock>>;
     let mut data_engine = DataEngine::new(engine_clock, Rc::clone(&cache), Some(config));
     let recorder: Rc<RefCell<Vec<DataCommand>>> = Rc::new(RefCell::new(Vec::new()));
     register_mock_client(
