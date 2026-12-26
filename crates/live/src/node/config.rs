@@ -35,7 +35,7 @@ use nautilus_core::{
     DurationNanos, UUID4,
     datetime::{get_timezone, secs_to_nanos},
 };
-use nautilus_data::engine::config::DataEngineConfig;
+use nautilus_data::engine::config::{BarSessionWindow, DataEngineConfig};
 use nautilus_execution::{
     engine::config::ExecutionEngineConfig, order_emulator::config::OrderEmulatorConfig,
 };
@@ -110,6 +110,11 @@ pub struct LiveDataEngineConfig {
     /// Keys are `BarAggregation` variant names, values are offset durations in nanoseconds.
     #[builder(default)]
     pub time_bars_origin_offset: HashMap<String, u64>,
+    /// The hours of each session bar aggregation, keyed as a bar type names it: `SESSION_LONDON`.
+    ///
+    /// See [`DataEngineConfig::time_bars_session_windows`].
+    #[builder(default)]
+    pub time_bars_session_windows: HashMap<String, BarSessionWindow>,
     /// The IANA time zone for day and longer bars, defaulting to UTC.
     pub time_bars_time_zone: Option<String>,
     /// Minimum interval in milliseconds for live forming-bar snapshots, disabled by default.
@@ -152,14 +157,19 @@ impl Default for LiveDataEngineConfig {
 
 impl From<LiveDataEngineConfig> for DataEngineConfig {
     fn from(config: LiveDataEngineConfig) -> Self {
+        let aggregation = |name: String| {
+            BarAggregation::from_str(&name)
+                .expect("validate_runtime_support must run before DataEngineConfig conversion")
+        };
         let time_bars_origin_offset = config
             .time_bars_origin_offset
             .into_iter()
-            .map(|(agg, nanos)| {
-                let agg = BarAggregation::from_str(&agg)
-                    .expect("validate_runtime_support must run before DataEngineConfig conversion");
-                (agg, Duration::from_nanos(nanos))
-            })
+            .map(|(agg, nanos)| (aggregation(agg), Duration::from_nanos(nanos)))
+            .collect();
+        let time_bars_session_windows = config
+            .time_bars_session_windows
+            .into_iter()
+            .map(|(agg, window)| (aggregation(agg), window))
             .collect();
 
         Self {
@@ -169,6 +179,7 @@ impl From<LiveDataEngineConfig> for DataEngineConfig {
             time_bars_interval_type: config.time_bars_interval_type,
             time_bars_build_delay: config.time_bars_build_delay,
             time_bars_origin_offset,
+            time_bars_session_windows,
             time_bars_time_zone: config.time_bars_time_zone,
             forming_bar_interval_ms: config.forming_bar_interval_ms,
             validate_data_sequence: config.validate_data_sequence,
@@ -979,6 +990,16 @@ impl LiveDataEngineConfig {
             }
         }
 
+        for agg_str in self.time_bars_session_windows.keys() {
+            if let Err(e) = BarAggregation::from_str(agg_str) {
+                collector.push(ConfigError::invalid_reference(
+                    format!("LiveDataEngineConfig.time_bars_session_windows[{agg_str}]"),
+                    "bar aggregation",
+                    e.to_string(),
+                ));
+            }
+        }
+
         let default = Self::default();
         collector.collect(check_supported_field(
             "LiveDataEngineConfig.qsize",
@@ -1515,10 +1536,22 @@ mean_dispatch_ns_clear = 700
         assert_eq!(converted.forming_bar_interval_ms, Some(150));
     }
 
+    fn london_hours() -> BarSessionWindow {
+        BarSessionWindow {
+            time_zone: "Europe/London".to_owned(),
+            open: Duration::from_hours(8),
+            close: Duration::from_mins(16 * 60 + 30),
+        }
+    }
+
     #[rstest]
-    fn test_live_data_engine_config_converts_time_bars_origin_offset() {
+    fn test_live_data_engine_config_converts_settings_by_aggregation() {
         let config = LiveDataEngineConfig {
             time_bars_origin_offset: HashMap::from([("Minute".to_string(), 5_000_000_000)]),
+            time_bars_session_windows: HashMap::from([(
+                "SESSION_LONDON".to_string(),
+                london_hours(),
+            )]),
             emit_quotes_from_book: true,
             emit_quotes_from_book_depths: true,
             ..Default::default()
@@ -1530,6 +1563,10 @@ mean_dispatch_ns_clear = 700
         assert_eq!(
             converted.time_bars_origin_offset[&BarAggregation::Minute],
             Duration::from_secs(5),
+        );
+        assert_eq!(
+            converted.time_bars_session_windows,
+            HashMap::from([(BarAggregation::SessionLondon, london_hours())])
         );
         assert!(converted.emit_quotes_from_book);
         assert!(converted.emit_quotes_from_book_depths);
@@ -2123,6 +2160,20 @@ mean_dispatch_ns_clear = 700
 
         let error = config.validate_runtime_support().unwrap_err().to_string();
         assert!(error.contains("time_bars_origin_offset"));
+    }
+
+    #[rstest]
+    fn test_validate_runtime_support_rejects_invalid_time_bars_session_windows_key() {
+        let config = LiveNodeConfig {
+            data_engine: LiveDataEngineConfig {
+                time_bars_session_windows: HashMap::from([("INVALID".to_string(), london_hours())]),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let error = config.validate_runtime_support().unwrap_err().to_string();
+        assert!(error.contains("time_bars_session_windows"));
     }
 
     #[rstest]
