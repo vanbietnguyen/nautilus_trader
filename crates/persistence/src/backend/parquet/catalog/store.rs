@@ -1098,7 +1098,10 @@ mod tests {
     use rstest::rstest;
 
     use super::ParquetDataCatalog;
-    use crate::{catalog::types::CatalogDataType, common::datafusion::DataBackendSession};
+    use crate::{
+        catalog::types::CatalogDataType,
+        common::{datafusion::DataBackendSession, storage::tests::RecordingStore},
+    };
 
     /// Builds a catalog over an in-memory store. Only remote catalogs carry a non-empty
     /// `base_path`, so seeding one here is the sole way to reproduce a bucket sub-prefix.
@@ -1181,6 +1184,31 @@ mod tests {
                 format!("{key_prefix}data/quotes/EURUSD.SIM/0-1.parquet"),
             ]
         );
+    }
+
+    #[rstest]
+    #[case(NautilusDataType::TradeTick, "data/trades/EURUSD.SIM")]
+    #[case(NautilusDataType::Bar, "data/bars")]
+    fn an_identifiers_files_are_listed_in_its_own_folder_but_for_bars(
+        #[case] data_type: NautilusDataType,
+        #[case] folder: &str,
+    ) {
+        let store = Arc::new(RecordingStore::default());
+        let catalog = ParquetDataCatalog {
+            object_store: store.clone(),
+            ..memory_catalog("")
+        };
+        let data_type = CatalogDataType::Data(data_type);
+        let identifiers = ["EURUSD.SIM".to_string()];
+
+        catalog
+            .query_files(&data_type, Some(identifiers.to_vec()), None, None)
+            .unwrap();
+        catalog
+            .list_parquet_files_with_criteria(&data_type, Some(&identifiers), None, None)
+            .unwrap();
+
+        assert_eq!(store.lists(), [folder, folder]);
     }
 
     #[rstest]

@@ -1915,6 +1915,12 @@ pub(super) struct BacktestCatalogReads {
     depth_ahead: VecDeque<DepthWindowAhead>,
 }
 
+impl Drop for BacktestCatalogReads {
+    fn drop(&mut self) {
+        join_depth_windows(&mut self.depth_ahead);
+    }
+}
+
 #[derive(Debug)]
 struct BacktestCatalogLeg {
     request: RequestCommand,

@@ -14,6 +14,21 @@
 // -------------------------------------------------------------------------------------------------
 
 #[cfg(feature = "streaming")]
+#[cfg(feature = "streaming")]
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
+#[cfg(feature = "streaming")]
+use nautilus_model::data::{DataBatch, NautilusDataType, NautilusRecordType};
+#[cfg(feature = "streaming")]
+use nautilus_persistence::catalog::{
+    session::DataBatchQueryResult,
+    traits::{CatalogReader, CatalogWriter, DataCatalog, RecordBatch},
+    types::{CatalogInstrumentQuery, CatalogQuery},
+};
+
 use super::*;
 
 #[cfg(feature = "streaming")]
@@ -2698,9 +2713,95 @@ fn depth_windows_catalog(instrument_id: InstrumentId, label: &str) -> CatalogTem
     catalog_dir
 }
 
-/// A new engine with the catalog at `catalog_dir` registered.
+/// A catalog that counts the batches read from it, by itself and by every reader forked from it.
+/// Each of them holds the count for as long as it lives.
 #[cfg(feature = "streaming")]
-fn depth_windows_engine(catalog_dir: &CatalogTempDir) -> DataEngine {
+#[derive(Debug)]
+struct CountedCatalog {
+    catalog: DataCatalog,
+    reads: Arc<AtomicUsize>,
+}
+
+#[cfg(feature = "streaming")]
+impl CatalogReader for CountedCatalog {
+    fn fork_query_catalog(&self) -> anyhow::Result<Option<DataCatalog>> {
+        let reads = Arc::clone(&self.reads);
+        let forked = self.catalog.fork_query_catalog()?;
+        Ok(forked.map(|catalog| Box::new(Self { catalog, reads }) as DataCatalog))
+    }
+
+    fn reset_session(&mut self) {
+        self.catalog.reset_session();
+    }
+
+    fn instruments(&mut self, _: &CatalogInstrumentQuery) -> anyhow::Result<Vec<InstrumentAny>> {
+        unreachable!()
+    }
+
+    fn query_batch(&mut self, query: &CatalogQuery) -> anyhow::Result<DataBatch> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        self.catalog.query_batch(query)
+    }
+
+    fn query_batch_session(
+        &mut self,
+        _: &CatalogQuery,
+        _: Option<usize>,
+    ) -> anyhow::Result<DataBatchQueryResult> {
+        unreachable!()
+    }
+
+    fn get_missing_intervals_for_request(
+        &mut self,
+        start: UnixNanos,
+        end: UnixNanos,
+        data_type: NautilusDataType,
+        identifier: Option<&str>,
+    ) -> anyhow::Result<Vec<(u64, u64)>> {
+        self.catalog
+            .get_missing_intervals_for_request(start, end, data_type, identifier)
+    }
+}
+
+#[cfg(feature = "streaming")]
+impl CatalogWriter for CountedCatalog {
+    fn write_instruments(&mut self, _: &[InstrumentAny]) -> anyhow::Result<()> {
+        unreachable!()
+    }
+
+    fn write_data(
+        &mut self,
+        _: &[Data],
+        _: Option<UnixNanos>,
+        _: Option<UnixNanos>,
+        _: Option<Params>,
+    ) -> anyhow::Result<()> {
+        unreachable!()
+    }
+
+    fn write_records(
+        &mut self,
+        _: NautilusRecordType,
+        _: &[RecordBatch],
+        _: Option<Params>,
+    ) -> anyhow::Result<()> {
+        unreachable!()
+    }
+
+    fn record_empty_coverage(
+        &mut self,
+        _: NautilusDataType,
+        _: Option<&str>,
+        _: UnixNanos,
+        _: UnixNanos,
+    ) -> anyhow::Result<()> {
+        unreachable!()
+    }
+}
+
+/// A new engine with the catalog at `catalog_dir` registered, and the count of its reads.
+#[cfg(feature = "streaming")]
+fn depth_windows_engine(catalog_dir: &CatalogTempDir) -> (DataEngine, Arc<AtomicUsize>) {
     let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
     let cache: Rc<RefCell<Cache>> = Rc::new(RefCell::new(Cache::default()));
     advance_clock_to(&clock, 10_000_000_000);
@@ -2709,8 +2810,13 @@ fn depth_windows_engine(catalog_dir: &CatalogTempDir) -> DataEngine {
         .uri(catalog_dir.path())
         .build()
         .unwrap();
-    data_engine.register_catalog(Box::new(catalog), None);
-    data_engine
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = CountedCatalog {
+        catalog: Box::new(catalog),
+        reads: Arc::clone(&reads),
+    };
+    data_engine.register_catalog(Box::new(counted), None);
+    (data_engine, reads)
 }
 
 /// The instants of the samples the engine answers the window from `start` with, or the request's
@@ -2769,7 +2875,7 @@ fn test_request_book_depth_read_ahead_answers_as_a_plain_read(
     let asker = (audusd_sim.id, client_id);
     let catalog_dir = depth_windows_catalog(asker.0, "depth-read-ahead");
     let asked = [false, true].map(|read_ahead| {
-        let mut data_engine = depth_windows_engine(&catalog_dir);
+        let (mut data_engine, reads) = depth_windows_engine(&catalog_dir);
         let until = read_ahead.then_some(3_999);
         let mut answers = Vec::new();
         let mut ahead = Vec::new();
@@ -2779,9 +2885,12 @@ fn test_request_book_depth_read_ahead_answers_as_a_plain_read(
             ahead.push(data_engine.depth_windows_ahead());
         }
 
-        (answers, ahead)
+        (answers, ahead, reads.load(Ordering::Relaxed))
     });
-    let [(plain, none_ahead), (read_ahead, windows_ahead)] = asked;
+    let [
+        (plain, none_ahead, reads),
+        (read_ahead, windows_ahead, reads_ahead),
+    ] = asked;
 
     assert_eq!(read_ahead, plain);
     assert_eq!(
@@ -2794,6 +2903,8 @@ fn test_request_book_depth_read_ahead_answers_as_a_plain_read(
     assert_eq!(none_ahead, [0; 6]);
     // The last window read ahead ends at `until`
     assert_eq!(windows_ahead, [4, 4, 3, 2, 1, 0]);
+    // Each window is read once: what is read ahead is what the next request is answered from
+    assert_eq!([reads, reads_ahead], [6, 6]);
 }
 
 #[cfg(feature = "streaming")]
@@ -2819,7 +2930,7 @@ fn test_request_book_depth_read_ahead_fails_where_a_plain_read_does(
         .unwrap();
     std::fs::write(second_window, b"not a parquet file").unwrap();
     let [plain, read_ahead] = [None, Some(3_999)].map(|until| {
-        let mut data_engine = depth_windows_engine(&catalog_dir);
+        let (mut data_engine, _) = depth_windows_engine(&catalog_dir);
 
         [1_000, 1_500, 2_000]
             .map(|start| depth_window_answer(&mut data_engine, asker, start, until))
@@ -2853,7 +2964,7 @@ fn test_request_book_depth_read_ahead_answers_the_next_window_alone(
             None,
         )
         .unwrap();
-    let mut data_engine = depth_windows_engine(&catalog_dir);
+    let (mut data_engine, _) = depth_windows_engine(&catalog_dir);
 
     // Another instrument's window of the span read ahead, then a window past the next one
     let answers = [
@@ -2880,7 +2991,7 @@ fn test_request_book_depth_read_ahead_is_let_go_on_reset(
     let _ = stub_msgbus;
     let asker = (audusd_sim.id, client_id);
     let catalog_dir = depth_windows_catalog(asker.0, "depth-read-ahead-reset");
-    let mut data_engine = depth_windows_engine(&catalog_dir);
+    let (mut data_engine, reads) = depth_windows_engine(&catalog_dir);
 
     let first = depth_window_answer(&mut data_engine, asker, 1_000, Some(3_999));
     assert_eq!(first, Ok(vec![1_000]));
@@ -2888,10 +2999,15 @@ fn test_request_book_depth_read_ahead_is_let_go_on_reset(
 
     data_engine.reset();
     assert_eq!(data_engine.depth_windows_ahead(), 0);
+    // Held by the engine's own catalog and here: no reader is left
+    assert_eq!(Arc::strong_count(&reads), 2);
 
     let second = depth_window_answer(&mut data_engine, asker, 1_500, Some(3_999));
     assert_eq!(second, Ok(vec![1_500]));
     assert_eq!(data_engine.depth_windows_ahead(), 4);
+
+    drop(data_engine);
+    assert_eq!(Arc::strong_count(&reads), 1);
 }
 
 #[cfg(feature = "streaming")]
