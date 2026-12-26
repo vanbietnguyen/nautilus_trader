@@ -891,10 +891,12 @@ impl ParquetDataCatalog {
         let start_u64 = start.map(|s| s.as_u64());
         let end_u64 = end.map(|e| e.as_u64());
 
-        let base_dir = self.make_path(data_cls, None)?;
+        let mut list_result = Vec::new();
 
-        // Use recursive listing to match Python's glob behavior
-        let list_result = self.list_objects(&base_dir)?;
+        for directory in self.listed_directories(data_cls, identifiers)? {
+            // Use recursive listing to match Python's glob behavior
+            list_result.extend(self.list_objects(&directory)?);
+        }
 
         let mut file_paths: Vec<String> = list_result
             .into_iter()

@@ -720,6 +720,7 @@ pub(crate) mod tests {
         inner: InMemory,
         renames: AtomicUsize,
         reads: Mutex<Vec<(ObjectPath, bool, Option<GetRange>)>>,
+        lists: Mutex<Vec<ObjectPath>>,
         reported_size: Option<(ObjectPath, u64)>,
         reported_etag: Option<String>,
         reported_version: Option<String>,
@@ -766,6 +767,11 @@ pub(crate) mod tests {
 
         pub(crate) fn reads(&self) -> Vec<(ObjectPath, bool, Option<GetRange>)> {
             self.reads.lock().unwrap().clone()
+        }
+
+        pub(crate) fn lists(&self) -> Vec<String> {
+            let lists = self.lists.lock().unwrap();
+            lists.iter().map(ToString::to_string).collect()
         }
     }
 
@@ -836,6 +842,7 @@ pub(crate) mod tests {
             &self,
             prefix: Option<&ObjectPath>,
         ) -> BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
+            self.lists.lock().unwrap().extend(prefix.cloned());
             self.inner.list(prefix)
         }
 
