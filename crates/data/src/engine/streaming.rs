@@ -55,8 +55,8 @@ use super::{
     DataEngine,
     live_tail::HOLD_LIVE_TO_COMPLETION,
     requests::{
-        FILTER_EXPR, QUOTES_REFUSED, has_continuous_future_params, request_params, response_params,
-        sets_quotes, uncovered_window_reason,
+        FILTER_EXPR, QUOTES_REFUSED, READ_AHEAD_UNTIL, has_continuous_future_params,
+        request_params, response_params, sets_quotes, uncovered_window_reason,
     },
     responses::{PlacedSource, WindowSource, append_failure, parent_request_window},
     time_range::has_time_range_pipeline_params,
@@ -1239,6 +1239,14 @@ impl DataEngine {
         reads.time_range_continuations = None;
         reads.pending.clear();
         reads.workers.clear();
+        join_depth_windows(&mut reads.depth_ahead);
+    }
+
+    /// Returns the number of book depth windows being read ahead.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn depth_windows_ahead(&self) -> usize {
+        self.backtest_catalog_reads.depth_ahead.len()
     }
 
     pub(super) fn defer_backtest_time_range_request(
@@ -1466,14 +1474,22 @@ impl DataEngine {
                 )
             }
             RequestCommand::BookDepth(cmd) => {
-                let data = order_book_depths_from_query_result(
-                    catalog.query_batch(
-                        &CatalogQuery::new(NautilusDataType::OrderBookDepth)
-                            .with_identifiers(Some(vec![cmd.single_instrument_id()?.to_string()]))
-                            .with_range(Some(start_ns), Some(end_ns))
-                            .with_params(Some(per_file_params())),
+                let identifier = cmd.single_instrument_id()?.to_string();
+                let window = (start_ns.as_u64(), end_ns.as_u64());
+                let until = cmd
+                    .params
+                    .as_ref()
+                    .and_then(|params| params.get_u64(READ_AHEAD_UNTIL));
+                let batch = match until {
+                    Some(until) => depth_batch_read_ahead(
+                        catalog,
+                        &mut self.backtest_catalog_reads.depth_ahead,
+                        (catalog_name, &identifier),
+                        (window.0, window.1, until),
                     )?,
-                )?;
+                    None => catalog.query_batch(&depth_query(&identifier, window.0, window.1))?,
+                };
+                let data = order_book_depths_from_query_result(batch)?;
                 build_book_depth_catalog_response(
                     cmd,
                     data,
@@ -1896,6 +1912,7 @@ pub(super) struct BacktestCatalogReads {
     time_range_continuations: Option<VecDeque<(UUID4, bool)>>,
     pending: VecDeque<BacktestCatalogLeg>,
     workers: AHashMap<Ustr, CatalogWorker>,
+    depth_ahead: VecDeque<DepthWindowAhead>,
 }
 
 #[derive(Debug)]
@@ -2198,6 +2215,102 @@ fn catalog_missing_intervals(
         key.catalog_data_type(),
         key.identifier.as_deref(),
     )
+}
+
+/// How many windows of book depth are read ahead of the one being answered, each on its own
+/// thread: four decode side by side at about a fifth more time each, and each one in flight holds
+/// its levels.
+const DEPTH_WINDOWS_AHEAD: usize = 4;
+
+/// A window of book depth being read ahead: the catalog, the identifier and the inclusive span.
+#[derive(Debug)]
+struct DepthWindowAhead {
+    catalog: Ustr,
+    identifier: String,
+    start: u64,
+    end: u64,
+    reader: std::thread::JoinHandle<anyhow::Result<DataBatch>>,
+}
+
+fn depth_query(identifier: &str, start: u64, end: u64) -> CatalogQuery {
+    CatalogQuery::new(NautilusDataType::OrderBookDepth)
+        .with_identifiers(Some(vec![identifier.to_owned()]))
+        .with_range(Some(UnixNanos::from(start)), Some(UnixNanos::from(end)))
+        .with_params(Some(per_file_params()))
+}
+
+/// Waits for every window being read ahead and lets its batch go: none reads on after this.
+fn join_depth_windows(ahead: &mut VecDeque<DepthWindowAhead>) {
+    for window in ahead.drain(..) {
+        let _ = window.reader.join();
+    }
+}
+
+/// The book depth of `identifier` over `start..=end` from `catalog`: the window read ahead when it
+/// is the next one, else read now, as a request without `read_ahead_until` is. A window whose read
+/// ahead failed is read again here, so its error is the one a plain read gives. The windows of the
+/// same length that follow and end by `until` are then started, each on its own thread and its own
+/// fork of the catalog, [`DEPTH_WINDOWS_AHEAD`] at most.
+fn depth_batch_read_ahead(
+    catalog: &mut DataCatalog,
+    ahead: &mut VecDeque<DepthWindowAhead>,
+    (catalog_name, identifier): (Ustr, &str),
+    (start, end, until): (u64, u64, u64),
+) -> anyhow::Result<DataBatch> {
+    let is_next = ahead.front().is_some_and(|next| {
+        next.catalog == catalog_name
+            && next.identifier == identifier
+            && next.start == start
+            && next.end == end
+    });
+
+    let read = if is_next {
+        ahead
+            .pop_front()
+            .and_then(|next| next.reader.join().ok())
+            .and_then(Result::ok)
+    } else {
+        join_depth_windows(ahead);
+        None
+    };
+    let batch = match read {
+        Some(batch) => batch,
+        None => catalog.query_batch(&depth_query(identifier, start, end))?,
+    };
+
+    let length = end.saturating_sub(start).saturating_add(1);
+    let mut last = ahead.back().map_or(end, |window| window.end);
+
+    while ahead.len() < DEPTH_WINDOWS_AHEAD {
+        let (Some(next_start), Some(next_end)) = (last.checked_add(1), last.checked_add(length))
+        else {
+            break;
+        };
+
+        if next_end > until {
+            break;
+        }
+        let Ok(Some(mut fork)) = catalog.fork_query_catalog() else {
+            break;
+        };
+        let query = depth_query(identifier, next_start, next_end);
+        let Ok(reader) = std::thread::Builder::new() // dst-ok: blocking catalog read
+            .name("depth-read-ahead".to_string())
+            .spawn(move || fork.query_batch(&query))
+        else {
+            break;
+        };
+        ahead.push_back(DepthWindowAhead {
+            catalog: catalog_name,
+            identifier: identifier.to_owned(),
+            start: next_start,
+            end: next_end,
+            reader,
+        });
+        last = next_end;
+    }
+
+    Ok(batch)
 }
 
 /// Returns the catalog query params that read each file as its own table, as it is reached.

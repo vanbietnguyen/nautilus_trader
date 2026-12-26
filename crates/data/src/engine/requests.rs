@@ -40,6 +40,10 @@ const BAR_TYPES: &str = "bar_types";
 pub(super) const INTERLEAVE: &str = "interleave";
 /// The request parameter naming a filter expression, which leaves rows of the window out.
 pub(super) const FILTER_EXPR: &str = "filter_expr";
+/// The book depth request parameter naming the instant up to which the caller will ask the windows
+/// after this one, each as long as this one: the catalog reads them ahead.
+#[cfg(feature = "streaming")]
+pub(super) const READ_AHEAD_UNTIL: &str = "read_ahead_until";
 const QUOTES: &str = "quotes";
 pub(super) const QUOTES_REFUSED: &str = "Cannot answer the quotes of a `quotes` request";
 const QUOTES_AT: &str = "quotes_at";

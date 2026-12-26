@@ -2674,6 +2674,226 @@ fn test_request_book_depth_catalog_only_serves_from_disk(
     assert_eq!(data_engine.request_pipeline_count(), 0);
 }
 
+/// A catalog of six consecutive 500 ns windows of book depth from 1,000 on, a file and a sample
+/// each.
+#[cfg(feature = "streaming")]
+fn depth_windows_catalog(instrument_id: InstrumentId, label: &str) -> CatalogTempDir {
+    let catalog_dir = CatalogTempDir::new(label);
+    let catalog = ParquetDataCatalog::builder()
+        .uri(catalog_dir.path())
+        .build()
+        .unwrap();
+
+    for start in (1_000..4_000_u64).step_by(500) {
+        catalog
+            .write_to_parquet(
+                &[book_depth_at(instrument_id, start)],
+                Some(start.into()),
+                Some((start + 499).into()),
+                None,
+            )
+            .unwrap();
+    }
+
+    catalog_dir
+}
+
+/// A new engine with the catalog at `catalog_dir` registered.
+#[cfg(feature = "streaming")]
+fn depth_windows_engine(catalog_dir: &CatalogTempDir) -> DataEngine {
+    let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+    let cache: Rc<RefCell<Cache>> = Rc::new(RefCell::new(Cache::default()));
+    advance_clock_to(&clock, 10_000_000_000);
+    let mut data_engine = DataEngine::new(clock, cache, None);
+    let catalog = ParquetDataCatalog::builder()
+        .uri(catalog_dir.path())
+        .build()
+        .unwrap();
+    data_engine.register_catalog(Box::new(catalog), None);
+    data_engine
+}
+
+/// The instants of the samples the engine answers the window from `start` with, or the request's
+/// failure; `until` asks it to read the following windows ahead.
+#[cfg(feature = "streaming")]
+fn depth_window_answer(
+    data_engine: &mut DataEngine,
+    (instrument_id, client_id): (InstrumentId, ClientId),
+    start: u64,
+    until: Option<u64>,
+) -> Result<Vec<u64>, String> {
+    let parent_id = UUID4::new();
+    let answered: Rc<RefCell<Result<Vec<u64>, String>>> = Rc::new(RefCell::new(Ok(Vec::new())));
+    let seen = Rc::clone(&answered);
+    let handler = TypedHandler::from(move |envelope: &DataResponseEnvelope| {
+        *seen.borrow_mut() = match (envelope.failure_reason(), envelope.response()) {
+            (Some(reason), _) => Err(reason.to_string()),
+            (None, Some(DataResponse::BookDepth(response))) => Ok(response
+                .data
+                .iter()
+                .map(|depth| depth.ts_init.as_u64())
+                .collect()),
+            (None, _) => Ok(Vec::new()),
+        };
+    });
+    msgbus::register_response_handler(&parent_id, handler);
+    let params = until.map(|until| {
+        Params::new([("read_ahead_until".to_string(), serde_json::json!(until))].into())
+    });
+    let request = RequestCommand::BookDepth(RequestBookDepth::new(
+        instrument_id,
+        Some(UnixNanos::from(start).to_datetime_utc()),
+        Some(UnixNanos::from(start + 499).to_datetime_utc()),
+        None,
+        None,
+        Some(client_id),
+        parent_id,
+        UnixNanos::default(),
+        params,
+    ));
+    data_engine
+        .execute_request(request)
+        .map_err(|e| format!("{e:#}"))?;
+
+    answered.borrow().clone()
+}
+
+#[cfg(feature = "streaming")]
+#[rstest]
+fn test_request_book_depth_read_ahead_answers_as_a_plain_read(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+) {
+    let _ = stub_msgbus;
+    let asker = (audusd_sim.id, client_id);
+    let catalog_dir = depth_windows_catalog(asker.0, "depth-read-ahead");
+    let asked = [false, true].map(|read_ahead| {
+        let mut data_engine = depth_windows_engine(&catalog_dir);
+        let until = read_ahead.then_some(3_999);
+        let mut answers = Vec::new();
+        let mut ahead = Vec::new();
+
+        for start in (1_000..4_000_u64).step_by(500) {
+            answers.push(depth_window_answer(&mut data_engine, asker, start, until));
+            ahead.push(data_engine.depth_windows_ahead());
+        }
+
+        (answers, ahead)
+    });
+    let [(plain, none_ahead), (read_ahead, windows_ahead)] = asked;
+
+    assert_eq!(read_ahead, plain);
+    assert_eq!(
+        plain,
+        (1_000..4_000_u64)
+            .step_by(500)
+            .map(|start| Ok(vec![start]))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(none_ahead, [0; 6]);
+    // The last window read ahead ends at `until`
+    assert_eq!(windows_ahead, [4, 4, 3, 2, 1, 0]);
+}
+
+#[cfg(feature = "streaming")]
+#[rstest]
+fn test_request_book_depth_read_ahead_fails_where_a_plain_read_does(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+) {
+    let _ = stub_msgbus;
+    let asker = (audusd_sim.id, client_id);
+    let catalog_dir = depth_windows_catalog(asker.0, "depth-read-ahead-fail");
+    let folder = std::fs::read_dir(catalog_dir.path().join("data/order_book_depths"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let second_window = std::fs::read_dir(folder)
+        .unwrap()
+        .map(|file| file.unwrap().path())
+        .find(|file| file.to_string_lossy().contains("000001500Z_"))
+        .unwrap();
+    std::fs::write(second_window, b"not a parquet file").unwrap();
+    let [plain, read_ahead] = [None, Some(3_999)].map(|until| {
+        let mut data_engine = depth_windows_engine(&catalog_dir);
+
+        [1_000, 1_500, 2_000]
+            .map(|start| depth_window_answer(&mut data_engine, asker, start, until))
+    });
+
+    assert_eq!(read_ahead, plain);
+    assert_eq!(plain[0], Ok(vec![1_000]));
+    assert!(plain[1].is_err());
+    assert_eq!(plain[2], Ok(vec![2_000]));
+}
+
+#[cfg(feature = "streaming")]
+#[rstest]
+fn test_request_book_depth_read_ahead_answers_the_next_window_alone(
+    audusd_sim: CurrencyPair,
+    gbpusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+) {
+    let _ = stub_msgbus;
+    let (asker, other) = ((audusd_sim.id, client_id), (gbpusd_sim.id, client_id));
+    let catalog_dir = depth_windows_catalog(asker.0, "depth-read-ahead-next");
+    ParquetDataCatalog::builder()
+        .uri(catalog_dir.path())
+        .build()
+        .unwrap()
+        .write_to_parquet(
+            &[book_depth_at(other.0, 1_600)],
+            Some(1_500.into()),
+            Some(1_999.into()),
+            None,
+        )
+        .unwrap();
+    let mut data_engine = depth_windows_engine(&catalog_dir);
+
+    // Another instrument's window of the span read ahead, then a window past the next one
+    let answers = [
+        (asker, 1_000),
+        (other, 1_500),
+        (asker, 1_500),
+        (asker, 3_000),
+    ]
+    .map(|(asker, start)| depth_window_answer(&mut data_engine, asker, start, Some(3_999)));
+
+    assert_eq!(
+        answers,
+        [1_000, 1_600, 1_500, 3_000].map(|sample| Ok(vec![sample]))
+    );
+}
+
+#[cfg(feature = "streaming")]
+#[rstest]
+fn test_request_book_depth_read_ahead_is_let_go_on_reset(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+) {
+    let _ = stub_msgbus;
+    let asker = (audusd_sim.id, client_id);
+    let catalog_dir = depth_windows_catalog(asker.0, "depth-read-ahead-reset");
+    let mut data_engine = depth_windows_engine(&catalog_dir);
+
+    let first = depth_window_answer(&mut data_engine, asker, 1_000, Some(3_999));
+    assert_eq!(first, Ok(vec![1_000]));
+    assert_eq!(data_engine.depth_windows_ahead(), 4);
+
+    data_engine.reset();
+    assert_eq!(data_engine.depth_windows_ahead(), 0);
+
+    let second = depth_window_answer(&mut data_engine, asker, 1_500, Some(3_999));
+    assert_eq!(second, Ok(vec![1_500]));
+    assert_eq!(data_engine.depth_windows_ahead(), 4);
+}
+
 #[cfg(feature = "streaming")]
 #[rstest]
 fn test_request_book_depth_catalog_plus_client_split(
