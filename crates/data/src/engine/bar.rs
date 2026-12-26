@@ -1665,7 +1665,29 @@ impl DataEngine {
 
         aggregator.borrow_mut().set_is_running(true);
 
+        if request_id.is_none() {
+            self.publish_taken_over_bar(bar_type.standard(), &aggregator);
+        }
+
         Ok(())
+    }
+
+    /// Publishes the bar a request left open in the aggregator its live subscription takes over,
+    /// when forming bars are published: no update may come before it closes.
+    fn publish_taken_over_bar(
+        &self,
+        bar_type: BarType,
+        aggregator: &Rc<RefCell<Box<dyn BarAggregator>>>,
+    ) {
+        if self.config.forming_bar_interval_ms.is_none() {
+            return;
+        }
+
+        let forming = aggregator.borrow().forming_bar();
+
+        if let Some(bar) = forming {
+            msgbus::publish_bar(switchboard::get_bars_forming_topic(bar_type), &bar);
+        }
     }
 
     fn subscribe_bar_aggregator_handlers(

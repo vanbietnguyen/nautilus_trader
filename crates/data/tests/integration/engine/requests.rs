@@ -14,7 +14,10 @@
 // -------------------------------------------------------------------------------------------------
 
 use nautilus_model::{
-    enums::BarIntervalType::{self, LeftOpen, RightOpen},
+    enums::{
+        BarAggregation,
+        BarIntervalType::{self, LeftOpen, RightOpen},
+    },
     instruments::stubs::equity_aapl,
 };
 
@@ -687,6 +690,103 @@ fn test_update_subscriptions_request_aggregator_can_be_started_live_after_respon
     let messages = saver.get_messages();
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0].ts_event, UnixNanos::from(2_000));
+}
+
+#[rstest]
+#[case::disabled(None, 0)]
+#[case::enabled(Some(100), 1)]
+fn test_subscription_publishes_the_open_bar_it_takes_over_once(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+    #[case] forming_bar_interval_ms: Option<u64>,
+    #[case] published: usize,
+) {
+    let _ = stub_msgbus;
+    let instrument_id = audusd_sim.id;
+    let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+    let cache: Rc<RefCell<Cache>> = Rc::new(RefCell::new(Cache::default()));
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
+        .unwrap();
+    let config = DataEngineConfig::builder()
+        .maybe_forming_bar_interval_ms(forming_bar_interval_ms)
+        .build();
+    let mut data_engine = DataEngine::new(clock, Rc::clone(&cache), Some(config));
+    let recorder: Rc<RefCell<Vec<DataCommand>>> = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        Rc::new(RefCell::new(VirtualClock::new())),
+        cache,
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut data_engine,
+    );
+
+    let bar_type = BarType::from(format!("{instrument_id}-5000-VOLUME-LAST-INTERNAL").as_str());
+    let (handler, forming) = get_typed_message_saving_handler::<Bar>(None);
+    let topic = switchboard::get_bars_forming_topic(bar_type);
+    msgbus::subscribe_bars(topic.into(), handler, None);
+
+    let request_id = UUID4::new();
+    let params: Params = serde_json::from_value(json!({
+        "bar_types": [bar_type.to_string()],
+        "update_subscriptions": true,
+    }))
+    .unwrap();
+    data_engine.execute(DataCommand::Request(RequestCommand::Trades(
+        RequestTrades::new(
+            instrument_id,
+            None,
+            None,
+            None,
+            Some(client_id),
+            request_id,
+            UnixNanos::default(),
+            Some(params.clone()),
+        ),
+    )));
+    let trade = TradeTick::new(
+        instrument_id,
+        Price::from("0.65000"),
+        Quantity::from("1000"),
+        AggressorSide::Buy,
+        TradeId::new("historical-1"),
+        UnixNanos::from(1_000),
+        UnixNanos::from(1_000),
+    );
+    data_engine.response(DataResponse::Trades(TradesResponse::new(
+        request_id,
+        client_id,
+        instrument_id,
+        vec![trade],
+        None,
+        None,
+        UnixNanos::from(1_000),
+        Some(params),
+    )));
+    assert!(forming.get_messages().is_empty());
+
+    for _ in 0..2 {
+        data_engine.execute(DataCommand::Subscribe(SubscribeCommand::Bars(
+            SubscribeBars::new(
+                bar_type,
+                Some(client_id),
+                Some(venue),
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ),
+        )));
+    }
+
+    let forming = forming.get_messages();
+    assert_eq!(forming.len(), published);
+    assert!(forming.iter().all(|bar| bar.volume == Quantity::from(1000)));
 }
 
 #[rstest]
@@ -10165,4 +10265,183 @@ fn test_update_subscriptions_request_composite_holds_live_trades_of_plain_subscr
         .collect();
     bar_times.reverse();
     assert_eq!(bar_times, [2 * MINUTE, 4 * MINUTE, 6 * MINUTE]);
+}
+
+/// The bars published of `spec` (`(close, volume)`) and the volumes of the open ones published at
+/// the takeover: a request left one open with 1000 at 1 s before `close`, its live subscription took
+/// the builder over at `taken_over` and one live trade of 2000 came 2 s after `close`; through
+/// `until`, all from `close` in milliseconds.
+fn bars_taken_over(
+    (instrument, client_id, venue): (CurrencyPair, ClientId, Venue),
+    (spec, close): (&str, u64),
+    (taken_over, until): (i64, i64),
+) -> (Vec<(u64, Quantity)>, Vec<Quantity>) {
+    let at = |ms: i64| close.checked_add_signed(ms * 1_000_000).unwrap();
+    let instrument_id = instrument.id;
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    let cache: Rc<RefCell<Cache>> = Rc::new(RefCell::new(Cache::default()));
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::CurrencyPair(instrument))
+        .unwrap();
+    let mut config = with_new_york_session(DataEngineConfig {
+        time_bars_build_with_no_updates: false,
+        forming_bar_interval_ms: Some(100),
+        ..DataEngineConfig::default()
+    });
+    config.time_bars_origin_offset.insert(
+        BarAggregation::Day,
+        Duration::from_secs(18 * 3_600) - Duration::from_nanos(1),
+    );
+    let engine_clock: Rc<RefCell<dyn Clock>> = clock.clone();
+    let mut data_engine = DataEngine::new(engine_clock, Rc::clone(&cache), Some(config));
+    let recorder: Rc<RefCell<Vec<DataCommand>>> = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        Rc::new(RefCell::new(VirtualClock::new())),
+        cache,
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut data_engine,
+    );
+    let bar_type = BarType::from(format!("{instrument_id}-{spec}-LAST-INTERNAL").as_str());
+    let (handler, bars) = get_typed_message_saving_handler::<Bar>(None);
+    msgbus::subscribe_bars(switchboard::get_bars_topic(bar_type).into(), handler, None);
+    let (handler, forming) = get_typed_message_saving_handler::<Bar>(None);
+    let topic = switchboard::get_bars_forming_topic(bar_type);
+    msgbus::subscribe_bars(topic.into(), handler, None);
+    let advance_to = |ms: i64| {
+        let now = clock.borrow().timestamp_ns().as_u64();
+        advance_clock_and_dispatch(&clock, at(ms) - now);
+    };
+
+    advance_to(-500);
+    let request_id = UUID4::new();
+    let params: Params = serde_json::from_value(json!({
+        "bar_types": [bar_type.to_string()],
+        "update_subscriptions": true,
+    }))
+    .unwrap();
+    data_engine.execute(DataCommand::Request(RequestCommand::Trades(
+        RequestTrades::new(
+            instrument_id,
+            None,
+            None,
+            None,
+            Some(client_id),
+            request_id,
+            UnixNanos::default(),
+            Some(params.clone()),
+        ),
+    )));
+    let history = make_trade(instrument_id, "0.65000", 1_000, "historical-1", at(-1_000));
+    data_engine.response(DataResponse::Trades(TradesResponse::new(
+        request_id,
+        client_id,
+        instrument_id,
+        vec![history],
+        None,
+        None,
+        UnixNanos::from(at(-500)),
+        Some(params),
+    )));
+
+    advance_to(taken_over);
+    data_engine.execute(DataCommand::Subscribe(SubscribeCommand::Bars(
+        SubscribeBars::new(
+            bar_type,
+            Some(client_id),
+            Some(venue),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ),
+    )));
+    let open = forming
+        .get_messages()
+        .iter()
+        .map(|bar| bar.volume)
+        .collect();
+    advance_to(2_000);
+    let live = make_trade(instrument_id, "0.65000", 2_000, "live-1", at(2_000));
+    data_engine.process_data(Data::Trade(live));
+    advance_to(until);
+    let closed = bars
+        .get_messages()
+        .iter()
+        .map(|bar| (bar.ts_init.as_u64(), bar.volume))
+        .collect();
+    (closed, open)
+}
+
+/// What the takeover publishes as the open bar: the request's, while it is still open; one it has
+/// closed is not sent again, and none is sent empty.
+fn still_open(open: bool) -> Vec<Quantity> {
+    if open {
+        vec![Quantity::from(1_000)]
+    } else {
+        Vec::new()
+    }
+}
+
+/// A time bar a request left open closes with its own trade alone and is published once, whether
+/// its live subscription takes it over before its close or after: a minute, and a session day that
+/// closes 1 ns before 18:00 New York. The minute after it holds the live trade alone.
+#[rstest]
+#[case::inside_the_minute("1-MINUTE", 3_660_000_000_000, -200, 60_000, &[1_000, 2_000])]
+#[case::after_the_minute("1-MINUTE", 3_660_000_000_000, 1_000, 60_000, &[1_000, 2_000])]
+#[case::inside_the_day("1-DAY", 169_199_999_999_999, -200, 60_000, &[1_000])]
+#[case::after_the_day("1-DAY", 169_199_999_999_999, 1_000, 60_000, &[1_000])]
+fn test_time_bar_taken_over_closes_at_its_own_close(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+    #[case] spec: &str,
+    #[case] close: u64,
+    #[case] taken_over: i64,
+    #[case] until: i64,
+    #[case] volumes: &[u64],
+) {
+    let _ = stub_msgbus;
+    let (bars, open) = bars_taken_over(
+        (audusd_sim, client_id, venue),
+        (spec, close),
+        (taken_over, until),
+    );
+    let expected: Vec<_> = (0..)
+        .zip(volumes)
+        .map(|(index, volume)| (close + index * 60_000_000_000, Quantity::from(*volume)))
+        .collect();
+    assert_eq!(bars, expected);
+    assert_eq!(open, still_open(taken_over < 0));
+}
+
+/// A range bar has no close to pass: the builder taken over goes on with the live trades, until
+/// its daily boundary. The boundary passed before the takeover closes it there.
+#[rstest]
+#[case::before_the_boundary(3_660_000_000_000, &[])]
+#[case::after_the_boundary(169_200_000_000_000, &[1_000])]
+fn test_range_bar_taken_over_carries_over_until_its_boundary(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+    #[case] close: u64,
+    #[case] volumes: &[u64],
+) {
+    let _ = stub_msgbus;
+    let (bars, open) = bars_taken_over(
+        (audusd_sim, client_id, venue),
+        ("40-RANGE", close),
+        (1_000, 60_000),
+    );
+    let expected: Vec<_> = volumes
+        .iter()
+        .map(|volume| (close, Quantity::from(*volume)))
+        .collect();
+    assert_eq!(bars, expected);
+    assert_eq!(open, still_open(volumes.is_empty()));
 }
