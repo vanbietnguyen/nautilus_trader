@@ -1849,9 +1849,43 @@ impl TimeBarAggregator {
         &mut self,
         aggregator_rc: Option<Rc<RefCell<Box<dyn BarAggregator>>>>,
     ) {
+        let now = self.clock.borrow().timestamp_ns();
+        self.start_timer_from(now, aggregator_rc);
+    }
+
+    fn start_timer_from(
+        &mut self,
+        now: UnixNanos,
+        aggregator_rc: Option<Rc<RefCell<Box<dyn BarAggregator>>>>,
+    ) {
+        let first_close_ns = self.arm_timer(now, aggregator_rc);
+        let armed_at = self.clock.borrow().timestamp_ns();
+
+        if armed_at > first_close_ns {
+            self.next_close_ns = first_close_ns;
+            self.arm_timer(armed_at, None);
+        }
+    }
+
+    /// Builds the bar the builder holds of an interval that ended before `now`, then schedules the
+    /// closes from `now` on. Returns the first one.
+    fn arm_timer(
+        &mut self,
+        now: UnixNanos,
+        aggregator_rc: Option<Rc<RefCell<Box<dyn BarAggregator>>>>,
+    ) -> UnixNanos {
+        let ended = self.next_close_ns != UnixNanos::default() && self.next_close_ns < now;
+
+        if ended {
+            if self.core.builder.count > 0 {
+                self.build_and_send(self.bar_timestamp(self.next_close_ns), self.next_close_ns);
+            }
+            self.last_close_ns = Some(self.next_close_ns);
+        }
+
         let callback = self.create_timer_callback(aggregator_rc);
 
-        let now = self.clock.borrow().utc_now();
+        let now = now.to_datetime_utc();
         self.calendar_origin = Some(self.time_zone.to_datetime(now).date());
         let (previous, open, close) = get_time_bar_bounds(
             now,
@@ -1923,6 +1957,8 @@ impl TimeBarAggregator {
             now,
             self.bar_build_delay
         );
+
+        first_close_ns
     }
 
     fn create_timer_callback(
@@ -3125,7 +3161,12 @@ impl SpreadQuoteAggregator {
 mod tests {
     use std::sync::Arc;
 
-    use nautilus_common::{clock::VirtualClock, timer::TimeEvent};
+    use nautilus_common::{
+        clock::VirtualClock,
+        live::clock::LiveClock,
+        runner::{TimeEventMessage, TimeEventSender},
+        timer::TimeEvent,
+    };
     use nautilus_core::{UUID4, UnixNanos};
     #[cfg(feature = "defi")]
     use nautilus_model::identifiers::TradeId;
@@ -5106,6 +5147,68 @@ mod tests {
         assert!(!aggregator.core.builder.initialized);
         assert_eq!(aggregator.core.builder.count, 0);
         assert_eq!(aggregator.core.builder.volume, Quantity::zero(0));
+    }
+
+    #[derive(Debug)]
+    struct IgnoredTimeEvents;
+
+    impl TimeEventSender for IgnoredTimeEvents {
+        fn send(&self, _message: TimeEventMessage) {}
+    }
+
+    /// A minute ends between the clock reading and the registration of the live timer, which then
+    /// fires late, and by the same offset at every later close. The minute's bar is built with its
+    /// own trade, and the next close is a whole minute.
+    #[rstest]
+    fn test_close_passing_before_the_live_timer_is_set_keeps_later_closes_on_the_grid(
+        equity_aapl: Equity,
+    ) {
+        let minute = DurationNanos::from_secs(60);
+        let live = LiveClock::new(Some(Arc::new(IgnoredTimeEvents)));
+        let close = live.timestamp_ns().floor(minute);
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(live));
+        let bar_type = BarType::new(
+            equity_aapl.id,
+            BarSpecification::new(1, BarAggregation::Minute, PriceType::Last),
+            AggregationSource::Internal,
+        );
+        let (handler, record) = recording_handler();
+        let mut aggregator = TimeBarAggregator::new(
+            bar_type,
+            equity_aapl.price_precision,
+            equity_aapl.size_precision(),
+            Rc::clone(&clock),
+            record,
+            false,
+            true,
+            BarIntervalType::LeftOpen,
+            None,
+            TimeZone::UTC,
+            0,
+            false,
+        );
+        let before = close.saturating_sub(DurationNanos::new(1));
+        aggregator.update(Price::from("100.00"), Quantity::from(3), before);
+        let rc: Rc<RefCell<Box<dyn BarAggregator>>> = Rc::new(RefCell::new(Box::new(aggregator)));
+
+        rc.borrow_mut()
+            .as_any_mut()
+            .downcast_mut::<TimeBarAggregator>()
+            .unwrap()
+            .start_timer_from(before, Some(Rc::clone(&rc)));
+
+        let next = clock
+            .borrow()
+            .next_time_ns(&format!("TIME_BAR_{bar_type}"))
+            .unwrap();
+        assert_eq!(next, next.floor(minute));
+        assert!(next > close);
+        let bars = handler.lock();
+        assert_eq!(bars.len(), 1);
+        assert_eq!(
+            (bars[0].ts_init, bars[0].volume),
+            (close, Quantity::from(3))
+        );
     }
 
     #[rstest]
