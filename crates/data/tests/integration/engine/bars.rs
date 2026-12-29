@@ -2908,3 +2908,295 @@ fn queued_order(
     deregister_actor(&id);
     seen.take()
 }
+
+#[derive(Debug)]
+struct QuoteBarObserver {
+    core: nautilus_common::actor::DataActorCore,
+    seen: Rc<RefCell<Vec<String>>>,
+    last_quote_bid: Rc<RefCell<String>>,
+    cache: Rc<RefCell<Cache>>,
+    instrument: InstrumentId,
+    queued: bool,
+}
+
+nautilus_common::nautilus_actor!(QuoteBarObserver);
+impl nautilus_common::actor::DataActor for QuoteBarObserver {}
+
+/// Feeds `events` (trades and quotes) into a `DataEngine` configured with `config` and `bar_types`
+/// (either direct or queued callback delivery) and returns the exact observation sequence of a single
+/// actor subscribed to quotes, trades, and all `bar_types`, plus whether the mock client ever
+/// received a `SubscribeQuotes` command.
+fn run_quote_bar_advance_trace(
+    audusd_sim: CurrencyPair,
+    client_id: ClientId,
+    venue: Venue,
+    config: DataEngineConfig,
+    bar_specs: &[&str],
+    queued: bool,
+    events: &[(&str, &str, u64)],
+    fire_late_timer_at: Option<u64>,
+) -> (Vec<String>, bool) {
+    use nautilus_common::{
+        actor::{
+            self, DataActor, DataActorConfig, DataActorCore,
+            data_actor::deliver,
+            registry::{deregister_actor, register_actor},
+        },
+        component::Component,
+    };
+
+    const SECOND: u64 = 1_000_000_000;
+    let instrument = audusd_sim.id;
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    let _ = clock
+        .borrow_mut()
+        .advance_time(UnixNanos::from(10 * SECOND + SECOND / 4), true);
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
+        .unwrap();
+    let mut engine = DataEngine::new(
+        Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
+        Rc::clone(&cache),
+        Some(config),
+    );
+    let recorder = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        Rc::clone(&clock),
+        Rc::clone(&cache),
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut engine,
+    );
+    let bar_types: Vec<BarType> = bar_specs
+        .iter()
+        .map(|spec| BarType::from(format!("{instrument}-{spec}-LAST-INTERNAL").as_str()))
+        .collect();
+    for &bar_type in &bar_types {
+        subscribe_bars(&mut engine, bar_type, client_id, venue);
+    }
+
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let last_quote_bid = Rc::new(RefCell::new("none".to_owned()));
+    let mut observer = QuoteBarObserver {
+        core: DataActorCore::new(DataActorConfig::default()),
+        seen: Rc::clone(&seen),
+        last_quote_bid,
+        cache: Rc::clone(&cache),
+        instrument,
+        queued,
+    };
+    observer
+        .register(
+            TraderId::test_default(),
+            Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
+            Rc::clone(&cache),
+        )
+        .unwrap();
+    observer.start().unwrap();
+    let id = observer.actor_id().inner();
+    register_actor(observer);
+
+    let _scope = queued.then(actor::QueuedCallbackScope::enter);
+    msgbus::subscribe_trades(
+        switchboard::get_trades_topic(instrument).into(),
+        TypedHandler::from(move |trade: &TradeTick| {
+            assert!(deliver(id, trade, |actor: &mut QuoteBarObserver, tick| {
+                actor.seen.borrow_mut().push(tick.trade_id.to_string());
+            }));
+        }),
+        None,
+    );
+    msgbus::subscribe_quotes(
+        switchboard::get_quotes_topic(instrument).into(),
+        TypedHandler::from(move |quote: &QuoteTick| {
+            assert!(deliver(id, quote, |actor: &mut QuoteBarObserver, tick| {
+                let bid = tick.bid_price.to_string();
+                *actor.last_quote_bid.borrow_mut() = bid.clone();
+                actor.seen.borrow_mut().push(format!("q@{bid}"));
+            }));
+        }),
+        None,
+    );
+    for &bar_type in &bar_types {
+        msgbus::subscribe_bars(
+            switchboard::get_bars_topic(bar_type).into(),
+            TypedHandler::from(move |bar: &Bar| {
+                assert!(deliver(id, bar, |actor: &mut QuoteBarObserver, bar| {
+                    let observed_bid = actor.last_quote_bid.borrow().clone();
+                    if !actor.queued {
+                        let cached_bid = actor
+                            .cache
+                            .borrow()
+                            .quote(&actor.instrument)
+                            .map_or_else(|| "none".to_owned(), |q| q.bid_price.to_string());
+                        assert_eq!(cached_bid, observed_bid);
+                    }
+                    let spec = bar.bar_type.spec();
+                    actor.seen.borrow_mut().push(format!(
+                        "bar:{}-{}@{}s(bid={observed_bid})",
+                        spec.step,
+                        spec.aggregation,
+                        bar.ts_init.as_u64() / SECOND
+                    ));
+                }));
+            }),
+            None,
+        );
+    }
+
+    for &(kind, value, ts) in events {
+        if kind == "T" {
+            engine.process_data(Data::Trade(audusd_trade(instrument, value, ts, "t1")));
+        } else {
+            let quote = QuoteTick::new(
+                instrument,
+                Price::from(value),
+                Price::from("0.66000"),
+                Quantity::from(1_000),
+                Quantity::from(1_000),
+                UnixNanos::from(ts),
+                UnixNanos::from(ts),
+            );
+            engine.process_data(Data::Quote(quote));
+        }
+    }
+
+    if let Some(timer_ts) = fire_late_timer_at {
+        let current = clock.borrow().timestamp_ns().as_u64();
+        advance_clock_and_dispatch(&clock, timer_ts.saturating_sub(current));
+    }
+
+    if queued {
+        while actor::drain_callbacks(1).unwrap() {}
+    }
+
+    deregister_actor(&id);
+    let subscribed_quotes = recorder
+        .borrow()
+        .iter()
+        .any(|cmd| matches!(cmd, DataCommand::Subscribe(SubscribeCommand::Quotes(_))));
+    (seen.take(), subscribed_quotes)
+}
+
+#[rstest]
+#[case::direct_left_open(false, BarIntervalType::LeftOpen, true)]
+#[case::queued_left_open(true, BarIntervalType::LeftOpen, true)]
+#[case::direct_right_open(false, BarIntervalType::RightOpen, true)]
+#[case::queued_right_open(true, BarIntervalType::RightOpen, true)]
+#[case::opt_out_default(true, BarIntervalType::LeftOpen, false)]
+fn test_post_close_quote_advances_live_last_time_bar_when_opted_in(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+    #[case] queued: bool,
+    #[case] interval_type: BarIntervalType,
+    #[case] advance_on_quote: bool,
+) {
+    const SECOND: u64 = 1_000_000_000;
+    let _ = stub_msgbus;
+    let config = DataEngineConfig {
+        time_bars_interval_type: interval_type,
+        time_bars_advance_on_quote: advance_on_quote,
+        time_bars_build_with_no_updates: false,
+        ..DataEngineConfig::default()
+    };
+
+    let (seen, subscribed_quotes) = run_quote_bar_advance_trace(
+        audusd_sim,
+        client_id,
+        venue,
+        config,
+        &["1-SECOND"],
+        queued,
+        &[
+            ("T", "0.65000", 10 * SECOND + SECOND / 2),
+            ("Q", "0.65010", 10 * SECOND + 800_000_000),
+            ("Q", "0.65020", 11 * SECOND),
+            ("Q", "0.65030", 11 * SECOND + 1),
+        ],
+        Some(11 * SECOND),
+    );
+
+    assert!(!subscribed_quotes);
+    match (advance_on_quote, interval_type) {
+        (true, BarIntervalType::LeftOpen) => assert_eq!(
+            seen,
+            [
+                "t1",
+                "q@0.65010",
+                "q@0.65020",
+                "bar:1-SECOND@11s(bid=0.65020)",
+                "q@0.65030",
+            ]
+        ),
+        (true, BarIntervalType::RightOpen) => assert_eq!(
+            seen,
+            [
+                "t1",
+                "q@0.65010",
+                "bar:1-SECOND@11s(bid=0.65010)",
+                "q@0.65020",
+                "q@0.65030",
+            ]
+        ),
+        (false, _) => assert_eq!(
+            seen,
+            [
+                "t1",
+                "q@0.65010",
+                "q@0.65020",
+                "q@0.65030",
+                "bar:1-SECOND@11s(bid=0.65030)",
+            ]
+        ),
+    }
+}
+
+#[rstest]
+fn test_post_close_quote_orders_multiple_due_last_time_bars_by_deadline(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    const SECOND: u64 = 1_000_000_000;
+    let _ = stub_msgbus;
+    let config = DataEngineConfig {
+        time_bars_advance_on_quote: true,
+        time_bars_build_with_no_updates: true,
+        ..DataEngineConfig::default()
+    };
+
+    let (seen, subscribed_quotes) = run_quote_bar_advance_trace(
+        audusd_sim,
+        client_id,
+        venue,
+        config,
+        &["2-SECOND", "1-SECOND"],
+        true,
+        &[
+            ("T", "0.65000", 10 * SECOND + SECOND / 2),
+            ("Q", "0.65010", 10 * SECOND + 900_000_000),
+            ("Q", "0.65050", 12 * SECOND + 1),
+        ],
+        None,
+    );
+
+    assert!(!subscribed_quotes);
+    assert_eq!(
+        seen,
+        [
+            "t1",
+            "q@0.65010",
+            "bar:1-SECOND@11s(bid=0.65010)",
+            "bar:1-SECOND@12s(bid=0.65010)",
+            "bar:2-SECOND@12s(bid=0.65010)",
+            "q@0.65050",
+        ]
+    );
+}

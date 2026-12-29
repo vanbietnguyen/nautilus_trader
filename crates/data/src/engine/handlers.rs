@@ -75,6 +75,11 @@ impl<T: WarmupData> WarmupBuffer<T> {
         }
     }
 
+    /// Returns whether this buffer is still holding live data during a warm-up.
+    pub(super) fn is_holding(&self) -> bool {
+        self.0.borrow().is_some()
+    }
+
     /// Drops the held data and keeps holding.
     pub(super) fn drop_held(&self) {
         let mut warmup = self.0.borrow_mut();

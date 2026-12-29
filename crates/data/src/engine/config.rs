@@ -43,6 +43,14 @@ pub struct DataEngineConfig {
     /// If time bar aggregators will skip emitting a bar if the aggregation starts mid-interval.
     #[builder(default)]
     pub time_bars_skip_first_non_full_bar: bool,
+    /// If live tick-built `LAST`-priced time bar aggregators should advance due intervals on
+    /// incoming quotes for the same instrument before the quote is cached and published.
+    ///
+    /// Defaults to `false`. Enable only on hosts whose quote and trade streams are co-ordered so
+    /// a post-close quote closes an elapsed bar ahead of quote subscribers without opening any
+    /// additional quote subscription.
+    #[builder(default)]
+    pub time_bars_advance_on_quote: bool,
     /// Determines the type of interval used for time aggregation.
     /// - `LeftOpen`: start time is excluded and end time is included (default).
     /// - `RightOpen`: start time is included and end time is excluded.
