@@ -2247,6 +2247,28 @@ impl TimeBarAggregator {
         true
     }
 
+    pub(crate) fn next_due_live_close(&self, ts_init: UnixNanos) -> Option<(UnixNanos, &str)> {
+        if self.historical_mode || !self.core.is_running || !self.timer_active.get() {
+            return None;
+        }
+
+        let cutoff = ts_init.saturating_sub(DurationNanos::new(u64::from(self.is_left_open)));
+        if self.next_close_ns > cutoff {
+            return None;
+        }
+
+        let close = self.pending_close();
+        if close <= self.stored_open_ns || close > cutoff {
+            return None;
+        }
+
+        Some((close, self.timer_name.as_str()))
+    }
+
+    pub(crate) fn close_due_live_interval(&mut self, close: UnixNanos) {
+        self.close_interval(close);
+    }
+
     fn advance_historical_time(&mut self, ts_init: UnixNanos, include_close: bool) -> bool {
         if !self.historical_mode {
             return true;

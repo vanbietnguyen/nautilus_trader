@@ -2005,7 +2005,7 @@ impl DataEngine {
     /// builder of its time bar source (see [`Self::connect_time_bar_sources`]). A request's own
     /// builders are set up on its replay instead (see [`RequestReplay`]).
     pub(super) fn setup_bar_aggregator(
-        &self,
+        &mut self,
         bar_type: BarType,
         historical: bool,
         request_id: Option<UUID4>,
@@ -2054,9 +2054,94 @@ impl DataEngine {
 
         if !historical && request_id.is_none() {
             self.connect_time_bar_sources(bar_type);
+            if is_live_last_time_bar(bar_type) {
+                let entry = self
+                    .live_last_time_bars
+                    .entry(bar_type.instrument_id())
+                    .or_default();
+                if !entry.contains(&bar_type) {
+                    entry.push(bar_type);
+                }
+            }
         }
 
         Ok(())
+    }
+
+    /// Advances due live tick-built `LAST`-priced time bar aggregators for `instrument_id` ahead
+    /// of a co-ordered live quote stamped `ts_init`, closing earliest due intervals first.
+    pub(super) fn advance_live_last_time_bars_on_quote(
+        &self,
+        instrument_id: InstrumentId,
+        ts_init: UnixNanos,
+    ) {
+        struct DueTimeBar {
+            close: UnixNanos,
+            timer_name: String,
+            aggregator: Rc<RefCell<Box<dyn BarAggregator>>>,
+        }
+
+        let Some(bar_types) = self.live_last_time_bars.get(&instrument_id) else {
+            return;
+        };
+
+        loop {
+            let mut next: Option<DueTimeBar> = None;
+
+            for &bar_type in bar_types {
+                let key = bar_aggregator_key(bar_type, None);
+                if self
+                    .bar_aggregator_warmups
+                    .get(&key)
+                    .is_some_and(BarAggregatorWarmup::is_holding)
+                {
+                    continue;
+                }
+
+                let Some(aggregator) = self.bar_aggregators.get(&key) else {
+                    continue;
+                };
+
+                let due = {
+                    let borrowed = aggregator.borrow();
+                    borrowed
+                        .as_any()
+                        .downcast_ref::<TimeBarAggregator>()
+                        .and_then(|time_bar| {
+                            time_bar
+                                .next_due_live_close(ts_init)
+                                .map(|(close, name)| (close, name.to_owned()))
+                        })
+                };
+
+                if let Some((close, timer_name)) = due
+                    && next.as_ref().is_none_or(|best| {
+                        (close, timer_name.as_str()) < (best.close, best.timer_name.as_str())
+                    })
+                {
+                    next = Some(DueTimeBar {
+                        close,
+                        timer_name,
+                        aggregator: Rc::clone(aggregator),
+                    });
+                }
+            }
+
+            let Some(DueTimeBar {
+                close, aggregator, ..
+            }) = next
+            else {
+                return;
+            };
+
+            if let Some(time_bar) = aggregator
+                .borrow_mut()
+                .as_any_mut()
+                .downcast_mut::<TimeBarAggregator>()
+            {
+                time_bar.close_due_live_interval(close);
+            }
+        }
     }
 
     /// Returns the output handler of a builder of `bar_type` the engine runs: it adds each bar to
@@ -2153,6 +2238,7 @@ impl DataEngine {
         }
 
         self.subscriptions_bar_aggregation.clear();
+        self.live_last_time_bars.clear();
     }
 
     pub(super) fn stop_bar_aggregator(
@@ -2168,6 +2254,14 @@ impl DataEngine {
 
         aggregator.borrow_mut().stop();
         self.bar_aggregators_pending_stop.remove(&key);
+        if request_id.is_none()
+            && let Some(bar_types) = self.live_last_time_bars.get_mut(&bar_type.instrument_id())
+        {
+            bar_types.retain(|&existing| existing != bar_type);
+            if bar_types.is_empty() {
+                self.live_last_time_bars.remove(&bar_type.instrument_id());
+            }
+        }
         self.unsubscribe_bar_aggregator_handlers(&key);
         self.bar_aggregator_warmups.remove(&key);
 
@@ -2189,6 +2283,13 @@ impl DataEngine {
             }
         }
     }
+}
+
+fn is_live_last_time_bar(bar_type: BarType) -> bool {
+    bar_type.is_internally_aggregated()
+        && bar_type.spec().is_time_aggregated()
+        && !bar_type.is_composite()
+        && bar_type.spec().price_type == PriceType::Last
 }
 
 #[derive(Clone, Copy)]
@@ -2485,6 +2586,16 @@ impl BarAggregatorWarmup {
             BarInput::Trade => Self::Trade(WarmupBuffer::new()),
             BarInput::Quote => Self::Quote(WarmupBuffer::new()),
             BarInput::Mark | BarInput::Index => Self::Reference(WarmupBuffer::new()),
+        }
+    }
+
+    /// Returns whether the warm-up buffer is still holding live data.
+    pub(super) fn is_holding(&self) -> bool {
+        match self {
+            Self::Bar(buffer) => buffer.is_holding(),
+            Self::Trade(buffer) => buffer.is_holding(),
+            Self::Quote(buffer) => buffer.is_holding(),
+            Self::Reference(buffer) => buffer.is_holding(),
         }
     }
 

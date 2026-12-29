@@ -169,6 +169,10 @@ impl DataEngine {
     }
 
     pub(super) fn handle_quote(&mut self, quote: QuoteTick) {
+        if self.config.time_bars_advance_on_quote {
+            self.advance_live_last_time_bars_on_quote(quote.instrument_id, quote.ts_init);
+        }
+
         if let Err(e) = self.cache.as_ref().borrow_mut().add_quote(quote) {
             log_error_on_cache_insert(&e);
         }
