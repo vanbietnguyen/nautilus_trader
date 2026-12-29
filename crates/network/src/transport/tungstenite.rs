@@ -106,7 +106,11 @@ impl From<CloseFrame> for TgCloseFrame {
 impl From<tungstenite::Error> for TransportError {
     fn from(value: tungstenite::Error) -> Self {
         match value {
-            tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed => {
+            // `SendAfterClosing`: a write once the close handshake has started, as when the
+            // peer's close frame arrives before the client has observed the close.
+            tungstenite::Error::ConnectionClosed
+            | tungstenite::Error::AlreadyClosed
+            | tungstenite::Error::Protocol(tungstenite::error::ProtocolError::SendAfterClosing) => {
                 Self::ConnectionClosed
             }
             tungstenite::Error::Io(e) => Self::Io(e),
@@ -303,6 +307,14 @@ mod tests {
     #[rstest]
     fn error_translation_closed() {
         let err: TransportError = tungstenite::Error::ConnectionClosed.into();
+        assert!(matches!(err, TransportError::ConnectionClosed));
+    }
+
+    #[rstest]
+    fn error_translation_send_after_closing() {
+        let err: TransportError =
+            tungstenite::Error::Protocol(tungstenite::error::ProtocolError::SendAfterClosing)
+                .into();
         assert!(matches!(err, TransportError::ConnectionClosed));
     }
 
