@@ -14,17 +14,11 @@
 // -------------------------------------------------------------------------------------------------
 
 //! External message bus stream encoding and republishing.
-//!
-//! A publication made on a thread while it encodes another for a way out that numbers its entries
-//! (a type whose serializer publishes) is refused by that way out before a number is reserved, so
-//! the numbers of a stream reach the way out in the order they were reserved; its delivery inside
-//! the program is untouched. The first refusal of each pair of topics is logged at error level.
 
 use std::{
     any::Any,
     cell::{Cell, RefCell},
     rc::Rc,
-    sync::{Mutex, PoisonError},
 };
 
 use anyhow::Context;
@@ -202,11 +196,6 @@ fn forward_message<T>(
         return;
     }
 
-    if let Some(outer) = NUMBERED_ENCODING.get() {
-        refuse_nested_publication(outer, *topic);
-        return;
-    }
-
     // Keep a live close and its forming snapshots on the same queue even when all local
     // subscribers run inline. Only precomputed history seals its drawables immediately.
     // Capture destination and encoding now, and number the entry only when sent.
@@ -260,7 +249,6 @@ fn encode_and_publish<T: serde::Serialize + Any>(
         }
     };
 
-    let numbered_encoding = source.map(|_| NumberedEncoding::start(*topic));
     let payload =
         match codec::serialize_payload(encoding, payload_type, message, timestamps_as_iso8601) {
             Ok(payload) => payload,
@@ -273,7 +261,6 @@ fn encode_and_publish<T: serde::Serialize + Any>(
                 return;
             }
         };
-    drop(numbered_encoding);
 
     let external_egress = external_egress.borrow();
     if external_egress.is_closed() {
@@ -284,75 +271,6 @@ fn encode_and_publish<T: serde::Serialize + Any>(
     let mut message = BusMessage::new(*topic, payload_type, payload, encoding);
     message.source = source;
     external_egress.publish(message);
-}
-
-/// Most pairs of topics whose first refusal is logged. The first new pair past them is logged with
-/// a last line saying so, and no later new pair is logged.
-const MAX_LOGGED_REFUSALS: usize = 64;
-
-/// The pairs of topics whose refusal was logged in this process.
-static LOGGED_REFUSALS: Mutex<LoggedRefusals> = Mutex::new(LoggedRefusals {
-    pairs: Vec::new(),
-    past_max: false,
-});
-
-/// The pairs of topics, the publication being encoded and the one refused, whose refusal was
-/// logged, at most [`MAX_LOGGED_REFUSALS`], and whether the line past them was logged.
-struct LoggedRefusals {
-    pairs: Vec<(Ustr, Ustr)>,
-    past_max: bool,
-}
-
-thread_local! {
-    /// The topic of the publication this thread encodes for a way out that numbered it.
-    static NUMBERED_ENCODING: Cell<Option<Ustr>> = const { Cell::new(None) };
-}
-
-/// Marks this thread as encoding a numbered publication of a topic until it is dropped, which
-/// every exit of the encoding does, an unwinding panic included.
-struct NumberedEncoding;
-
-impl NumberedEncoding {
-    fn start(topic: Ustr) -> Self {
-        NUMBERED_ENCODING.set(Some(topic));
-        Self
-    }
-}
-
-impl Drop for NumberedEncoding {
-    fn drop(&mut self) {
-        NUMBERED_ENCODING.set(None);
-    }
-}
-
-/// Refuses a publication on `topic` made while a publication on `outer` is encoded for a way out
-/// that numbers its entries, logging the first refusal of each pair of topics at error level.
-fn refuse_nested_publication(outer: Ustr, topic: Ustr) {
-    let past_max = {
-        let mut logged = LOGGED_REFUSALS
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if logged.past_max || logged.pairs.contains(&(outer, topic)) {
-            return;
-        }
-
-        if logged.pairs.len() == MAX_LOGGED_REFUSALS {
-            logged.past_max = true;
-        } else {
-            logged.pairs.push((outer, topic));
-        }
-        logged.past_max
-    };
-
-    if past_max {
-        log::error!(
-            "Refused the publication on '{topic}' made while a publication on '{outer}' was encoded for a numbered stream; past {MAX_LOGGED_REFUSALS} pairs of topics, no later refusal is logged"
-        );
-    } else {
-        log::error!(
-            "Refused the publication on '{topic}' made while a publication on '{outer}' was encoded for a numbered stream: a serializer must not publish; every later one of this pair is refused without a line"
-        );
-    }
 }
 
 thread_local! {

@@ -1104,177 +1104,6 @@ fn test_closed_session_request_is_planned_at_once(
     assert!(saver.get_messages().is_empty());
 }
 
-/// A held request's seam, logged as one line when its tail is delivered: the answer's last
-/// trade (exchange time 310 s) and the first held trade (309 s); the cut drops the two held
-/// trades at or before 310 s (a venue's grouped fills, 30 at 309 s and 20 at 310 s) and keeps
-/// the one after (311 s); the held quote is delivered; over 309 s through 310 s the answer's
-/// three trades (10 and 20 at 309 s, 20 at 310 s) against the two dropped: the counts differ,
-/// the summed sizes agree; history owned 310 s, where both sides hold 20. Without the exchange's
-/// time on the answer's trades (no `ts_event_source`) its side reads so and no owner is named. The tail's mark does not warn of an empty
-/// response.
-#[rstest]
-#[case::exchange_times(true)]
-#[case::receive_times(false)]
-fn test_held_request_logs_its_seam(
-    #[case] exchange_times: bool,
-    stub_msgbus: Rc<RefCell<MessageBus>>,
-    client_id: ClientId,
-) {
-    let _ = stub_msgbus;
-    capture_engine_logs();
-    let rig = SharedRig::new(client_id);
-    let mut extra = json!({});
-    if exchange_times {
-        extra["ts_event_source"] = json!("exchange");
-    }
-    let (request_id, saver) = rig.request(&extra);
-
-    rig.advance_to(305);
-    rig.live_quote(305);
-    rig.advance_to(309);
-    rig.live_trade_of("g0", 309, 30);
-    rig.live_trade_of("g1", 310, 20);
-    rig.advance_to(310);
-    rig.advance_to(311);
-    rig.live_trade_of("t2", 311, 10);
-    rig.answer_sized(
-        request_id,
-        &[
-            ("h0", 250, 10),
-            ("a1", 309, 10),
-            ("a2", 309, 20),
-            ("a3", 310, 20),
-        ],
-        310,
-        310,
-        315,
-    );
-
-    assert!(failure(&saver).is_none());
-    let logs = take_engine_logs();
-    let seam: Vec<&str> = logs
-        .iter()
-        .filter(|(_, line)| line.starts_with("Live tail seam of"))
-        .map(|(_, line)| line.as_str())
-        .collect();
-    let (answer, owner) = if exchange_times {
-        (
-            "3 trades of size 50",
-            "; history owned the answer's last trade's exchange time, the answer's size there 20 \
-             against the held 20",
-        )
-    } else {
-        ("exchange times not available", "")
-    };
-    assert_eq!(
-        seam,
-        [format!(
-            "Live tail seam of AAPL.XNAS for the request {request_id}: answer's last trade \
-             (exchange time) {}, first held trade {}; the cut dropped 2 held trades and kept 1, \
-             the first kept {}; 1 held quotes delivered and 0 dropped; overlap {} through {}: \
-             answer {answer}, dropped 2 trades of size 50{owner}",
-            at(310),
-            at(309),
-            at(311),
-            at(309),
-            at(310),
-        )],
-    );
-    assert!(
-        !logs
-            .iter()
-            .any(|(level, line)| *level == Level::Warn && line.starts_with("Received empty")),
-        "{logs:?}",
-    );
-}
-
-/// A held request's seam compared by key, logged as one more line: over 309 s through 310 s,
-/// the answer's three trades at 100.00 (10 and 20 at 309 s, 20 at 310 s) against the held trades
-/// the cut dropped, each key's sizes summed. Two grouped held trades (30 at 309 s, 20 at 310 s)
-/// match both keys; with the held trade at 310 s missing, that key is only in the answer; with
-/// it at another price, the keys are equal by time and differ by time and price. The held size
-/// at the answer's last trade (310 s) counts every held trade there. Without the exchange's time
-/// on the answer's trades the line says so and gives no counts.
-#[rstest]
-#[case::grouped(
-    true,
-    Some("100.00"),
-    "by exchange time and price, keys equal 2, of a different size 0, only in the answer 0, \
-     only in the held 0; at the answer's last trade, the answer's size 20 and the held size 20; \
-     by exchange time alone, keys equal 2, of a different size 0, only in the answer 0, \
-     only in the held 0"
-)]
-#[case::missing_held(
-    true,
-    None,
-    "by exchange time and price, keys equal 1, of a different size 0, only in the answer 1, \
-     only in the held 0; at the answer's last trade, the answer's size 20 and the held size 0; \
-     by exchange time alone, keys equal 1, of a different size 0, only in the answer 1, \
-     only in the held 0"
-)]
-#[case::other_price(
-    true,
-    Some("100.25"),
-    "by exchange time and price, keys equal 1, of a different size 0, only in the answer 1, \
-     only in the held 1; at the answer's last trade, the answer's size 20 and the held size 20; \
-     by exchange time alone, keys equal 2, of a different size 0, only in the answer 0, \
-     only in the held 0"
-)]
-#[case::receive_times(false, Some("100.00"), "the answer's trades carry no exchange time")]
-fn test_held_request_logs_its_seam_keys(
-    #[case] exchange_times: bool,
-    #[case] held_at_310: Option<&str>,
-    #[case] expected: &str,
-    stub_msgbus: Rc<RefCell<MessageBus>>,
-    client_id: ClientId,
-) {
-    let _ = stub_msgbus;
-    capture_engine_logs();
-    let rig = SharedRig::new(client_id);
-    let mut extra = json!({});
-    if exchange_times {
-        extra["ts_event_source"] = json!("exchange");
-    }
-    let (request_id, saver) = rig.request(&extra);
-
-    rig.advance_to(309);
-    rig.live_trade_of("g0", 309, 30);
-    if let Some(price) = held_at_310 {
-        rig.live_trade_at("g1", 310, 20, price);
-    }
-    rig.advance_to(310);
-    rig.advance_to(311);
-    rig.live_trade_of("t2", 311, 10);
-    rig.answer_sized(
-        request_id,
-        &[
-            ("h0", 250, 10),
-            ("a1", 309, 10),
-            ("a2", 309, 20),
-            ("a3", 310, 20),
-        ],
-        310,
-        310,
-        315,
-    );
-
-    assert!(failure(&saver).is_none());
-    let lines: Vec<String> = take_engine_logs()
-        .into_iter()
-        .filter(|(level, line)| *level == Level::Info && line.starts_with("Live tail seam keys"))
-        .map(|(_, line)| line)
-        .collect();
-    assert_eq!(
-        lines,
-        [format!(
-            "Live tail seam keys of AAPL.XNAS for the request {request_id}: overlap {} through \
-             {}: {expected}",
-            at(309),
-            at(310),
-        )],
-    );
-}
-
 /// An empty answer to an ordinary trades request still warns.
 #[rstest]
 fn test_ordinary_empty_trades_answer_warns(
@@ -1333,55 +1162,50 @@ fn test_ordinary_empty_trades_answer_warns(
 /// are dropped (equal totals, or nothing held at `L`: history). Each fill reaches the actor once
 /// and the kept builder once: the minute closing at 360 s holds 2 at 309 s, the owner's 5 at `L`
 /// and 10 at 311 s. The same when the answer's trades come in a part that does not complete the
-/// request and an empty last part completes it: what was held back is released or cut then. The
-/// seam line names the owner and both totals at `L`. Without the exchange's time on the answer's
+/// request and an empty last part completes it: what was held back is released or cut then.
+/// Without the exchange's time on the answer's
 /// trades today's cut stands: every held trade at `L` dropped, every answer trade kept.
 #[rstest]
 #[case::hold_owns(
     true,
     (&[1][..], &[1, 3, 1][..]),
     (&["T[a1]", "T[]*", "T[g1,g2,g3,t4]*"][..], &["T[a1]", "T[]*", "T[g1,g2,g3,t4]*"][..]),
-    ("17", Some("the hold owned the answer's last trade's exchange time, the answer's size there 1 \
-          against the held 5"))
+    "17"
 )]
 #[case::answer_larger(
     true,
     (&[1, 3, 1][..], &[1][..]),
     (&["T[a1,l0,l1,l2]", "T[]*", "T[t4]*"][..], &["T[a1]", "T[l0,l1,l2]", "T[]*", "T[t4]*"][..]),
-    ("17", Some("history owned the answer's last trade's exchange time, the answer's size there 5 \
-          against the held 1"))
+    "17"
 )]
 #[case::equal(
     true,
     (&[2, 3][..], &[5][..]),
     (&["T[a1,l0,l1]", "T[]*", "T[t4]*"][..], &["T[a1]", "T[l0,l1]", "T[]*", "T[t4]*"][..]),
-    ("17", Some("history owned the answer's last trade's exchange time, the answer's size there 5 \
-          against the held 5"))
+    "17"
 )]
 #[case::nothing_held_at_l(
     true,
     (&[5][..], &[][..]),
     (&["T[a1,l0]", "T[]*", "T[t4]*"][..], &["T[a1]", "T[l0]", "T[]*", "T[t4]*"][..]),
-    ("17", Some("history owned the answer's last trade's exchange time, the answer's size there 5 \
-          against the held 0"))
+    "17"
 )]
 #[case::receive_times(
     false,
     (&[1][..], &[1, 3, 1][..]),
     (&["T[a1,l0]", "T[]*", "T[t4]*"][..], &["T[a1,l0]", "T[]*", "T[t4]*"][..]),
-    ("13", None)
+    "13"
 )]
 fn test_held_request_cuts_at_the_last_exchange_time_by_size(
     #[case] exchange_times: bool,
     #[case] (answer_at_l, held_at_l): (&[u64], &[u64]),
     #[case] (one_part, last_part_empty_parts): (&[&str], &[&str]),
-    #[case] (volume_at_360, owner): (&str, Option<&str>),
+    #[case] volume_at_360: &str,
     #[values(false, true)] last_part_empty: bool,
     stub_msgbus: Rc<RefCell<MessageBus>>,
     client_id: ClientId,
 ) {
     let _ = stub_msgbus;
-    capture_engine_logs();
     let rig = SharedRig::new(client_id);
     let mut extra = json!({});
     if exchange_times {
@@ -1421,71 +1245,6 @@ fn test_held_request_cuts_at_the_last_exchange_time_by_size(
             "300:100.00/100.00/100.00/100.00/10".to_owned(),
             format!("360:100.00/100.00/100.00/100.00/{volume_at_360}"),
         ],
-    );
-
-    let logs = take_engine_logs();
-    let seam: Vec<&str> = logs
-        .iter()
-        .filter(|(_, line)| line.starts_with("Live tail seam of"))
-        .map(|(_, line)| line.as_str())
-        .collect();
-    assert_eq!(seam.len(), 1);
-    match owner {
-        Some(owner) => assert!(seam[0].ends_with(&format!("; {owner}")), "{}", seam[0]),
-        None => assert!(!seam[0].contains("owned"), "{}", seam[0]),
-    }
-}
-
-/// The seam line of a held request whose hold owns the answer's last trade's exchange time `L`
-/// (310 s): the answer has 1 there, the hold three trades of 5. The cut dropped the held trade
-/// before `L` and kept the three at `L` and the one after it.
-#[rstest]
-fn test_held_request_seam_line_names_the_owner_of_the_last_exchange_time(
-    stub_msgbus: Rc<RefCell<MessageBus>>,
-    client_id: ClientId,
-) {
-    let _ = stub_msgbus;
-    capture_engine_logs();
-    let rig = SharedRig::new(client_id);
-    let (request_id, _saver) = rig.request(&json!({ "ts_event_source": "exchange" }));
-
-    rig.advance_to(309);
-    rig.live_trade_of("g0", 309, 2);
-    rig.live_trade_of("g1", 310, 1);
-    rig.live_trade_of("g2", 310, 3);
-    rig.live_trade_of("g3", 310, 1);
-    rig.advance_to(311);
-    rig.live_trade_of("t4", 311, 10);
-    rig.answer_records(
-        request_id,
-        &[
-            ("h0", 250, 10, "100.00"),
-            ("a1", 309, 2, "100.00"),
-            ("l0", 310, 1, "100.00"),
-        ],
-        (310, 310, 365),
-        false,
-    );
-
-    let seam: Vec<String> = take_engine_logs()
-        .into_iter()
-        .filter(|(_, line)| line.starts_with("Live tail seam of"))
-        .map(|(_, line)| line)
-        .collect();
-    assert_eq!(
-        seam,
-        [format!(
-            "Live tail seam of AAPL.XNAS for the request {request_id}: answer's last trade \
-             (exchange time) {}, first held trade {}; the cut dropped 1 held trades and kept 4, \
-             the first kept {}; 0 held quotes delivered and 0 dropped; overlap {} through {}: \
-             answer 2 trades of size 3, dropped 1 trades of size 2; the hold owned the answer's \
-             last trade's exchange time, the answer's size there 1 against the held 5",
-            at(310),
-            at(309),
-            at(310),
-            at(309),
-            at(310),
-        )],
     );
 }
 
@@ -1552,4 +1311,46 @@ fn test_held_request_bars_are_the_same_with_and_without_the_hold_back_when_histo
             "360:99.75/101.00/99.75/101.00/19",
         ],
     );
+}
+
+#[rstest]
+#[case::covered(300, true)]
+#[case::gap(299, false)]
+fn test_quiet_minute_at_a_held_handoff(
+    #[case] last: u64,
+    #[case] covered: bool,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+) {
+    let _ = stub_msgbus;
+    let mut rig = Rig::new(true, client_id);
+    rig.advance_to(330);
+    let (request_id, saver) = rig.request(&json!({ "hold_live": true }));
+    rig.subscribe_minute_bars();
+    rig.live_trade("seam", 300);
+    rig.live_trade("last", 358);
+    rig.answer(request_id, &[("history", last)], Some(last), None, 361);
+
+    assert_eq!(failure(&saver).is_none(), covered);
+    let envelopes = saver.get_messages();
+    let closes: Vec<_> = envelopes
+        .iter()
+        .filter_map(|part| match part.response() {
+            Some(DataResponse::Bars(r)) if r.data[0].ts_init == UnixNanos::from(at(360)) => {
+                Some(r.data[0].volume)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        closes,
+        if covered {
+            vec![Quantity::from(10)]
+        } else {
+            Vec::new()
+        }
+    );
+    assert_eq!(envelopes.iter().filter(|part| part.completed()).count(), 1);
+    rig.advance_to(362);
+    assert!(rig.bars.get_messages().is_empty());
 }

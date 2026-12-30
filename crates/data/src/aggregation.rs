@@ -3583,9 +3583,8 @@ mod tests {
         clock::VirtualClock,
         live::clock::LiveClock,
         runner::{TimeEventMessage, TimeEventSender},
-        timer::TimeEvent,
     };
-    use nautilus_core::{UUID4, UnixNanos};
+    use nautilus_core::UnixNanos;
     #[cfg(feature = "defi")]
     use nautilus_model::identifiers::TradeId;
     use nautilus_model::{

@@ -649,31 +649,13 @@ impl DatabentoHistoricalClient {
         params: RangeQueryParams,
         schema: Option<String>,
     ) -> anyhow::Result<Vec<QuoteTick>> {
-        self.get_range_quotes_stamped(params, schema, TsEventSource::Receive)
-            .await
-    }
-
-    /// Fetches quote ticks for the given parameters as [`Self::get_range_quotes`] does, each
-    /// stamped as `ts_event_source` says: with [`TsEventSource::Exchange`] a quote's `ts_event` is
-    /// its record header's `ts_event` (the exchange's time) instead of `ts_recv`. Only `ts_event`
-    /// changes: `ts_init` stays the record's `ts_recv`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the API request or data processing fails.
-    pub async fn get_range_quotes_stamped(
-        &self,
-        params: RangeQueryParams,
-        schema: Option<String>,
-        ts_event_source: TsEventSource,
-    ) -> anyhow::Result<Vec<QuoteTick>> {
         Ok(self
-            .get_range_quotes_range_stamped(params, schema, ts_event_source)
+            .get_range_quotes_range_stamped(params, schema, TsEventSource::Receive)
             .await?
             .quotes)
     }
 
-    /// Fetches quote ticks for the given parameters as [`Self::get_range_quotes_stamped`] does,
+    /// Fetches quote ticks for the given parameters as [`Self::get_range_quotes`] does,
     /// with where the range really ended: the dataset's available end when the request's end
     /// was clamped to it (see [`Self::get_range_clamped`]), or, when the dataset had no data yet
     /// anywhere in the range, that end or the range's start.
@@ -966,26 +948,13 @@ impl DatabentoHistoricalClient {
         params: RangeQueryParams,
         schema: Option<String>,
     ) -> anyhow::Result<Vec<TradeTick>> {
-        Ok(self.get_range_trades_range(params, schema).await?.trades)
+        Ok(self
+            .get_range_trades_range_stamped(params, schema, TsEventSource::Receive)
+            .await?
+            .trades)
     }
 
-    /// Fetches trade ticks for the given parameters, with where the range really ended: the
-    /// dataset's available end when the request's end was clamped to it (see
-    /// [`Self::get_range_clamped`]), and the exchange time of the last trade decoded.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the API request or data processing fails.
-    pub async fn get_range_trades_range(
-        &self,
-        params: RangeQueryParams,
-        schema: Option<String>,
-    ) -> anyhow::Result<TradesRange> {
-        self.get_range_trades_range_stamped(params, schema, TsEventSource::Receive)
-            .await
-    }
-
-    /// Fetches trade ticks for the given parameters as [`Self::get_range_trades_range`] does,
+    /// Fetches trade ticks for the given parameters as [`Self::get_range_trades`] does,
     /// each stamped as `ts_event_source` says: with [`TsEventSource::Exchange`] a trade's
     /// `ts_event` is its record header's `ts_event` (the exchange's time) instead of `ts_recv`.
     /// Only `ts_event` changes: `ts_init` stays the record's `ts_recv`.
@@ -2791,7 +2760,7 @@ pub(crate) mod tests {
         let server = tokio::spawn(serve_responses(listener, responses));
 
         let range = client
-            .get_range_trades_range(intraday_deltas_params(), None)
+            .get_range_trades_range_stamped(intraday_deltas_params(), None, TsEventSource::Receive)
             .await
             .unwrap();
         let requests = server.await.unwrap();
@@ -2843,7 +2812,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let quotes = client
-            .get_range_quotes_stamped(
+            .get_range_quotes_range_stamped(
                 intraday_deltas_params(),
                 Some("tbbo".to_string()),
                 ts_event_source,
@@ -2862,6 +2831,7 @@ pub(crate) mod tests {
             .map(|trade| (trade.ts_event.as_u64(), trade.ts_init.as_u64()))
             .collect();
         let quote_stamps: Vec<_> = quotes
+            .quotes
             .iter()
             .map(|quote| (quote.ts_event.as_u64(), quote.ts_init.as_u64()))
             .collect();

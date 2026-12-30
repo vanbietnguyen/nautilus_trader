@@ -1047,8 +1047,6 @@ impl DataEngine {
         let request_id = resp.correlation_id;
         let bars = self.interleaved_bars(request_id);
         let mut pending = Vec::new();
-        // A `hold_live` request's report of its seam (see `live_tail`)
-        self.note_answer_trades(request_id, &resp.data);
         // An open session's answer is held back at its newest exchange time (see `live_tail`)
         let held_back = self.holds_back_answer(request_id);
 
@@ -1747,12 +1745,7 @@ impl DataEngine {
                     size_precision,
                     price_increment,
                     time_zone,
-                    config
-                        .time_bars_origin_offset
-                        .get(&BarAggregation::Range)
-                        .map_or(jiff::SignedDuration::ZERO, |duration| {
-                            jiff::SignedDuration::try_from(*duration).unwrap_or_default()
-                        }),
+                    time_bars_origin_offset.unwrap_or_default(),
                     handler,
                 )) as Box<dyn BarAggregator>,
                 BarAggregation::RangeInclusive => Box::new(RangeInclusiveBarAggregator::new(
@@ -1761,12 +1754,7 @@ impl DataEngine {
                     size_precision,
                     price_increment,
                     time_zone,
-                    config
-                        .time_bars_origin_offset
-                        .get(&BarAggregation::RangeInclusive)
-                        .map_or(jiff::SignedDuration::ZERO, |duration| {
-                            jiff::SignedDuration::try_from(*duration).unwrap_or_default()
-                        }),
+                    time_bars_origin_offset.unwrap_or_default(),
                     handler,
                 )) as Box<dyn BarAggregator>,
                 other => unreachable!(

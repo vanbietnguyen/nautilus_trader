@@ -200,7 +200,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::aggregation::tests::recording_handler;
+    use crate::aggregation::fixtures::recording_handler;
 
     const SEC: u64 = 1_000_000_000;
     const DAY: u64 = 86_400;

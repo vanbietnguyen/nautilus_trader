@@ -18,7 +18,7 @@
 pub mod cache;
 pub mod msgbus;
 pub mod queries;
-pub mod stream_fields;
+mod stream_fields;
 
 use std::{fmt::Write as _, time::Duration};
 

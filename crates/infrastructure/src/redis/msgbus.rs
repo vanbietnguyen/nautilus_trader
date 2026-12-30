@@ -38,7 +38,7 @@
 //! failed connect or read, never ends on one, logs transport and availability trouble at warning
 //! level with one record at each change between connected and degraded, logs a broken invariant at
 //! error level once per change and reads again once a second, and goes on after the last entry it
-//! sent, so no entry is delivered twice (see [`stream_messages_from`]). The backing starts its
+//! sent, so no entry is delivered twice (see [`stream_messages`]). The backing starts its
 //! stream task again within a second if it ever ends without the stop, after the same last
 //! entries and on the same channel, and starts its reads at the time the task first started.
 //! [`MessageBusBacking::stop_read`] stops the stream task alone: publications are still written.
@@ -147,7 +147,7 @@ const PUBLISH_BATCH_SIZE: usize = 1_000;
 
 /// Most entries one stream read takes from each stream (the `COUNT` of each `XREAD`).
 ///
-/// A backlog read from [`StreamStart::Beginning`] or an old [`StreamStart::After`] ID then arrives
+/// A backlog accumulated during an outage then arrives
 /// over several replies, so the bounded stream channel holds back the reads instead of one reply
 /// carrying the whole retained backlog. The value follows [`PUBLISH_BATCH_SIZE`] in this file, the
 /// most messages one publish write sends.
@@ -733,13 +733,6 @@ fn pubsub_channel_suffix(topic: &str, depth_pubsub: bool) -> Option<&'static str
         .find(|(prefix, _)| topic.starts_with(prefix))
         .map(|&(_, suffix)| suffix)
         .filter(|&suffix| suffix != DEPTH_CHANNEL_SUFFIX || depth_pubsub)
-}
-
-/// Returns the Redis Pub/Sub channel carrying forming bar snapshots for `stream_key`:
-/// `<stream_key>:forming` (for example `trader-<trader_id>:stream:forming`).
-#[must_use]
-pub fn forming_bar_channel(stream_key: &str) -> String {
-    format!("{stream_key}{FORMING_BAR_CHANNEL_SUFFIX}")
 }
 
 /// Returns the key an entry of `topic` is written on: `stream_key`, or with one stream per topic,
@@ -1756,35 +1749,6 @@ async fn write_buffer(
     pipe.query_async(conn).await
 }
 
-/// Writes `messages` as entries of the one stream `stream_key`, in one atomic `MULTI`/`EXEC`.
-///
-/// Each entry carries the fields of [`BusMessageFields`](super::stream_fields::BusMessageFields),
-/// the source as the message carries it, so the entries are those the message bus backing writes
-/// and a message written again keeps its number. With `maxlen`, each `XADD` trims the stream to
-/// about that many entries (`MAXLEN ~`).
-///
-/// # Errors
-///
-/// Returns an error if Redis does not acknowledge the transaction.
-pub async fn write_stream_entries<'a, C>(
-    con: &mut C,
-    stream_key: &str,
-    maxlen: Option<usize>,
-    messages: impl IntoIterator<Item = &'a BusMessage>,
-) -> redis::RedisResult<()>
-where
-    C: redis::aio::ConnectionLike,
-{
-    let mut pipe = redis::pipe();
-    pipe.atomic();
-
-    for msg in messages {
-        add_stream_entry(&mut pipe, stream_key, maxlen, msg);
-    }
-
-    pipe.query_async(con).await
-}
-
 fn add_stream_entry(
     pipe: &mut redis::Pipeline,
     stream_key: &str,
@@ -1806,35 +1770,12 @@ fn add_stream_entry(
     }
 }
 
-/// Where a Redis stream read starts: each stream delivers the entries after this position.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum StreamStart {
-    /// Entries written from the current time on.
-    #[default]
-    Now,
-    /// Every entry still held in the stream, then new entries.
-    Beginning,
-    /// Entries after the given stream entry ID (for example `1700000000000-0`).
-    After(String),
-}
-
-/// Returns the stream entry ID a read starting at `start` begins after.
-fn initial_stream_id(start: &StreamStart) -> String {
-    match start {
-        StreamStart::Now => get_atomic_clock_realtime().get_time_ms().to_string(),
-        StreamStart::Beginning => "0".to_string(),
-        StreamStart::After(id) => id.clone(),
-    }
-}
-
 /// The ID each stream is read after, kept outside a stream task so that a task started again goes
 /// on after the last entry the one before it sent.
 type StreamPositions = Arc<Mutex<HashMap<String, String>>>;
 
-/// Returns the positions of `stream_keys` for a read starting at `start`, each after the one ID
-/// `start` gives now.
-fn stream_positions(stream_keys: &[String], start: &StreamStart) -> StreamPositions {
-    let initial_id = initial_stream_id(start);
+fn stream_positions(stream_keys: &[String]) -> StreamPositions {
+    let initial_id = get_atomic_clock_realtime().get_time_ms().to_string();
     Arc::new(Mutex::new(
         stream_keys
             .iter()
@@ -1845,27 +1786,7 @@ fn stream_positions(stream_keys: &[String], start: &StreamStart) -> StreamPositi
 
 /// Streams messages from Redis streams and sends them over the provided `tx` channel.
 ///
-/// Reads start from the current time; see [`stream_messages_from`] to read entries already
-/// held in the streams.
-///
-/// # Errors
-///
-/// Never returns an error; see [`stream_messages_from`].
-pub async fn stream_messages(
-    tx: tokio::sync::mpsc::Sender<BusMessage>,
-    config: RedisMessageBusConfig,
-    stream_keys: Vec<String>,
-    stream_signal: Arc<AtomicBool>,
-) -> anyhow::Result<()> {
-    stream_messages_from(tx, config, stream_keys, StreamStart::Now, stream_signal).await
-}
-
-/// Streams messages from Redis streams, starting after `start`, and sends them over the
-/// provided `tx` channel.
-///
-/// One read loop delivers the entries already held after `start` and then tails new entries,
-/// so the hand-over from history to live loses and repeats nothing. Each stream's position is
-/// taken from `start` when the task starts and kept across connections: with [`StreamStart::Now`]
+/// Reads start from the current time. Positions survive disconnects, so
 /// every entry written after the task started is sent, however late its first connection opens,
 /// and after a reconnect the read goes on after the last entry it sent: no entry is sent twice,
 /// and none Redis still holds is skipped.
@@ -1885,14 +1806,13 @@ pub async fn stream_messages(
 /// # Errors
 ///
 /// Never returns an error.
-pub async fn stream_messages_from(
+pub async fn stream_messages(
     tx: tokio::sync::mpsc::Sender<BusMessage>,
     config: RedisMessageBusConfig,
     stream_keys: Vec<String>,
-    start: StreamStart,
     stream_signal: Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
-    let positions = stream_positions(&stream_keys, &start);
+    let positions = stream_positions(&stream_keys);
     read_streams(tx, config, stream_keys, positions, stream_signal).await;
     Ok(())
 }
@@ -1965,7 +1885,7 @@ async fn read_streams_until_stopped<F, Fut>(
     ) -> Fut,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    let positions = stream_positions(&stream_keys, &StreamStart::Now);
+    let positions = stream_positions(&stream_keys);
 
     loop {
         let task = read(
@@ -1993,7 +1913,7 @@ async fn read_streams_until_stopped<F, Fut>(
     }
 }
 
-/// The read loop of [`stream_messages_from`], reading each stream after its entry in `positions`
+/// The read loop of [`stream_messages`], reading each stream after its entry in `positions`
 /// and moving it on with each entry read.
 async fn read_streams(
     tx: tokio::sync::mpsc::Sender<BusMessage>,
@@ -3142,37 +3062,23 @@ mod tests {
     }
 
     #[rstest]
-    #[case::beginning(StreamStart::Beginning, "0")]
-    #[case::after_entry(StreamStart::After("5-1".to_string()), "5-1")]
-    fn test_stream_start_initial_id(#[case] start: StreamStart, #[case] expected: &str) {
-        assert_eq!(initial_stream_id(&start), expected);
-    }
-
-    #[rstest]
     fn test_stream_start_now_initial_id_is_current_time() {
         let clock = get_atomic_clock_realtime();
         let before = clock.get_time_ms();
 
-        let initial_id: u64 = initial_stream_id(&StreamStart::Now).parse().unwrap();
+        let positions = stream_positions(&["test".to_string()]);
+        let initial_id: u64 = positions.lock().unwrap()["test"].parse().unwrap();
 
         assert!((before..=clock.get_time_ms()).contains(&initial_id));
     }
 
     #[rstest]
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_stream_messages_from_beginning_reads_backlog_in_bounded_pages_then_tail() {
+    async fn test_stream_messages_beginning_reads_backlog_in_bounded_pages_then_tail() {
         let backlog_len = 2 * STREAM_READ_BATCH_SIZE + 1;
         let stream_keys = vec!["stream-0".to_string(), "stream-1".to_string()];
         let fake = FakeRedisStreams::start(&stream_keys, backlog_len).await;
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<BusMessage>(100);
-        let stream_signal = Arc::new(AtomicBool::new(false));
-        let handle = tokio::spawn(stream_messages_from(
-            tx,
-            fake.config(),
-            stream_keys.clone(),
-            StreamStart::Beginning,
-            Arc::clone(&stream_signal),
-        ));
+        let (mut rx, stream_signal, handle) = start_reader(&fake, &stream_keys);
 
         let mut received: [Vec<String>; 2] = Default::default();
         receive_stream_payloads(&mut rx, &stream_keys, &mut received, 2 * backlog_len).await;
@@ -3988,87 +3894,6 @@ mod tests {
     }
 
     #[rstest]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_write_stream_entries_writes_the_entries_of_the_backing_on_an_explicit_key() {
-        let fake = FakeRedis::start("unused").await;
-        fake.accept_writes.store(true, Ordering::SeqCst);
-        let mut con = create_redis_connection("test", &fake.config())
-            .await
-            .unwrap();
-        let sources = StreamSources::new(
-            TraderId::from("READER-007"),
-            UUID4::new(),
-            &MessageBusConfig {
-                stream_per_topic: false,
-                ..Default::default()
-            },
-        );
-        let messages: Vec<BusMessage> = ["asks.first", "asks.second"]
-            .map(|topic| {
-                let mut message = BusMessage::with_str_topic(
-                    topic,
-                    BusPayloadType::RequestCommand,
-                    Bytes::from(topic),
-                    SerializationEncoding::MsgPack,
-                );
-                message.source = Some(sources.reserve(Ustr::from(topic)).unwrap());
-                message
-            })
-            .to_vec();
-
-        write_stream_entries(&mut con, "trader-DATA-007:asks", Some(100_000), &messages)
-            .await
-            .unwrap();
-        write_stream_entries(&mut con, "trader-DATA-007:asks", None, &messages[1..])
-            .await
-            .unwrap();
-
-        let written = fake.written();
-        let expected_fields = |message: &BusMessage| {
-            let source = message.source.unwrap();
-            vec![
-                ("topic".to_string(), message.topic.as_bytes().to_vec()),
-                ("type".to_string(), b"RequestCommand".to_vec()),
-                ("payload".to_string(), message.payload.to_vec()),
-                ("encoding".to_string(), b"MsgPack".to_vec()),
-                (
-                    PAYLOAD_KIND_FIELD.to_string(),
-                    PAYLOAD_KIND_TYPED.as_bytes().to_vec(),
-                ),
-                (PUBLISHER_ID_FIELD.to_string(), b"READER-007".to_vec()),
-                (
-                    INSTANCE_ID_FIELD.to_string(),
-                    source.instance_id.as_str().as_bytes().to_vec(),
-                ),
-                (
-                    SEQUENCE_FIELD.to_string(),
-                    source.sequence.to_string().into_bytes(),
-                ),
-            ]
-        };
-        assert_eq!(written.len(), 3);
-        assert!(
-            written
-                .iter()
-                .all(|xadd| xadd.key == "trader-DATA-007:asks")
-        );
-        assert_eq!(
-            written
-                .iter()
-                .map(|xadd| xadd.maxlen.as_deref())
-                .collect::<Vec<_>>(),
-            [Some("100000"), Some("100000"), None]
-        );
-        assert_eq!(written[0].fields, expected_fields(&messages[0]));
-        assert_eq!(written[1].fields, expected_fields(&messages[1]));
-        assert_eq!(written[2].fields, expected_fields(&messages[1]));
-        assert_eq!(
-            written.iter().map(FakeXadd::sequence).collect::<Vec<_>>(),
-            [1, 2, 2]
-        );
-    }
-
-    #[rstest]
     fn test_decode_stream_entry_reads_the_source_written_and_its_key() {
         let mut message = BusMessage::with_str_topic(
             "data.quotes.A",
@@ -4126,15 +3951,7 @@ mod tests {
             "trader-PUBLISHER-007:asks".to_string(),
         ];
         let fake = FakeRedisStreams::start(&stream_keys, 2).await;
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<BusMessage>(10);
-        let stream_signal = Arc::new(AtomicBool::new(false));
-        let handle = tokio::spawn(stream_messages_from(
-            tx,
-            fake.config(),
-            stream_keys.clone(),
-            StreamStart::Beginning,
-            Arc::clone(&stream_signal),
-        ));
+        let (mut rx, stream_signal, handle) = start_reader(&fake, &stream_keys);
 
         let mut sources = Vec::new();
         for _ in 0..4 {
@@ -4177,8 +3994,7 @@ mod tests {
         let fake = FakeRedisStreams::start(&stream_keys, 0).await;
         fake.available.store(false, Ordering::SeqCst);
         let mut clock = TaskClock::reading(&fake);
-        let (mut rx, stream_signal, handle) =
-            start_reader(&fake, &stream_keys, StreamStart::Beginning);
+        let (mut rx, stream_signal, handle) = start_reader(&fake, &stream_keys);
         let mut received = Vec::new();
 
         clock.drive(Duration::from_secs(30)).await;
@@ -4228,8 +4044,7 @@ mod tests {
         let stream_keys = vec!["stream-0".to_string(), "stream-1".to_string()];
         let fake = FakeRedisStreams::start(&stream_keys, 2).await;
         let mut clock = TaskClock::reading(&fake);
-        let (mut rx, stream_signal, handle) =
-            start_reader(&fake, &stream_keys, StreamStart::Beginning);
+        let (mut rx, stream_signal, handle) = start_reader(&fake, &stream_keys);
         let mut received = Vec::new();
 
         clock
@@ -4692,11 +4507,9 @@ mod tests {
             .collect()
     }
 
-    /// Spawns `stream_messages_from` on `stream_keys` of `fake`, starting after `start`.
     fn start_reader(
         fake: &FakeRedisStreams,
         stream_keys: &[String],
-        start: StreamStart,
     ) -> (
         tokio::sync::mpsc::Receiver<BusMessage>,
         Arc<AtomicBool>,
@@ -4704,13 +4517,23 @@ mod tests {
     ) {
         let (tx, rx) = tokio::sync::mpsc::channel::<BusMessage>(100);
         let stream_signal = Arc::new(AtomicBool::new(false));
-        let handle = tokio::spawn(stream_messages_from(
+        let positions = Arc::new(Mutex::new(
+            stream_keys
+                .iter()
+                .map(|key| (key.clone(), "0".to_string()))
+                .collect(),
+        ));
+        let read = read_streams(
             tx,
             fake.config(),
             stream_keys.to_vec(),
-            start,
+            positions,
             Arc::clone(&stream_signal),
-        ));
+        );
+        let handle = tokio::spawn(async move {
+            read.await;
+            Ok(())
+        });
         (rx, stream_signal, handle)
     }
 
@@ -6098,90 +5921,6 @@ mod serial_tests {
 
         assert_eq!(msg.topic, "live");
         assert_eq!(msg.payload, Bytes::from("new"));
-    }
-
-    async fn read_backlog_then_live(
-        con: &mut ConnectionManager,
-        start: StreamStart,
-    ) -> Vec<(String, Bytes)> {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<BusMessage>(100);
-        let stream_key = format!("test:stream:start:{}", UUID4::new());
-        let external_streams = vec![stream_key.clone()];
-        let stream_signal = Arc::new(AtomicBool::new(false));
-        let stream_signal_clone = Arc::clone(&stream_signal);
-
-        for (id, payload) in [("1-0", "first"), ("2-0", "second")] {
-            let _: () = con
-                .xadd(
-                    &stream_key,
-                    id,
-                    &[("topic", "backlog"), ("payload", payload)],
-                )
-                .await
-                .unwrap();
-        }
-
-        let handle = tokio::spawn(async move {
-            stream_messages_from(
-                tx,
-                redis_config(),
-                external_streams,
-                start,
-                stream_signal_clone,
-            )
-            .await
-            .unwrap();
-        });
-
-        let future_id = (get_atomic_clock_realtime().get_time_ms() + 1_000_000).to_string();
-        let _: () = con
-            .xadd(
-                &stream_key,
-                future_id,
-                &[("topic", "live"), ("payload", "new")],
-            )
-            .await
-            .unwrap();
-
-        let mut received = Vec::new();
-        loop {
-            let msg = receive_bus_message(&mut rx, Duration::from_secs(2)).await;
-            let is_live = msg.topic == "live";
-            received.push((msg.topic.to_string(), msg.payload));
-            if is_live {
-                break;
-            }
-        }
-
-        rx.close();
-        stream_signal.store(true, Ordering::Relaxed);
-        handle.await.unwrap();
-        let _: usize = con.del(stream_key).await.unwrap();
-
-        received
-    }
-
-    #[rstest]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_stream_messages_from_beginning_replays_backlog_then_tails(
-        #[future] redis_connection: ConnectionManager,
-    ) {
-        if skip_without_test_redis() {
-            return;
-        }
-
-        let mut con = redis_connection.await;
-
-        let received = read_backlog_then_live(&mut con, StreamStart::Beginning).await;
-
-        assert_eq!(
-            received,
-            vec![
-                ("backlog".to_string(), Bytes::from("first")),
-                ("backlog".to_string(), Bytes::from("second")),
-                ("live".to_string(), Bytes::from("new")),
-            ]
-        );
     }
 
     #[rstest]

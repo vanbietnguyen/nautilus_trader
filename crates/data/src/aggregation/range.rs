@@ -359,7 +359,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::aggregation::tests::recording_handler;
+    use crate::aggregation::fixtures::recording_handler;
 
     type SharedAggregator = Rc<RefCell<Box<dyn BarAggregator>>>;
 

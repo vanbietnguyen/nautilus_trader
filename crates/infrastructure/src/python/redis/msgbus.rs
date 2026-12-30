@@ -29,7 +29,7 @@ impl RedisMessageBusConfig {
     /// Redis 6.2 or higher is required for correct operation.
     #[new]
     #[expect(clippy::too_many_arguments)]
-    #[pyo3(signature = (host=None, port=None, username=None, password=None, ssl=None, connection_timeout=None, response_timeout=None, number_of_retries=None, exponent_base=None, max_delay=None, factor=None, depth_pubsub=None))]
+    #[pyo3(signature = (host=None, port=None, username=None, password=None, ssl=None, connection_timeout=None, response_timeout=None, number_of_retries=None, exponent_base=None, max_delay=None, factor=None))]
     fn py_new(
         host: Option<String>,
         port: Option<u16>,
@@ -42,7 +42,6 @@ impl RedisMessageBusConfig {
         exponent_base: Option<u64>,
         max_delay: Option<u64>,
         factor: Option<u64>,
-        depth_pubsub: Option<bool>,
     ) -> Self {
         let default = Self::default();
         Self {
@@ -57,7 +56,7 @@ impl RedisMessageBusConfig {
             exponent_base: exponent_base.unwrap_or(default.exponent_base),
             max_delay: max_delay.unwrap_or(default.max_delay),
             factor: factor.unwrap_or(default.factor),
-            depth_pubsub: depth_pubsub.unwrap_or(default.depth_pubsub),
+            depth_pubsub: default.depth_pubsub,
         }
     }
 
@@ -114,11 +113,6 @@ impl RedisMessageBusConfig {
     #[getter]
     const fn factor(&self) -> u64 {
         self.factor
-    }
-
-    #[getter]
-    const fn depth_pubsub(&self) -> bool {
-        self.depth_pubsub
     }
 }
 

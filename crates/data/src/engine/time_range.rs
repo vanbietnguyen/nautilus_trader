@@ -445,7 +445,7 @@ impl DefaultTimeRangeGenerator {
     /// Returns the part of the window after the last child window, when the generator stopped
     /// before the end (its durations ran out): from where the next child would start to the end.
     fn uncovered(&self) -> Option<(UnixNanos, UnixNanos)> {
-        let offset = DurationNanos::new(u64::from(self.iteration_index > 0 && !self.point_data));
+        let offset = DurationNanos::new(u64::from(!self.first_window && !self.point_data));
         let start = self.prev_request_end_ns.saturating_add(offset);
         (start <= self.last_end_ns).then_some((start, self.last_end_ns))
     }

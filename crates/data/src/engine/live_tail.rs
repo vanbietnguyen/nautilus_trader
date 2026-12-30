@@ -32,9 +32,6 @@
 //! it, history on equal totals or with no held trade there (see [`LiveHold::owner_at_last`]),
 //! and only the owner's trades at `L` are delivered.
 
-use std::hash::Hash;
-
-use ahash::AHashMap;
 use indexmap::IndexMap;
 use nautilus_common::{
     clock::VirtualClock,
@@ -48,7 +45,7 @@ use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_model::{
     data::{Bar, DataRef, QuoteTick, TradeTick},
     identifiers::{ClientId, InstrumentId},
-    types::{Price, Quantity},
+    types::Quantity,
 };
 use serde_json::Value;
 
@@ -81,9 +78,6 @@ pub(super) struct LiveHold {
     params: Option<Params>,
     close: Option<UnixNanos>,
     held: Vec<Held>,
-    /// The `ts_event`, price and size of each trade of the answer at or after the first held
-    /// trade's `ts_event`, as the answer passes (see [`DataEngine::note_answer_trades`]).
-    answer_trades: Vec<Fill>,
     /// The answer's records from its first trade at the newest exchange time so far on, in
     /// their order, not yet cached, fed or sent (see [`DataEngine::hold_back_answer_trade`]).
     held_back: Vec<HeldBack>,
@@ -102,9 +96,6 @@ pub(super) struct Releasing {
     sub_correlation_id: Option<UUID4>,
 }
 
-/// A trade's `ts_event`, price and size, as the seam's reports compare them.
-type Fill = (UnixNanos, Price, Quantity);
-
 #[derive(Clone, Copy, Debug)]
 enum Held {
     Trade(TradeTick),
@@ -117,14 +108,6 @@ enum Held {
 pub(super) enum HeldBack {
     Trade(TradeTick),
     Quotes(QuotesResponse),
-}
-
-/// Which side owns the answer's last trade's exchange time `L`, and each side's total size there.
-#[derive(Debug)]
-struct AtLast {
-    hold_owns: bool,
-    answer: Option<Quantity>,
-    held: Option<Quantity>,
 }
 
 impl DataEngine {
@@ -241,7 +224,6 @@ impl DataEngine {
                 params: params.cloned(),
                 close,
                 held: Vec::new(),
-                answer_trades: Vec::new(),
                 held_back: Vec::new(),
                 replay_end: None,
             },
@@ -404,24 +386,13 @@ impl DataEngine {
         }
 
         let last_trade = answer.and_then(last_trade_exchange_ts);
-        let at_last = hold.owner_at_last(last_trade, &held_back);
-        let hold_owns = at_last.as_ref().is_some_and(|at_last| at_last.hold_owns);
+        let hold_owns = hold.owner_at_last(last_trade, &held_back);
         let kept = hold.kept(last_trade, hold_owns, answer.and_then(|answer| answer.end));
         let tail = hold.tail_identity(answer);
         log::info!(
             "Delivering the live tail of {} for the request {request_id}: {}",
             hold.instrument_id,
             hold.counts(),
-        );
-        log::info!(
-            "Live tail seam of {} for the request {request_id}: {}",
-            hold.instrument_id,
-            hold.seam(last_trade, at_last.as_ref(), &kept),
-        );
-        log::info!(
-            "Live tail seam keys of {} for the request {request_id}: {}",
-            hold.instrument_id,
-            hold.seam_keys(last_trade),
         );
 
         // What it held back is the answer's trades at `L`: not delivered when the hold owns it
@@ -556,32 +527,6 @@ impl DataEngine {
                 self.send_interleaved_quotes(tail, quotes);
             }
         }
-    }
-
-    /// Keeps, for the seam's reports (see [`LiveHold::seam`]), the `ts_event`, price and size of
-    /// each of `trades`, a part of the answer of `request_id`, at or after the first held trade's
-    /// `ts_event`, once a trade is held: the answer's trades that pass before then are not kept.
-    pub(super) fn note_answer_trades(&mut self, request_id: UUID4, trades: &[TradeTick]) {
-        if self.live_holds.is_empty() {
-            return;
-        }
-
-        let Some(hold) = self
-            .live_holds
-            .values_mut()
-            .find(|hold| hold.request_id == request_id)
-        else {
-            return;
-        };
-        let Some(first) = hold.first_trade() else {
-            return;
-        };
-        hold.answer_trades.extend(
-            trades
-                .iter()
-                .filter(|trade| trade.ts_event >= first)
-                .map(|trade| (trade.ts_event, trade.price, trade.size)),
-        );
     }
 
     /// Whether the answer of `request_id` is held back at its newest exchange time: it holds the
@@ -829,21 +774,16 @@ impl LiveHold {
     /// the answer's there; history on equal totals, or with no held trade at `L`, or when
     /// something other than trades at `L` was held back (the answer's exchange times ran out of
     /// order), as no trade at `L` is then held back alone.
-    fn owner_at_last(&self, last: Option<UnixNanos>, held_back: &[HeldBack]) -> Option<AtLast> {
-        let last = last.filter(|_| self.holds_back())?;
+    fn owner_at_last(&self, last: Option<UnixNanos>, held_back: &[HeldBack]) -> bool {
+        let Some(last) = last.filter(|_| self.holds_back()) else {
+            return false;
+        };
         let answer = size_at(held_back.iter().filter_map(HeldBack::trade), last);
         let held = size_at(self.held.iter().filter_map(Held::trade), last);
         let alone = held_back
             .iter()
             .all(|record| record.trade().is_some_and(|trade| trade.ts_event == last));
-        let hold_owns =
-            alone && matches!((answer, held), (Some(answer), Some(held)) if held > answer);
-
-        Some(AtLast {
-            hold_owns,
-            answer,
-            held,
-        })
+        alone && matches!((answer, held), (Some(answer), Some(held)) if held > answer)
     }
 
     // The request's identity, for the parts of an answer that has none
@@ -912,13 +852,6 @@ impl LiveHold {
         )
     }
 
-    fn first_trade(&self) -> Option<UnixNanos> {
-        self.held
-            .iter()
-            .find_map(Held::trade)
-            .map(|trade| trade.ts_event)
-    }
-
     /// The cut of its held records, in arrival order: whether each goes out with the tail of an
     /// answer whose last trade's exchange time is `last_trade` and whose real end is `real_end`.
     /// A held trade is kept after `last_trade`, and at it when the hold owns it (`hold_owns`, see
@@ -961,145 +894,6 @@ impl LiveHold {
             }
         }
         kept
-    }
-
-    // The seam of an admitted answer whose last trade's exchange time is `last_trade`: where the
-    // answer ends and the held trades begin, what the cut dropped and kept, and the overlap
-    // check over the first held trade's exchange time through `last_trade`, both inclusive: the
-    // answer's trades in it against the dropped held trades in it, each a count and a summed
-    // size. A venue groups fills apart from Databento, so the counts can differ; the sizes agree
-    // when no trade is missing or doubled at the seam. With `at_last` (see `owner_at_last`), the
-    // side that owned `last_trade` and the two sides' total sizes there. `kept` is the cut, one
-    // flag per held record (see `kept`). A report only: nothing is refused on it
-    fn seam(
-        &self,
-        last_trade: Option<UnixNanos>,
-        at_last: Option<&AtLast>,
-        kept: &[bool],
-    ) -> String {
-        let first = self.first_trade();
-        // Each held trade, and whether the cut dropped it
-        let trades = || {
-            self.held
-                .iter()
-                .zip(kept)
-                .filter_map(|(held, kept)| held.trade().map(|trade| (trade, !kept)))
-        };
-        let dropped_count = trades().filter(|(_, dropped)| *dropped).count();
-        let kept_count = trades().count() - dropped_count;
-        let first_kept = trades()
-            .find(|(_, dropped)| !dropped)
-            .map(|(trade, _)| trade.ts_event);
-        let quotes = self.held.len() - trades().count();
-        let quotes_dropped = self
-            .held
-            .iter()
-            .zip(kept)
-            .filter(|(held, kept)| !held.is_trade() && !**kept)
-            .count();
-
-        let overlap = match (first, last_trade) {
-            (Some(first), Some(last)) => {
-                let within = |ts: UnixNanos| first <= ts && ts <= last;
-                let answer = if exchange_times_stamped(self.params.as_ref()) {
-                    sized(
-                        self.answer_trades
-                            .iter()
-                            .filter(|(ts, _, _)| within(*ts))
-                            .map(|(_, _, size)| *size),
-                    )
-                } else {
-                    "exchange times not available".to_owned()
-                };
-                let held = sized(
-                    trades()
-                        .filter(|(trade, dropped)| *dropped && within(trade.ts_event))
-                        .map(|(trade, _)| trade.size),
-                );
-                format!(
-                    "overlap {} through {}: answer {answer}, dropped {held}",
-                    first.as_u64(),
-                    last.as_u64(),
-                )
-            }
-            _ => "no overlap to check".to_owned(),
-        };
-        let owner = at_last.map_or_default(|at_last| {
-            format!(
-                "; {} owned the answer's last trade's exchange time, the answer's size there {} \
-                 against the held {}",
-                if at_last.hold_owns {
-                    "the hold"
-                } else {
-                    "history"
-                },
-                quantity(at_last.answer),
-                quantity(at_last.held),
-            )
-        });
-
-        format!(
-            "answer's last trade (exchange time) {}, first held trade {}; the cut dropped \
-             {dropped_count} held trades and kept {kept_count}, the first kept {}; {} held quotes \
-             delivered and {quotes_dropped} dropped; {overlap}{owner}",
-            nanos(last_trade),
-            nanos(first),
-            nanos(first_kept),
-            quotes - quotes_dropped,
-        )
-    }
-
-    // The overlap of an admitted answer whose last trade's exchange time is `last_trade` (the
-    // first held trade's exchange time through it, both inclusive) compared by key: the answer's
-    // trades in it and the dropped held trades in it as multisets keyed by exchange time and
-    // price, each key's sizes summed (a venue groups the fills of one aggressor order into one
-    // tick), as counts of keys; the answer's and every held trade's summed size at `last_trade`;
-    // then the same counts keyed by exchange time alone, so that a difference in price precision
-    // reads as equal by time and different by time and price. No other price, size or time goes
-    // into it. A report only: nothing is refused on it
-    fn seam_keys(&self, last_trade: Option<UnixNanos>) -> String {
-        let (Some(first), Some(last)) = (self.first_trade(), last_trade) else {
-            return "no overlap to compare".to_owned();
-        };
-        let overlap = format!("overlap {} through {}", first.as_u64(), last.as_u64());
-        if !exchange_times_stamped(self.params.as_ref()) {
-            return format!("{overlap}: the answer's trades carry no exchange time");
-        }
-
-        let within = |ts: UnixNanos| first <= ts && ts <= last;
-        let answer: Vec<Fill> = self
-            .answer_trades
-            .iter()
-            .copied()
-            .filter(|(ts, _, _)| within(*ts))
-            .collect();
-        let held_trades = || self.held.iter().filter_map(Held::trade);
-        // Within the overlap every held trade is at or before `last_trade`: the cut dropped it,
-        // but those at `last_trade` when the hold owned it (see `seam`, which says so)
-        let dropped: Vec<Fill> = held_trades()
-            .filter(|trade| within(trade.ts_event))
-            .map(|trade| (trade.ts_event, trade.price, trade.size))
-            .collect();
-
-        let by_price = compare_keys(&answer, &dropped, |(ts, price, _)| (*ts, *price));
-        let by_time = compare_keys(&answer, &dropped, |(ts, _, _)| *ts);
-        let answer_at_last = total(
-            answer
-                .iter()
-                .filter(|(ts, _, _)| *ts == last)
-                .map(|(_, _, size)| *size),
-        );
-        let held_at_last = total(
-            held_trades()
-                .filter(|trade| trade.ts_event == last)
-                .map(|trade| trade.size),
-        );
-
-        format!(
-            "{overlap}: by exchange time and price, {by_price}; at the answer's last trade, the \
-             answer's size {answer_at_last} and the held size {held_at_last}; by exchange time \
-             alone, {by_time}"
-        )
     }
 
     fn counts(&self) -> String {
@@ -1167,18 +961,6 @@ fn exchange_times_stamped(params: Option<&Params>) -> bool {
     })
 }
 
-// `sizes` as "N trades of size S"
-fn sized(sizes: impl Iterator<Item = Quantity>) -> String {
-    let mut count = 0_usize;
-    let total = total(sizes.inspect(|_| count += 1));
-    format!("{count} trades of size {total}")
-}
-
-// The sum of `sizes`, "0" when there are none
-fn total(sizes: impl Iterator<Item = Quantity>) -> String {
-    quantity(sum(sizes))
-}
-
 // The summed size of `trades` at `ts`, `None` when there are none
 fn size_at(trades: impl Iterator<Item = TradeTick>, ts: UnixNanos) -> Option<Quantity> {
     sum(trades
@@ -1188,41 +970,6 @@ fn size_at(trades: impl Iterator<Item = TradeTick>, ts: UnixNanos) -> Option<Qua
 
 fn sum(sizes: impl Iterator<Item = Quantity>) -> Option<Quantity> {
     sizes.reduce(|total, size| total + size)
-}
-
-fn quantity(size: Option<Quantity>) -> String {
-    size.map_or_else(|| "0".to_owned(), |size| size.to_string())
-}
-
-// `answer` against `held` as multisets keyed by `key`, each key's sizes summed: how many keys
-// are on both sides with equal and with different sizes, and how many on one side only
-fn compare_keys<K: Hash + Eq>(answer: &[Fill], held: &[Fill], key: impl Fn(&Fill) -> K) -> String {
-    let summed = |fills: &[Fill]| {
-        let mut sums: AHashMap<K, Quantity> = AHashMap::new();
-        for fill in fills {
-            sums.entry(key(fill))
-                .and_modify(|sum| *sum = *sum + fill.2)
-                .or_insert(fill.2);
-        }
-        sums
-    };
-    let answer = summed(answer);
-    let mut held = summed(held);
-
-    let (mut equal, mut different, mut answer_only) = (0_usize, 0_usize, 0_usize);
-    for (key, size) in answer {
-        match held.remove(&key) {
-            Some(held_size) if held_size == size => equal += 1,
-            Some(_) => different += 1,
-            None => answer_only += 1,
-        }
-    }
-
-    format!(
-        "keys equal {equal}, of a different size {different}, only in the answer {answer_only}, \
-         only in the held {}",
-        held.len(),
-    )
 }
 
 /// Trims `response` to its window on `ts_init`, as `DataResponse::trim_to_bounds` does, but
