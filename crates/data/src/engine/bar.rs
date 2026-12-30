@@ -60,7 +60,7 @@ use super::{
     responses::{parent_request_window, quotes_part},
     switchboard,
     synthetic::synthetic_size,
-    time_range::{TIME_RANGE_POINT_DATA, time_range_request_dates},
+    time_range::time_range_request_dates,
 };
 use crate::aggregation::TIME_BAR_TIMER_PREFIX;
 
@@ -78,16 +78,7 @@ pub(super) struct InterleavedRequest {
     params: Option<Params>,
 }
 
-/// The replay of a request that builds bars on aggregators of its own: one clock that its
-/// builders run on as a subscription's builders run on the engine clock, driven by the engine as a
-/// backtest drives its clock (see [`DataEngine::replay_until`]). A pipeline's replay is its
-/// parent's: every child answer drives it.
-///
-/// It records, for each builder, what drives its clock (this replay) and where its bars go (the
-/// answer of the request, through the output handler set up with it: parts of an interleaving
-/// request's answer, otherwise the cache). Its builders end with the request. Builders kept by
-/// request (`update_subscriptions`) run on no replay: they build in historical mode on clocks of
-/// their own (see [`DataEngine::setup_bar_aggregator`]).
+/// Interleaved trades and bars need a common clock so a close precedes the next trade.
 #[derive(Debug)]
 pub(super) struct RequestReplay {
     clock: Rc<RefCell<VirtualClock>>,
@@ -96,15 +87,8 @@ pub(super) struct RequestReplay {
     /// Whether its builders' timers are armed: at the request's `start`, or without one at its
     /// first record.
     armed: bool,
-    /// The request's `end`: its answer covers no later.
-    end: Option<UnixNanos>,
-    /// The engine clock's time when the request was dispatched: its answer covers no later.
-    dispatched: UnixNanos,
-    /// Whether its answer may not hold every record of its window, so its end of coverage fires
-    /// nothing: the request named a `limit`, a filter expression or `point_data` (see
-    /// [`window_not_wholly_known`]), or its answer, or a pipeline child's, came as a bare
-    /// response (see [`DataEngine::mark_bare_response`]).
-    partial: bool,
+    /// A partial answer cannot certify any closes after its last record.
+    covered: Option<UnixNanos>,
 }
 
 /// The completed answer of an interleaving trades request, delivered by
@@ -353,11 +337,6 @@ impl DataEngine {
             })
     }
 
-    /// Prepares the aggregators of `request_id` (for a pipeline, its parent) as `state`
-    /// describes them. Without `update_subscriptions` they are the request's own and end with it,
-    /// on a replay (see [`RequestReplay`]) whose window [`Self::open_request_replay`] records.
-    /// With it they are kept under their bar types, made or reused, and build in historical mode
-    /// (see [`Self::init_request_bar_aggregators`]).
     pub(super) fn prepare_request_bar_aggregators_from_state(
         &mut self,
         request_id: UUID4,
@@ -382,7 +361,7 @@ impl DataEngine {
         self.request_bar_aggregations
             .insert(request_id, state.clone());
 
-        if !state.update_subscriptions {
+        if state.interleave && !state.update_subscriptions {
             let aggregator_request_id = state.aggregator_request_id(request_id);
             let replay = RequestReplay {
                 clock: Rc::new(RefCell::new(VirtualClock::new())),
@@ -393,9 +372,7 @@ impl DataEngine {
                     .filter(|key| !self.bar_aggregators.contains_key(key))
                     .collect(),
                 armed: false,
-                end: None,
-                dispatched: self.clock.borrow().timestamp_ns(),
-                partial: false,
+                covered: None,
             };
             self.request_replays.insert(request_id, replay);
         }
@@ -451,7 +428,7 @@ impl DataEngine {
         if result.is_err() {
             self.interleaved_requests.remove(&request_id);
         } else {
-            self.open_request_replay(req);
+            self.open_request_replay(req, state.requested_ns);
         }
 
         result
@@ -464,62 +441,28 @@ impl DataEngine {
             .any(|replay| replay.builders.contains(key))
     }
 
-    /// Records the window of the replay of `req` (for a pipeline, its parent), if it has one:
-    /// its `end` and whether its window is not wholly known (see [`window_not_wholly_known`]).
-    /// Then arms it at the request's `start`; without one it is armed at its first record.
-    pub(super) fn open_request_replay(&mut self, req: &RequestCommand) {
+    fn open_request_replay(&mut self, req: &RequestCommand, dispatched: UnixNanos) {
         let request_id = *req.request_id();
-        let (start, end) = parent_request_window(Some(req));
         let Some(replay) = self.request_replays.get_mut(&request_id) else {
             return;
         };
-        replay.end = end;
-        replay.partial = window_not_wholly_known(req);
-
+        let (start, end) = parent_request_window(Some(req));
+        if matches!(req, RequestCommand::Trades(cmd) if cmd.limit.is_none())
+            && request_params(req)
+                .and_then(|p| p.get_str(FILTER_EXPR))
+                .is_none_or(str::is_empty)
+        {
+            replay.covered = Some(end.map_or(dispatched, |end| end.min(dispatched)));
+        }
         if let Some(start) = start {
             self.arm_replay(request_id, start);
         }
     }
 
-    /// Marks the replay that `request_id` feeds, if any, as answered by a bare response, which
-    /// does not certify that it holds every record of the window (see
-    /// [`RequestReplay::partial`]): the request's own, or for a child of a time-range or
-    /// continuous-future pipeline its parent's. A leg of a request's plan feeds no replay of its
-    /// own: its answer, empty or not, is a source.
     pub(super) fn mark_bare_response(&mut self, request_id: UUID4) {
-        let owner = self
-            .time_range_pipeline_parent_request_id
-            .get(&request_id)
-            .copied()
-            .or_else(|| {
-                self.continuous_future_child_requests
-                    .get(&request_id)
-                    .map(|(parent, _)| *parent)
-            })
-            .unwrap_or(request_id);
-
-        if let Some(replay) = self.request_replays.get_mut(&owner) {
-            replay.partial = true;
+        if let Some(replay) = self.request_replays.get_mut(&request_id) {
+            replay.covered = None;
         }
-    }
-
-    /// Returns whether `req` builds bars on a replay (see [`RequestReplay`]): its own, or the one
-    /// of the time-range pipeline it is a child of. A request whose replay is not made yet is
-    /// read from its parameters: any bar types, kept by request or not.
-    #[cfg(feature = "streaming")]
-    pub(super) fn builds_bars_on_a_replay(&self, req: &RequestCommand) -> bool {
-        let request_id = *req.request_id();
-        let owner = self
-            .time_range_pipeline_parent_request_id
-            .get(&request_id)
-            .copied()
-            .unwrap_or(request_id);
-
-        self.request_replays.contains_key(&owner)
-            || request_bar_aggregation_from_params(request_params(req))
-                .ok()
-                .flatten()
-                .is_some()
     }
 
     /// Returns the replay clock of `request_id`, `None` for a request without a replay.
@@ -605,23 +548,14 @@ impl DataEngine {
         }
     }
 
-    /// Drives the replay of `request_id` through the end of its coverage at its completed answer
-    /// with no failure reason: `min(end, dispatched)` (`dispatched` without an end), so every
-    /// close the answer covered fires and nothing later. An answer that may not hold every record
-    /// of the window (see [`RequestReplay::partial`]) does not drive it.
-    pub(super) fn end_replay_coverage(&self, request_id: UUID4) {
-        let Some(replay) = self
+    fn end_replay_coverage(&self, request_id: UUID4) {
+        if let Some(covered) = self
             .request_replays
             .get(&request_id)
-            .filter(|replay| !replay.partial)
-        else {
-            return;
-        };
-        let covered = replay
-            .end
-            .map_or(replay.dispatched, |end| end.min(replay.dispatched));
-
-        self.drive_replay(request_id, covered);
+            .and_then(|r| r.covered)
+        {
+            self.drive_replay(request_id, covered);
+        }
     }
 
     /// Records the client an interleaving request (or a leg of its pipeline) was dispatched to.
@@ -701,11 +635,6 @@ impl DataEngine {
         })
     }
 
-    /// Makes the aggregators of `request_id` as `state` describes them, or reuses an existing
-    /// one (only its time zone is checked), and sets them running. A request's own are set up as
-    /// a subscription's builders on the clock of its replay, armed at its start (see
-    /// [`RequestReplay`]). Builders kept by request (`update_subscriptions`) have no replay: each
-    /// is set up for historical data (see [`Self::setup_bar_aggregator`]).
     fn init_request_bar_aggregators(
         &mut self,
         request_id: UUID4,
@@ -943,11 +872,6 @@ impl DataEngine {
 
     /// Feeds an answer of a request that does not interleave to its aggregators (see
     /// [`Self::feed_request_bar_aggregators`]), their bars entering the cache as they are built.
-    ///
-    /// A `completed` answer ends the request. With no `failure` reason it first drives the
-    /// request's replay through the end of its coverage (see [`Self::end_replay_coverage`]),
-    /// once: for a pipeline, this is its parent's terminal, after every child answer. Then its
-    /// aggregators are ended (see [`Self::release_request_bar_aggregators`]).
     pub(super) fn process_request_bar_aggregation_response(
         &mut self,
         request_id: UUID4,
@@ -963,9 +887,6 @@ impl DataEngine {
         }
         self.feed_request_bar_aggregators(&state, request_id, resp);
         if completed {
-            if failure.is_none() {
-                self.end_replay_coverage(request_id);
-            }
             self.release_request_bar_aggregators(&request_id, failure.is_none());
         }
     }
@@ -987,10 +908,6 @@ impl DataEngine {
         }
     }
 
-    /// Feeds the quotes, trades or bars of `resp` to the aggregators of `request_id` (for a
-    /// pipeline, its parent), one record at a time. Before each record its replay, when it has
-    /// one, fires the closes due strictly before the record's `ts_init` (see
-    /// [`Self::replay_until`]); a builder kept by request fires its own on each update.
     pub(super) fn feed_request_bar_aggregators(
         &mut self,
         state: &RequestBarAggregation,
@@ -1001,19 +918,16 @@ impl DataEngine {
         match resp {
             DataResponse::Quotes(r) => {
                 for quote in r.data.iter() {
-                    self.replay_until(request_id, quote.ts_init);
                     self.update_request_bar_aggregators_from_quote(state, request_id, *quote);
                 }
             }
             DataResponse::Trades(r) => {
                 for trade in r.data.iter() {
-                    self.replay_until(request_id, trade.ts_init);
                     self.update_request_bar_aggregators_from_trade(state, request_id, *trade);
                 }
             }
             DataResponse::Bars(r) => {
                 for bar in r.data.iter() {
-                    self.replay_until(request_id, bar.ts_init);
                     self.update_request_bar_aggregators_from_bar(state, request_id, *bar);
                 }
             }
@@ -2039,7 +1953,7 @@ impl DataEngine {
             return;
         }
 
-        let forming = aggregator.borrow().forming_bar();
+        let forming = crate::aggregation::forming_snapshot(aggregator.borrow().as_ref());
 
         if let Some(bar) = forming {
             msgbus::publish_bar(switchboard::get_bars_forming_topic(bar_type), &bar);
@@ -2804,41 +2718,6 @@ fn why_not_fed_by_trades(bar_type: &BarType, instrument_id: InstrumentId) -> Opt
 /// that same order.
 fn live_delivery_order(bar_type: &BarType) -> (bool, String) {
     (!bar_type.spec().is_time_aggregated(), bar_type.to_string())
-}
-
-/// Returns whether the window of `req` is not wholly known by the asker's own choice: it names a
-/// `limit`, so its answer may stop before its window ends (only the kinds whose records feed
-/// aggregators are read), a filter expression (`filter_expr`), so rows of its window are left
-/// out, or `point_data`, so its time-range pipeline asks only single instants of its window.
-fn window_not_wholly_known(req: &RequestCommand) -> bool {
-    names_a_limit(req) || names_a_filter(req) || names_point_data(req)
-}
-
-/// Returns whether `req` runs a time-range pipeline with `point_data`, whose children ask only
-/// the instant at the start of each of their windows.
-fn names_point_data(req: &RequestCommand) -> bool {
-    let params = request_params(req);
-    has_time_range_pipeline_params(params)
-        && params.and_then(|params| params.get_bool(TIME_RANGE_POINT_DATA)) == Some(true)
-}
-
-/// Returns whether `req` names a non-empty filter expression (`filter_expr`), so its answer may
-/// hold only some records of its window.
-fn names_a_filter(req: &RequestCommand) -> bool {
-    request_params(req)
-        .and_then(|params| params.get_str(FILTER_EXPR))
-        .is_some_and(|filter_expr| !filter_expr.is_empty())
-}
-
-/// Returns whether `req` names a `limit` (only the kinds whose records feed aggregators are
-/// read), so its answer may stop before its window ends.
-fn names_a_limit(req: &RequestCommand) -> bool {
-    match req {
-        RequestCommand::Quotes(cmd) => cmd.limit.is_some(),
-        RequestCommand::Trades(cmd) => cmd.limit.is_some(),
-        RequestCommand::Bars(cmd) => cmd.limit.is_some(),
-        _ => false,
-    }
 }
 
 /// Returns whether `bar_type`'s builder runs on a clock: a time bar closes, and a `RANGE` bar

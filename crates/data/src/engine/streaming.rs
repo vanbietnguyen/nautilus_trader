@@ -560,8 +560,7 @@ impl DataEngine {
     /// Returns the plan of a date-range request for the one identifier `key`: one catalog leg
     /// from the first catalog that covers part of the window (unless `skip_catalog_data`), plus
     /// one client leg per interval it misses when a client resolves. A client's answer, empty or
-    /// not, is a source. When none resolves, a request that builds bars on a replay (see
-    /// [`Self::builds_bars_on_a_replay`]) gets a payload-free leg naming the first missed
+    /// not, is a source. When none resolves, an interleaved request gets a payload-free leg naming the first missed
     /// interval, so its answer fails and closes nothing after its last record; any other request
     /// is answered by its catalog leg alone, as before.
     ///
@@ -665,7 +664,9 @@ impl DataEngine {
                     request_id: UUID4::new(),
                     reason: uncovered_part_reason(part, &trades_missing, quotes_missing),
                 });
-            } else if self.builds_bars_on_a_replay(req)
+            } else if request_params(req)
+                .and_then(|params| params.get_bool(super::requests::INTERLEAVE))
+                == Some(true)
                 && let Some(&(start, end)) = missing_intervals.first()
             {
                 uncovered = Some(RequestLeg::Terminal {
@@ -803,7 +804,9 @@ impl DataEngine {
 
                 // A request that builds bars fails over the first missed interval, as one for
                 // a single instrument does (see `plan_date_range_request`)
-                if self.builds_bars_on_a_replay(&parent)
+                if request_params(&parent)
+                    .and_then(|params| params.get_bool(super::requests::INTERLEAVE))
+                    == Some(true)
                     && uncovered.is_none_or(|(first, _)| start < first)
                 {
                     uncovered = Some((start, end));

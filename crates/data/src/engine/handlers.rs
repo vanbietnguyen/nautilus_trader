@@ -257,7 +257,7 @@ impl FormingBarPublisher {
                 return;
             }
 
-            agg.forming_bar()
+            crate::aggregation::forming_snapshot(agg.as_ref())
         };
 
         if let Some(bar) = bar {

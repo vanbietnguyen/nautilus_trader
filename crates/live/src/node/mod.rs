@@ -486,50 +486,16 @@ impl LiveNode {
     /// - This thread has queued callback delivery selected at entry. The check runs before any
     ///   startup step, because this method runs no event loop to deliver the callbacks.
     /// - The node is already running.
-    /// - An earlier exit closed the message bus egress.
     /// - Startup fails.
     pub async fn start(&mut self) -> anyhow::Result<()> {
         anyhow::ensure!(
             !actor::callbacks_queued(),
             "Queued callback delivery is selected but LiveNode::start() does not run an event loop to deliver callbacks; use LiveNode::run()"
         );
-        if self.external_egress_closed {
-            anyhow::bail!(EXTERNAL_EGRESS_CLOSED);
-        }
-
         if self.state().is_running() {
             anyhow::bail!("Already running");
         }
 
-        let start_result = self.start_standalone().await;
-
-        if self.state().is_running() {
-            return start_result;
-        }
-
-        let start_result = self.send_failed_start_records(start_result);
-        self.close_external_egress(start_result).await
-    }
-
-    /// Dispatches the client events a failed start left in the retained runner when the message
-    /// bus has a way out. This exit closes that way out and the node then refuses another start,
-    /// so nothing else would send them. Without a way out they stay queued for the next start.
-    fn send_failed_start_records(
-        &mut self,
-        start_result: anyhow::Result<()>,
-    ) -> anyhow::Result<()> {
-        let has_way_out = msgbus::get_message_bus().borrow().has_backing;
-        if !has_way_out || self.runner.is_none() {
-            return start_result;
-        }
-
-        Self::shutdown_result(
-            self.drain_startup_channels(DrainMode::EventsOnly),
-            start_result,
-        )
-    }
-
-    async fn start_standalone(&mut self) -> anyhow::Result<()> {
         if self.external_msgbus.is_some() {
             log::warn!(
                 "External message bus ingress is configured but LiveNode::start() does not service it; use LiveNode::run()"
@@ -556,16 +522,6 @@ impl LiveNode {
             anyhow::bail!("Not running");
         }
 
-        let stop_result = self.stop_node().await;
-
-        if self.state().is_running() {
-            return stop_result;
-        }
-
-        self.close_external_egress(stop_result).await
-    }
-
-    async fn stop_node(&mut self) -> anyhow::Result<()> {
         self.handle.set_shutting_down();
         self.sync_trading_state();
 
@@ -2818,12 +2774,8 @@ impl LiveNode {
 
     /// Closes the message bus way out, awaiting its close, and returns `stop_result`.
     ///
-    /// `start`, `stop` and `run_with_mode` each call this once at their exit when they leave the
-    /// node not running, after their last dispatch, so what the clients sent while they
-    /// disconnected reaches the way out before it closes (a failed `start` dispatches the
-    /// clients' events alone, see [`Self::send_failed_start_records`]). The bus is borrowed only
-    /// to begin the close, so the node's thread runs other tasks while the close is awaited. When
-    /// the bus had a way out to close, the node remembers it and refuses to start again.
+    /// The runner drains final client events before closing its output. Release the bus borrow
+    /// before awaiting the writer so other tasks on the same thread can finish.
     async fn close_external_egress(
         &mut self,
         stop_result: anyhow::Result<()>,
@@ -12115,11 +12067,17 @@ mod tests {
         }
 
         #[tokio::test(flavor = "current_thread")]
-        async fn test_stop_stops_read_then_disconnects_then_closes_way_out() {
+        async fn test_run_stops_read_then_disconnects_then_closes_way_out() {
             let (mut node, steps) = stop_recording_node(true, false);
-            node.start().await.unwrap();
-
-            node.stop().await.unwrap();
+            let handle = node.handle();
+            let stop = tokio::spawn(async move {
+                while !handle.is_running() {
+                    tokio::task::yield_now().await;
+                }
+                handle.stop();
+            });
+            node.run().await.unwrap();
+            stop.await.unwrap();
             let seen = steps.lock().clone();
             node.dispose();
 
@@ -12186,22 +12144,6 @@ mod tests {
             assert_eq!(seen, sent_stop_steps());
         }
 
-        #[rstest]
-        #[tokio::test(flavor = "current_thread")]
-        async fn test_stop_writes_record_sent_during_disconnect_before_closing_way_out(
-            #[values(false, true)] fail_disconnect: bool,
-        ) {
-            let (mut node, steps) = sending_stop_recording_node(false, fail_disconnect, true);
-            node.start().await.unwrap();
-
-            let result = node.stop().await;
-            node.dispose();
-            let seen = steps.lock().clone();
-
-            assert_stop_result(result, fail_disconnect);
-            assert_eq!(seen, sent_stop_steps());
-        }
-
         #[tokio::test(flavor = "current_thread")]
         async fn test_run_aborting_on_connect_drains_the_failing_disconnect() {
             let steps = StopSteps::default();
@@ -12228,7 +12170,6 @@ mod tests {
         #[tokio::test(flavor = "current_thread")]
         async fn test_failed_start_writes_record_sent_during_disconnect_before_closing_way_out(
             #[values(StartFailure::StopRequested, StartFailure::TraderStart)] failure: StartFailure,
-            #[values(false, true)] standalone: bool,
         ) {
             let (mut node, steps) = sending_stop_recording_node(false, false, true);
             match failure {
@@ -12238,11 +12179,7 @@ mod tests {
                 }
             }
 
-            let result = if standalone {
-                node.start().await
-            } else {
-                node.run().await
-            };
+            let result = node.run().await;
             let seen = steps.lock().clone();
             node.dispose();
             let seen_after_dispose = steps.lock().clone();
@@ -12261,7 +12198,6 @@ mod tests {
         /// The entry point that leaves the node not running.
         #[derive(Clone, Copy, Debug)]
         enum NodeExit {
-            Stop,
             Run,
             FailedStart,
         }
@@ -12269,7 +12205,7 @@ mod tests {
         #[rstest]
         #[tokio::test(flavor = "current_thread")]
         async fn test_entry_point_returns_after_its_awaited_close_without_blocking_its_thread(
-            #[values(NodeExit::Stop, NodeExit::Run, NodeExit::FailedStart)] exit: NodeExit,
+            #[values(NodeExit::Run, NodeExit::FailedStart)] exit: NodeExit,
         ) {
             let (begun_tx, begun_rx) = tokio::sync::oneshot::channel();
             let (release_tx, release_rx) = tokio::sync::oneshot::channel();
@@ -12296,10 +12232,6 @@ mod tests {
             });
 
             let result = match exit {
-                NodeExit::Stop => {
-                    node.start().await.unwrap();
-                    node.stop().await
-                }
                 NodeExit::Run => {
                     let handle = node.handle();
                     let stop = tokio::spawn(async move {
@@ -12314,7 +12246,7 @@ mod tests {
                 }
                 NodeExit::FailedStart => {
                     node.cache_database_factory = Some(Box::new(FailingCacheDatabaseFactory));
-                    node.start().await
+                    node.run().await
                 }
             };
             let released_before_return = released.load(Ordering::SeqCst);
@@ -12323,7 +12255,7 @@ mod tests {
             let seen_after_dispose = steps.lock().clone();
 
             match exit {
-                NodeExit::Stop | NodeExit::Run => {
+                NodeExit::Run => {
                     result.unwrap();
                     assert_eq!(seen, sent_stop_steps());
                 }

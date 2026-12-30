@@ -265,8 +265,6 @@ pub struct DataEngine {
     deferred_bars: Rc<RefCell<VecDeque<Bar>>>,
     /// Each interleaving request's own state, until its bars and its one terminal are out.
     interleaved_requests: AHashMap<UUID4, InterleavedRequest>,
-    /// The replay of each request (for a pipeline, its parent) whose aggregators are its own,
-    /// until they are cleaned up.
     request_replays: AHashMap<UUID4, RequestReplay>,
     /// The live data held for each `hold_live` request, by its instrument, until its answer ends.
     live_holds: AHashMap<InstrumentId, live_tail::LiveHold>,
@@ -2149,11 +2147,8 @@ impl DataEngine {
     /// Processes a payload-only reply as a completed request.
     ///
     /// Payload-only replies do not certify coverage for catalog write-back. Use
-    /// [`Self::response_envelope`] to report explicit source completion. Nor do they certify
-    /// that they hold every record of the window: a request that builds bars on a replay of its
-    /// own, or a time-range or continuous-future pipeline one of whose children is answered this
-    /// way, closes nothing after its last record. A leg of a request's plan answered this way is
-    /// a source as any other answer.
+    /// [`Self::response_envelope`] to report explicit source completion.
+    /// A bare response cannot establish the last close of an interleaved replay.
     pub fn response(&mut self, resp: DataResponse) {
         self.mark_bare_response(*resp.correlation_id());
         self.payload_response(resp);
@@ -2388,7 +2383,6 @@ impl DataEngine {
         let succeeded = envelope.failure_reason().is_none();
         if succeeded {
             self.complete_request_history(&request_id);
-            self.end_replay_coverage(request_id);
         }
         self.release_request_bar_aggregators(&request_id, succeeded);
 

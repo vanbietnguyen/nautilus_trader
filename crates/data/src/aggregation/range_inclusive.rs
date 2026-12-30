@@ -133,7 +133,8 @@ impl BarAggregator for RangeInclusiveBarAggregator {
     impl_forming_bar!();
 
     fn bar_forming(&self) -> Option<Bar> {
-        self.core.builder.peek()
+        let builder = &self.core.builder;
+        Some(builder.bar(builder.bar_prices()?, builder.ts_first?, builder.ts_last))
     }
 
     fn updates_applied(&self) -> u64 {

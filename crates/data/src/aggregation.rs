@@ -62,10 +62,19 @@ use nautilus_model::{
 };
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 
+pub(crate) fn forming_snapshot(aggregator: &dyn BarAggregator) -> Option<Bar> {
+    let (ts_event, ts_init) = aggregator.forming_times()?;
+    let mut bar = aggregator.bar_forming()?;
+    bar.ts_event = ts_event;
+    bar.ts_init = ts_init;
+    Some(bar)
+}
+
 macro_rules! impl_forming_bar {
     () => {
-        fn forming_bar(&self) -> Option<Bar> {
-            self.core.forming_bar()
+        fn forming_times(&self) -> Option<(UnixNanos, UnixNanos)> {
+            let builder = &self.core.builder;
+            Some((builder.ts_first?, builder.ts_last))
         }
 
         fn forming_bar_updates(&self) -> usize {
@@ -102,8 +111,8 @@ pub trait BarAggregator: Any + Debug {
         None
     }
 
-    /// Returns the current forming bar, when supported and open.
-    fn forming_bar(&self) -> Option<Bar> {
+    /// First and last update times for chart snapshots, independent of the scheduled bar close.
+    fn forming_times(&self) -> Option<(UnixNanos, UnixNanos)> {
         None
     }
     /// Returns the number of updates applied to the currently forming bar.
@@ -465,14 +474,6 @@ impl BarBuilder {
         self.build(self.ts_last, self.ts_last)
     }
 
-    /// Returns the forming bar without resetting, or `None` when no update
-    /// has opened one since the last build.
-    #[must_use]
-    pub fn peek(&self) -> Option<Bar> {
-        let prices = self.bar_prices()?;
-        Some(self.bar(prices, self.ts_first.unwrap_or(self.ts_last), self.ts_last))
-    }
-
     /// Returns the aggregated bar for the given timestamps, then resets the builder.
     ///
     /// # Panics
@@ -570,10 +571,6 @@ impl BarAggregatorCore {
 
     fn set_handler(&mut self, handler: BarHandler) {
         self.handler = handler;
-    }
-
-    fn forming_bar(&self) -> Option<Bar> {
-        self.builder.peek()
     }
 
     const fn forming_bar_updates(&self) -> usize {
@@ -4055,23 +4052,27 @@ mod tests {
     }
 
     #[rstest]
-    fn test_bar_builder_peek_preserves_forming_bar(equity_aapl: Equity) {
+    fn test_snapshot_preserves_forming_bar(equity_aapl: Equity) {
         let bar_type = BarType::new(
             equity_aapl.id,
             BarSpecification::new(3, BarAggregation::Tick, PriceType::Last),
             AggregationSource::Internal,
         );
-        let mut builder = BarBuilder::new(
+        let mut aggregator = TickBarAggregator::new(
             bar_type,
             equity_aapl.price_precision,
             equity_aapl.size_precision(),
+            |_| {},
         );
 
-        assert!(builder.peek().is_none());
+        assert!(forming_snapshot(&aggregator).is_none());
         let first = Price::from("100.00");
-        builder.update(first, Quantity::from(1), 1000.into());
+        aggregator
+            .core
+            .builder
+            .update(first, Quantity::from(1), 1000.into());
         assert_eq!(
-            builder.peek(),
+            forming_snapshot(&aggregator),
             Some(Bar::new(
                 bar_type,
                 first,
@@ -4083,10 +4084,13 @@ mod tests {
                 1000.into()
             )),
         );
-        assert_eq!(builder.count, 1);
+        assert_eq!(aggregator.core.builder.count, 1);
 
         let second = Price::from("95.00");
-        builder.update(second, Quantity::from(2), 2000.into());
+        aggregator
+            .core
+            .builder
+            .update(second, Quantity::from(2), 2000.into());
         let expected_peek = Bar::new(
             bar_type,
             first,
@@ -4107,15 +4111,18 @@ mod tests {
             2000.into(),
             2000.into(),
         );
-        assert_eq!(builder.peek(), Some(expected_peek));
-        assert_eq!(builder.count, 2);
-        assert_eq!(builder.build_now(), expected_built);
-        assert!(builder.initialized);
-        assert!(builder.peek().is_none());
+        assert_eq!(forming_snapshot(&aggregator), Some(expected_peek));
+        assert_eq!(aggregator.core.builder.count, 2);
+        assert_eq!(aggregator.core.builder.build_now(), expected_built);
+        assert!(aggregator.core.builder.initialized);
+        assert!(forming_snapshot(&aggregator).is_none());
 
-        builder.update(first, Quantity::from(1), 3000.into());
+        aggregator
+            .core
+            .builder
+            .update(first, Quantity::from(1), 3000.into());
         assert_eq!(
-            builder.peek(),
+            forming_snapshot(&aggregator),
             Some(Bar::new(
                 bar_type,
                 first,
@@ -4127,9 +4134,9 @@ mod tests {
                 3000.into(),
             ))
         );
-        builder.reset();
-        assert!(builder.peek().is_none());
-        assert_eq!(builder.count, 0);
+        aggregator.core.builder.reset();
+        assert!(forming_snapshot(&aggregator).is_none());
+        assert_eq!(aggregator.core.builder.count, 0);
     }
 
     #[rstest]

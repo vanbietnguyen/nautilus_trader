@@ -449,6 +449,7 @@ pub(super) fn admit_quotes_at(req: &RequestCommand) -> anyhow::Result<()> {
 
 /// Returns the failure reason of a request that builds bars when no source covers `[start, end]`
 /// of its window, the first such part, for `cause`.
+#[cfg(feature = "streaming")]
 pub(super) fn uncovered_window_reason(start: UnixNanos, end: UnixNanos, cause: &str) -> String {
     format!(
         "No source covers {} to {} of the request's window: {cause}",

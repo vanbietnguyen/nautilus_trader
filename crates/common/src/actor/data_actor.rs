@@ -2787,14 +2787,6 @@ pub trait DataActor {
 
     /// Request historical [`QuoteTick`] data for the given `instrument_ids`.
     ///
-    /// With `params["bar_types"]` the engine also builds those bars from the quotes and adds
-    /// them to the cache, as for a trades request (see [`Self::request_trades`], also for
-    /// `update_subscriptions`): on the request's own clock, each close firing before the first
-    /// quote after it, and at an answer that completes with no failure reason, with no `limit`
-    /// or filter expression and not a bare response, the closes up to `min(end, the engine
-    /// clock's time when the request was dispatched)`. A part of its window that no source
-    /// covers fails the request, as for a trades request.
-    ///
     /// # Errors
     ///
     /// Returns an error if input parameters are invalid.
@@ -2872,36 +2864,6 @@ pub trait DataActor {
     /// delivered, and no close fires after the last of them. A client that fails either ask
     /// fails the request with its reason, the same way.
     ///
-    /// With `params["bar_types"]`, and without `interleave`, the engine also builds those bars
-    /// and adds them to the cache; the requester is given the trades as before. The request's
-    /// own aggregators (for those kept with `update_subscriptions`, see below) compute as a
-    /// subscription's do, on a clock of their own that the engine drives as a backtest drives
-    /// its clock, from
-    /// the request's `start` (its first trade without one). Before each trade, every time bar
-    /// close and every `RANGE` daily boundary due strictly before it fires, in time order, so its
-    /// bar is in the cache before the trade is fed; a close at a trade's own instant fires after
-    /// every trade of that instant (a left-open bar; a trade stamped at a right-open bar's close
-    /// ends that bar first). A time bar built from another time bar of the request closes
-    /// after that source at one instant, so the source's bar is in it. A time-range pipeline
-    /// (`time_range_generator`) runs one such clock across its child requests. When the answer
-    /// completes with no failure reason and the request names no `limit`, the closes up to
-    /// `min(end, the engine clock's time when the request was dispatched)` (that time without an
-    /// `end`) fire after the last trade, none later; for a time-range pipeline once, after its
-    /// last child. An answer with a failure reason, a failed child, or a request with a `limit`
-    /// fires no close after its last trade.
-    ///
-    /// Those closes need an answer holding every record of its window, so such a request fails
-    /// when a part of its window has no source: a part no catalog file holds when no client
-    /// resolves, or the part after the last child of a time-range pipeline whose durations run
-    /// out before its end. The failure reason names the first such part, the records that
-    /// exist are still delivered, and no close fires after the last of them. A client's answer,
-    /// empty or not, is a source, and so is a completed answer with no records and no failure
-    /// reason. A request that names a `limit`, a filter expression (`filter_expr`) or a
-    /// time-range pipeline's `point_data` (whose children ask single instants), or that its
-    /// client answers with a bare response (`DataEngine::response`, which certifies no coverage;
-    /// for a time-range pipeline, to any of its child requests), closes nothing after its last
-    /// record; it completes with no failure reason.
-    ///
     /// With `params["update_subscriptions"] = true` the request's aggregators are kept under
     /// their bar types and outlive it. Such a request is refused while one of them runs, for a
     /// subscription or for a request in flight; an existing one is reused, only its time zone
@@ -2945,8 +2907,8 @@ pub trait DataActor {
     /// closes up to `min(end, the engine clock's time when the request was dispatched)` (that
     /// time without an `end`) fire after the last trade (with `quotes`, after the last quote or
     /// trade), each bar a part of its own, and none later. An answer with a failure reason, or
-    /// a request with a `limit`, fires no close after its last trade. As without `interleave`,
-    /// a part of the window that no source covers fails the request, its existing trades and
+    /// a request with a `limit`, fires no close after its last trade.
+    /// A part of the window that no source covers fails the request, its existing trades and
     /// the bars before its last trade still delivered, the last trades part carrying the
     /// reason; and a request with a filter expression, or answered by a bare response,
     /// completes but closes nothing after its last record. Aggregators kept with
@@ -3066,17 +3028,6 @@ pub trait DataActor {
     }
 
     /// Request historical [`Bar`] data for the given `bar_types`.
-    ///
-    /// With `params["bar_types"]` the engine also builds those bars from the requested bars and
-    /// adds them to the cache, as for a trades request (see [`Self::request_trades`], also for
-    /// `update_subscriptions`): on the request's own clock, a close at a bar's stamp
-    /// firing after that bar, so the bar is in it. A continuous-future request
-    /// (`continuous_future_transitions`) runs one such clock across its segments; a segment
-    /// change only sets the price adjustment applied to the records fed after it, so a bar open
-    /// at the change continues; the closes up to its end fire once, when its last segment
-    /// completes with no failure reason. As for a trades request, a `limit`, a filter
-    /// expression or a bare response (to the request, or to one of its segments' child
-    /// requests) leaves nothing closed after its last record.
     ///
     /// With `update_subscriptions` set in `params`, live bars of the requested time bar types wait
     /// until the request completes and then follow its completion hook.
