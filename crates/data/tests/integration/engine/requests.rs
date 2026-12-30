@@ -13,6 +13,9 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+use std::collections::HashMap;
+
+use nautilus_data::engine::config::BarSessionWindow;
 use nautilus_model::{
     enums::{
         BarAggregation,
@@ -10267,6 +10270,25 @@ fn test_update_subscriptions_request_composite_holds_live_trades_of_plain_subscr
     assert_eq!(bar_times, [2 * MINUTE, 4 * MINUTE, 6 * MINUTE]);
 }
 
+fn session_windows() -> HashMap<BarAggregation, BarSessionWindow> {
+    let window = |time_zone: &str, open, close| BarSessionWindow {
+        time_zone: time_zone.to_owned(),
+        open: Duration::from_mins(open),
+        close: Duration::from_mins(close),
+    };
+    HashMap::from([
+        (
+            BarAggregation::SessionNewYork,
+            window("America/New_York", 570, 960),
+        ),
+        (
+            BarAggregation::SessionLondon,
+            window("Europe/London", 480, 990),
+        ),
+        (BarAggregation::SessionAsia, window("Asia/Tokyo", 540, 900)),
+    ])
+}
+
 /// The bars published of `spec` (`(close, volume)`) and the volumes of the open ones published at
 /// the takeover: a request left one open with 1000 at 1 s before `close`, its live subscription took
 /// the builder over at `taken_over` and one live trade of 2000 came 2 s after `close`; through
@@ -10293,6 +10315,7 @@ fn bars_taken_over(
         BarAggregation::Day,
         Duration::from_secs(18 * 3_600) - Duration::from_nanos(1),
     );
+    config.time_bars_session_windows = session_windows();
     let engine_clock: Rc<RefCell<dyn Clock>> = clock.clone();
     let mut data_engine = DataEngine::new(engine_clock, Rc::clone(&cache), Some(config));
     let recorder: Rc<RefCell<Vec<DataCommand>>> = Rc::new(RefCell::new(Vec::new()));
@@ -10376,6 +10399,111 @@ fn bars_taken_over(
     (closed, open)
 }
 
+/// A trade a millisecond before New York opens, one as it opens and one as it closes: whether its
+/// live subscription builds the bar or a request does, only the second is in it.
+#[rstest]
+#[case::subscribed(false)]
+#[case::requested(true)]
+fn test_session_bar_leaves_out_what_trades_outside_its_hours(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+    #[case] requested: bool,
+) {
+    const HOUR: u64 = 3_600_000_000_000;
+    let _ = stub_msgbus;
+    // 1970-01-02 09:30 and 16:00 in New York
+    let (open, close) = (38 * HOUR + HOUR / 2, 45 * HOUR);
+    let instrument_id = audusd_sim.id;
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    let cache: Rc<RefCell<Cache>> = Rc::new(RefCell::new(Cache::default()));
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
+        .unwrap();
+    let config = DataEngineConfig {
+        time_bars_build_with_no_updates: false,
+        time_bars_session_windows: session_windows(),
+        ..DataEngineConfig::default()
+    };
+    let engine_clock = Rc::clone(&clock) as Rc<RefCell<dyn Clock>>;
+    let mut data_engine = DataEngine::new(engine_clock, Rc::clone(&cache), Some(config));
+    let recorder: Rc<RefCell<Vec<DataCommand>>> = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        Rc::new(RefCell::new(VirtualClock::new())),
+        Rc::clone(&cache),
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut data_engine,
+    );
+    let bar_type =
+        BarType::from(format!("{instrument_id}-1-SESSION_NEW_YORK-LAST-INTERNAL").as_str());
+    let trades = [(1_000, open - 1_000_000), (2_000, open), (4_000, close)]
+        .map(|(size, at)| make_trade(instrument_id, "0.65000", size, &at.to_string(), at));
+
+    if requested {
+        let request_id = UUID4::new();
+        let params: Params = serde_json::from_value(json!({
+            "bar_types": [bar_type.to_string()],
+            "update_subscriptions": true,
+        }))
+        .unwrap();
+        data_engine.execute(DataCommand::Request(RequestCommand::Trades(
+            RequestTrades::new(
+                instrument_id,
+                None,
+                None,
+                None,
+                Some(client_id),
+                request_id,
+                UnixNanos::default(),
+                Some(params.clone()),
+            ),
+        )));
+        data_engine.response(DataResponse::Trades(TradesResponse::new(
+            request_id,
+            client_id,
+            instrument_id,
+            trades.to_vec(),
+            None,
+            None,
+            UnixNanos::from(close),
+            Some(params),
+        )));
+    } else {
+        advance_clock_and_dispatch(&clock, open - HOUR);
+        data_engine.execute(DataCommand::Subscribe(SubscribeCommand::Bars(
+            SubscribeBars::new(
+                bar_type,
+                Some(client_id),
+                Some(venue),
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ),
+        )));
+
+        for trade in trades {
+            let now = clock.borrow().timestamp_ns().as_u64();
+            advance_clock_and_dispatch(&clock, trade.ts_init.as_u64() - now);
+            data_engine.process_data(Data::Trade(trade));
+        }
+    }
+
+    let bars: Vec<_> = cache
+        .borrow()
+        .bars(&bar_type)
+        .unwrap_or_default()
+        .iter()
+        .map(|bar| (bar.ts_init.as_u64(), bar.volume))
+        .collect();
+    assert_eq!(bars, [(close - 1, Quantity::from(2_000))]);
+}
+
 /// What the takeover publishes as the open bar: the request's, while it is still open; one it has
 /// closed is not sent again, and none is sent empty.
 fn still_open(open: bool) -> Vec<Quantity> {
@@ -10387,13 +10515,20 @@ fn still_open(open: bool) -> Vec<Quantity> {
 }
 
 /// A time bar a request left open closes with its own trade alone and is published once, whether
-/// its live subscription takes it over before its close or after: a minute, and a session day that
-/// closes 1 ns before 18:00 New York. The minute after it holds the live trade alone.
+/// its live subscription takes it over before its close or after: a minute, a session day that
+/// closes 1 ns before 18:00 New York, and each session of a day in its own zone, which the engine's
+/// is not. The minute after it holds the live trade alone, which is in no session.
 #[rstest]
 #[case::inside_the_minute("1-MINUTE", 3_660_000_000_000, -200, 60_000, &[1_000, 2_000])]
 #[case::after_the_minute("1-MINUTE", 3_660_000_000_000, 1_000, 60_000, &[1_000, 2_000])]
 #[case::inside_the_day("1-DAY", 169_199_999_999_999, -200, 60_000, &[1_000])]
 #[case::after_the_day("1-DAY", 169_199_999_999_999, 1_000, 60_000, &[1_000])]
+#[case::inside_new_york("1-SESSION_NEW_YORK", 161_999_999_999_999, -200, 60_000, &[1_000])]
+#[case::after_new_york("1-SESSION_NEW_YORK", 161_999_999_999_999, 1_000, 60_000, &[1_000])]
+#[case::inside_london("1-SESSION_LONDON", 142_199_999_999_999, -200, 60_000, &[1_000])]
+#[case::after_london("1-SESSION_LONDON", 142_199_999_999_999, 1_000, 60_000, &[1_000])]
+#[case::inside_asia("1-SESSION_ASIA", 107_999_999_999_999, -200, 60_000, &[1_000])]
+#[case::after_asia("1-SESSION_ASIA", 107_999_999_999_999, 1_000, 60_000, &[1_000])]
 fn test_time_bar_taken_over_closes_at_its_own_close(
     audusd_sim: CurrencyPair,
     stub_msgbus: Rc<RefCell<MessageBus>>,

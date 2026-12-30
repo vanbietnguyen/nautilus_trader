@@ -229,6 +229,7 @@ impl LiveDataEngineConfig {
             time_bars_interval_type,
             time_bars_build_delay: time_bars_build_delay.unwrap_or(default.time_bars_build_delay),
             time_bars_origin_offset: time_bars_origin_offset.unwrap_or_default(),
+            time_bars_session_windows: default.time_bars_session_windows,
             time_bars_time_zone,
             forming_bar_interval_ms,
             validate_data_sequence: validate_data_sequence

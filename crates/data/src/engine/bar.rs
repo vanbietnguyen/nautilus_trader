@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::{collections::hash_map::Entry, fmt::Debug, mem::discriminant};
+use std::{collections::hash_map::Entry, fmt::Debug, mem::discriminant, time::Duration};
 
 use anyhow::Context;
 use jiff::tz::TimeZone;
@@ -1386,12 +1386,21 @@ impl DataEngine {
         let size_precision = instrument.size_precision();
 
         if bar_type.spec().is_time_aggregated() {
-            let time_bars_origin_offset = config
-                .time_bars_origin_offset
-                .get(&bar_type.spec().aggregation)
-                .map(|duration| jiff::SignedDuration::try_from(*duration).unwrap_or_default());
+            let aggregation = bar_type.spec().aggregation;
+            let signed =
+                |duration: &Duration| jiff::SignedDuration::try_from(*duration).unwrap_or_default();
+            let window = aggregation
+                .is_session()
+                .then(|| config.time_bars_session_windows.get(&aggregation))
+                .flatten();
+            // A trade at the close is no longer the session's
+            let last_instant = jiff::SignedDuration::from_nanos(1);
+            let time_bars_origin_offset = match window {
+                Some(window) => Some(signed(&window.close) - last_instant),
+                None => config.time_bars_origin_offset.get(&aggregation).map(signed),
+            };
 
-            Box::new(TimeBarAggregator::new(
+            let aggregator = TimeBarAggregator::new(
                 bar_type,
                 price_precision,
                 size_precision,
@@ -1404,7 +1413,8 @@ impl DataEngine {
                 time_zone,
                 config.time_bars_build_delay,
                 skip_first_non_full_bar.unwrap_or(config.time_bars_skip_first_non_full_bar),
-            ))
+            );
+            Box::new(aggregator.with_session_open(window.map(|window| signed(&window.open))))
         } else {
             match bar_type.spec().aggregation {
                 BarAggregation::Tick => Box::new(TickBarAggregator::new(
@@ -1511,7 +1521,7 @@ impl DataEngine {
         time_zone: Option<TimeZone>,
     ) -> anyhow::Result<()> {
         let key = bar_aggregator_key(bar_type, request_id);
-        let time_zone = self.bar_aggregator_time_zone(time_zone)?;
+        let time_zone = self.bar_aggregator_time_zone(bar_type, time_zone)?;
 
         if self.bar_aggregators.contains_key(&key) {
             anyhow::ensure!(
@@ -1548,13 +1558,43 @@ impl DataEngine {
         Ok(())
     }
 
-    /// Returns the time zone a builder is made with: `time_zone`, else the configured
-    /// `time_bars_time_zone`, else UTC.
+    /// Returns the time zone a builder of `bar_type` is made with: its session's own, else
+    /// `time_zone`, else the configured `time_bars_time_zone`, else UTC.
     ///
     /// # Errors
     ///
-    /// Returns an error if the configured `time_bars_time_zone` is invalid.
-    fn bar_aggregator_time_zone(&self, time_zone: Option<TimeZone>) -> anyhow::Result<TimeZone> {
+    /// Returns an error if the configured time zone is invalid, or `bar_type` is a session's
+    /// and its hours are not configured, or not within one day and open before they close.
+    fn bar_aggregator_time_zone(
+        &self,
+        bar_type: BarType,
+        time_zone: Option<TimeZone>,
+    ) -> anyhow::Result<TimeZone> {
+        let aggregation = bar_type.spec().aggregation;
+
+        if aggregation.is_session() {
+            let window = self
+                .config
+                .time_bars_session_windows
+                .get(&aggregation)
+                .with_context(|| {
+                    format!("no hours for {bar_type} in `time_bars_session_windows`")
+                })?;
+            anyhow::ensure!(
+                window.open < window.close,
+                "the hours of {aggregation} open at {:?}, not before their close at {:?}",
+                window.open,
+                window.close
+            );
+            anyhow::ensure!(
+                window.close <= Duration::from_hours(24),
+                "the hours of {aggregation} close at {:?}, past the end of their day",
+                window.close
+            );
+            return get_timezone(&window.time_zone)
+                .with_context(|| format!("invalid time zone of {aggregation}"));
+        }
+
         match time_zone {
             Some(zone) => Ok(zone),
             None => get_timezone(self.config.time_bars_time_zone.as_deref().unwrap_or("UTC"))
@@ -2444,7 +2484,7 @@ fn send_bar_part(
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, rc::Rc};
+    use std::{cell::RefCell, rc::Rc, time::Duration};
 
     use indexmap::IndexMap;
     use jiff::Timestamp;
@@ -2457,6 +2497,7 @@ mod tests {
     use nautilus_core::{UUID4, UnixNanos, datetime::get_timezone};
     use nautilus_model::{
         data::{Bar, BarType},
+        enums::BarAggregation,
         identifiers::TraderId,
         instruments::{InstrumentAny, stubs::audusd_sim},
         types::{Price, Quantity},
@@ -2467,7 +2508,10 @@ mod tests {
         BarAggregationSnapshot, RequestBarAggregation, bar_aggregator_key,
         request_bar_aggregation_from_params, sources_before_dependents, time_zone_from_params,
     };
-    use crate::engine::{DataEngine, config::DataEngineConfig};
+    use crate::engine::{
+        DataEngine,
+        config::{BarSessionWindow, DataEngineConfig},
+    };
 
     #[rstest]
     fn test_snapshot_omits_non_time_bar_during_shared_history() {
@@ -2731,6 +2775,47 @@ mod tests {
                 .to_string(),
             expected
         );
+    }
+
+    /// Subscribed or requested, a session bar is refused without hours to cover.
+    #[rstest]
+    #[case::none(None, "no hours for AUD/USD.SIM-1-SESSION_LONDON-LAST-INTERNAL")]
+    #[case::empty(Some((8, 8)), "the hours of SESSION_LONDON open at 28800s, not before")]
+    #[case::reversed(Some((16, 8)), "the hours of SESSION_LONDON open at 57600s, not before")]
+    #[case::into_the_next_day(Some((8, 25)), "the hours of SESSION_LONDON close at 90000s, past")]
+    fn test_session_bar_without_hours_to_cover_is_refused(
+        #[case] hours: Option<(u64, u64)>,
+        #[case] expected: &str,
+        #[values(None, Some(UUID4::new()))] request_id: Option<UUID4>,
+    ) {
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        cache
+            .borrow_mut()
+            .add_instrument(InstrumentAny::CurrencyPair(audusd_sim()))
+            .unwrap();
+        let window = hours.map(|(open, close)| BarSessionWindow {
+            time_zone: "Europe/London".to_owned(),
+            open: Duration::from_hours(open),
+            close: Duration::from_hours(close),
+        });
+        let config = DataEngineConfig {
+            time_bars_session_windows: window
+                .map(|window| (BarAggregation::SessionLondon, window))
+                .into_iter()
+                .collect(),
+            ..DataEngineConfig::default()
+        };
+        let mut engine = DataEngine::new(clock, cache, Some(config));
+        let bar_type = BarType::from("AUD/USD.SIM-1-SESSION_LONDON-LAST-INTERNAL");
+
+        let error = engine
+            .create_bar_aggregator_for_key(bar_type, request_id, None, None)
+            .unwrap_err();
+
+        let error = error.to_string();
+        assert!(error.starts_with(expected), "{error}");
+        assert!(engine.bar_aggregators.is_empty());
     }
 
     #[rstest]

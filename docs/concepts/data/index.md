@@ -119,10 +119,17 @@ NautilusTrader supports these aggregation methods:
 | `WEEK`             | Time intervals with week granularity.                     | Time        |
 | `MONTH`            | Time intervals with month granularity.                    | Time        |
 | `YEAR`             | Time intervals with year granularity.                     | Time        |
+| `SESSION_NEW_YORK` | One bar a day of New York's session.                      | Time        |
+| `SESSION_LONDON`   | One bar a day of London's session.                        | Time        |
+| `SESSION_ASIA`     | One bar a day of Asia's session.                          | Time        |
 
 The threshold, information, and time categories follow the `BarSpecification` predicates. `RENKO`,
 `RANGE`, and `RANGE_INCLUSIVE` are price-driven and have no matching predicate. The broader
 information-driven concept below includes both imbalance and runs bars.
+
+A session bar takes its hours from `time_bars_session_windows` in the data engine configuration,
+and one without hours there is refused. The hours apply to bars built from ticks; one built from
+other bars is not cut to them.
 
 ### Information-driven bars
 

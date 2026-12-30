@@ -231,6 +231,9 @@ impl BarSpecification {
                 | BarAggregation::Week
                 | BarAggregation::Month
                 | BarAggregation::Year
+                | BarAggregation::SessionNewYork
+                | BarAggregation::SessionLondon
+                | BarAggregation::SessionAsia
         )
     }
 

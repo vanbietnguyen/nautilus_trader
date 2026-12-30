@@ -251,6 +251,9 @@ impl sqlx::Encode<'_, sqlx::Postgres> for BarAggregationPg {
             BarAggregation::Renko => "RENKO",
             BarAggregation::Range => "RANGE",
             BarAggregation::RangeInclusive => "RANGE_INCLUSIVE",
+            BarAggregation::SessionNewYork => "SESSION_NEW_YORK",
+            BarAggregation::SessionLondon => "SESSION_LONDON",
+            BarAggregation::SessionAsia => "SESSION_ASIA",
         };
         <&str as sqlx::Encode<sqlx::Postgres>>::encode(bar_aggregation_str, buf)
     }
@@ -420,6 +423,9 @@ mod tests {
     #[case(BarAggregation::Renko, "RENKO")]
     #[case(BarAggregation::Range, "RANGE")]
     #[case(BarAggregation::RangeInclusive, "RANGE_INCLUSIVE")]
+    #[case(BarAggregation::SessionNewYork, "SESSION_NEW_YORK")]
+    #[case(BarAggregation::SessionLondon, "SESSION_LONDON")]
+    #[case(BarAggregation::SessionAsia, "SESSION_ASIA")]
     fn bar_aggregation_pg_encodes_postgres_labels(
         #[case] value: BarAggregation,
         #[case] expected: &str,
