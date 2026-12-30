@@ -11917,6 +11917,99 @@ fn test_external_netting_routes_follow_on_fills_by_account(
     );
 }
 
+fn open_netting_position(engine: &mut ExecutionEngine, owner: StrategyId) -> PositionId {
+    let instrument = audusd_sim();
+    let account = AccountId::test_default();
+    register_stub_client(engine, account, &instrument, OmsType::Netting);
+    let opening = OrderTestBuilder::new(OrderType::Market)
+        .client_order_id(ClientOrderId::from("OPEN"))
+        .instrument_id(instrument.id)
+        .strategy_id(owner)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(1_000))
+        .build();
+    add_order_and_process_fill(engine, &opening, &instrument, account, "V-OPEN", "T-OPEN");
+    *engine
+        .cache()
+        .borrow()
+        .position_id(&opening.client_order_id())
+        .unwrap()
+}
+
+#[rstest]
+#[case::external(StrategyId::external(), true, OrderStatus::Initialized)]
+#[case::not_reducing(StrategyId::external(), false, OrderStatus::Denied)]
+#[case::other_strategy(StrategyId::from("OTHER-001"), true, OrderStatus::Denied)]
+fn test_member_submit_against_netting_position(
+    mut execution_engine: ExecutionEngine,
+    #[case] owner: StrategyId,
+    #[case] reduce_only: bool,
+    #[case] expected: OrderStatus,
+) {
+    let position_id = open_netting_position(&mut execution_engine, owner);
+    let order = OrderTestBuilder::new(OrderType::Market)
+        .client_order_id(ClientOrderId::from("CLOSE"))
+        .instrument_id(audusd_sim().id)
+        .strategy_id(StrategyId::test_default())
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from(1_000))
+        .reduce_only(reduce_only)
+        .build();
+    let command = SubmitOrder::from_order(
+        &order,
+        order.trader_id(),
+        Some(ClientId::from("STUB")),
+        Some(position_id),
+        UUID4::new(),
+        UnixNanos::default(),
+    );
+    execution_engine.execute(TradingCommand::SubmitOrder(command));
+    let cached = cached_order_or(&execution_engine, &order);
+    assert_eq!(cached.status(), expected);
+    if expected == OrderStatus::Initialized {
+        return assert_member_fill_closes_position(&mut execution_engine, &order, position_id);
+    }
+    let OrderEventAny::Denied(denied) = cached.last_event() else {
+        panic!("Expected position ID denial");
+    };
+    assert!(denied.reason.starts_with("INVALID_POSITION_ID:"));
+}
+
+fn assert_member_fill_closes_position(
+    execution_engine: &mut ExecutionEngine,
+    order: &OrderAny,
+    position_id: PositionId,
+) {
+    let account = AccountId::test_default();
+    let order_id = order.client_order_id();
+    assert!(
+        execution_engine
+            .cache()
+            .borrow()
+            .is_order_dispatched(&order_id)
+    );
+    execution_engine.process(&TestOrderEventStubs::submitted(order, account));
+    execution_engine.process(&TestOrderEventStubs::accepted(
+        order,
+        account,
+        VenueOrderId::from("V-CLOSE"),
+    ));
+    let accepted = cached_order_or(execution_engine, order);
+    let fill = OrderFilledTestBuilder::new(&accepted, &audusd_sim().into())
+        .trade_id(TradeId::from("T-CLOSE"))
+        .account_id(account)
+        .without_position_id()
+        .build();
+    execution_engine.process(&fill);
+
+    let cache = execution_engine.cache().borrow();
+    let position = cache.position_ref(&position_id).unwrap();
+    assert_eq!(cache.position_id(&order_id), Some(&position_id));
+    assert!(position.is_closed());
+    assert!(position.quantity.is_zero());
+    assert_eq!(cache.positions(None, None, None, None, None).len(), 1);
+}
+
 #[rstest]
 #[case::owner(AccountId::test_default(), false, true)]
 #[case::other_account(AccountId::from("SIM-OTHER"), false, false)]
