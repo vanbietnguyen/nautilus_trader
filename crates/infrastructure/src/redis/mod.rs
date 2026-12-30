@@ -18,16 +18,14 @@
 pub mod cache;
 pub mod msgbus;
 pub mod queries;
+pub mod stream_fields;
 
-mod stream_fields;
+use std::{fmt::Write as _, time::Duration};
 
-use std::{
-    fmt::Write as _,
-    sync::{Mutex, PoisonError},
-    time::Duration,
+use nautilus_common::{
+    logging::{log_task_aborted, log_task_awaiting},
+    msgbus::MessageBusConfig,
 };
-
-use nautilus_common::{logging::log_task_awaiting, msgbus::MessageBusConfig};
 use nautilus_core::{UUID4, string::semver::SemVer};
 use nautilus_model::identifiers::TraderId;
 use redis::RedisError;
@@ -57,47 +55,47 @@ pub(crate) fn get_index_key(key: &str) -> anyhow::Result<&str> {
     anyhow::bail!("Invalid index key format: {key}")
 }
 
-async fn await_handle(
-    handle: &mut Option<tokio::task::JoinHandle<()>>,
-    task_name: &str,
-    progress: Option<&Mutex<tokio::time::Instant>>,
-) {
-    let Some(task) = handle.as_mut() else {
-        return;
-    };
+/// Cancels a worker when its owner (including an in-flight close) is dropped.
+struct OwnedTask(tokio::task::JoinHandle<()>);
 
+impl Drop for OwnedTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Waits for the task of `handle` until `deadline`, then aborts it and waits for its abort, so the
+/// task has ended when this returns. Returns whether it was aborted.
+async fn await_handle(
+    handle: Option<OwnedTask>,
+    task_name: &str,
+    deadline: tokio::time::Instant,
+) -> bool {
+    let Some(mut handle) = handle else {
+        return false;
+    };
     log_task_awaiting(task_name);
 
-    let timeout = Duration::from_secs(2);
-    let start = tokio::time::Instant::now();
-    let deadline = || {
-        progress.map_or(start, |last_write| {
-            *last_write.lock().unwrap_or_else(PoisonError::into_inner)
-        }) + timeout
-    };
+    match tokio::time::timeout_at(deadline, &mut handle.0).await {
+        Ok(result) => {
+            if let Err(e) = result {
+                log::error!("Error awaiting task '{task_name}': {e:?}");
+            }
+            false
+        }
+        Err(_) => {
+            log::warn!("Task '{task_name}' still running at the close's deadline, aborting it");
+            handle.0.abort();
 
-    let mut expires_at = deadline();
-    loop {
-        if let Ok(result) = tokio::time::timeout_at(expires_at, &mut *task).await {
-            if let Err(e) = result
+            // An aborted task ends at its next await
+            if let Err(e) = (&mut handle.0).await
                 && !e.is_cancelled()
             {
                 log::error!("Error awaiting task '{task_name}': {e:?}");
             }
-
-            *handle = None;
-            return;
+            log_task_aborted(task_name);
+            true
         }
-
-        let next = deadline();
-        if next == expires_at {
-            // Keep the handle so a later close can join after cancellation
-            task.abort();
-            log::warn!("Aborting task '{task_name}' after {timeout:?} shutdown timeout");
-            return;
-        }
-
-        expires_at = next;
     }
 }
 

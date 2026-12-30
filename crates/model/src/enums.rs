@@ -360,6 +360,28 @@ pub enum BarAggregation {
     Year = 17,
     /// Based on fixed price movements (brick size).
     Renko = 18,
+    /// Based on a fixed price range (high minus low) measured in ticks.
+    Range = 19,
+    /// Based on a fixed price range (high minus low) measured in ticks, including the completing update.
+    RangeInclusive = 20,
+    /// Based on New York's session of each day, whose hours the data engine is configured with.
+    SessionNewYork = 21,
+    /// Based on London's session of each day, whose hours the data engine is configured with.
+    SessionLondon = 22,
+    /// Based on Asia's session of each day, whose hours the data engine is configured with.
+    SessionAsia = 23,
+}
+
+impl BarAggregation {
+    /// Returns whether a bar covers one session of a day: a day bar that leaves out what trades
+    /// outside the session's hours.
+    #[must_use]
+    pub const fn is_session(self) -> bool {
+        matches!(
+            self,
+            Self::SessionNewYork | Self::SessionLondon | Self::SessionAsia
+        )
+    }
 }
 
 /// The interval type for bar aggregation.
@@ -2900,8 +2922,13 @@ mod tests {
         "BarAggregation::Millisecond=MILLISECOND",
         "BarAggregation::Minute=MINUTE",
         "BarAggregation::Month=MONTH",
+        "BarAggregation::Range=RANGE",
+        "BarAggregation::RangeInclusive=RANGE_INCLUSIVE",
         "BarAggregation::Renko=RENKO",
         "BarAggregation::Second=SECOND",
+        "BarAggregation::SessionAsia=SESSION_ASIA",
+        "BarAggregation::SessionLondon=SESSION_LONDON",
+        "BarAggregation::SessionNewYork=SESSION_NEW_YORK",
         "BarAggregation::Tick=TICK",
         "BarAggregation::TickImbalance=TICK_IMBALANCE",
         "BarAggregation::TickRuns=TICK_RUNS",

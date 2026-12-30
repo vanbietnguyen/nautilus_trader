@@ -3126,6 +3126,11 @@ mod tests {
         ),
         cache_mutation("reset", CacheMutationRecoveryClass::SnapshotOwned, &[]),
         cache_mutation("dispose", CacheMutationRecoveryClass::SnapshotOwned, &[]),
+        cache_mutation(
+            "try_dispose",
+            CacheMutationRecoveryClass::SnapshotOwned,
+            &[],
+        ),
         cache_mutation("flush_db", CacheMutationRecoveryClass::SnapshotOwned, &[]),
         cache_mutation("add", CacheMutationRecoveryClass::SnapshotOwned, &[]),
         cache_mutation(

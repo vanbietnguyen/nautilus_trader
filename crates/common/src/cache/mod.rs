@@ -667,6 +667,12 @@ impl Cache {
     /// The loaded instrument closes, Greeks, and yield curves replace their corresponding maps in
     /// memory, including values added directly before the persistent cache is loaded.
     ///
+    /// With a database, the instruments held in memory are kept: each is added again through
+    /// [`Cache::add_instrument`] after the load (written to the database, its currencies added), so
+    /// one held in memory and in the database keeps the copy in memory, and one held only in the
+    /// database is loaded. Without a database, the instrument map is replaced by the empty one loaded,
+    /// and the instruments held in memory are dropped.
+    ///
     /// Order lists are not persisted, so they are rebuilt from the loaded orders that share an
     /// [`OrderListId`], except orders spawned by an execution algorithm. Members without a parent
     /// order come first, then members sort by `ts_init`, client order ID length, and client order
@@ -681,8 +687,8 @@ impl Cache {
     ///
     /// # Errors
     ///
-    /// Returns an error if loading cache data fails or a loaded yield curve fails
-    /// [`YieldCurve::validate`].
+    /// Returns an error if loading cache data fails, a loaded yield curve fails
+    /// [`YieldCurve::validate`], or an instrument held in memory cannot be added again.
     pub async fn cache_all(&mut self) -> anyhow::Result<()> {
         self.cache_all_inner(false).await
     }
@@ -728,7 +734,7 @@ impl Cache {
         self.defi.restore_currencies(&cache_map.currencies);
 
         self.currencies = cache_map.currencies;
-        self.instruments = cache_map.instruments;
+        let held = std::mem::replace(&mut self.instruments, cache_map.instruments);
         self.instrument_closes = cache_map.instrument_closes;
         *self.synthetics_mut() = cache_map.synthetics;
         self.greeks = cache_map.greeks;
@@ -745,6 +751,13 @@ impl Cache {
             .collect();
 
         self.orders_algorithm_handed_off.clear();
+
+        if self.database.is_some() {
+            for instrument in held.into_values() {
+                self.add_instrument(instrument)?;
+            }
+        }
+
         self.orders_purged.clear();
         self.restore_order_lists();
         self.restore_positions(cache_map.positions);
@@ -2013,13 +2026,22 @@ impl Cache {
     ///
     /// If closing the database connection fails, an error is logged.
     pub fn dispose(&mut self) {
-        self.reset();
-
-        if let Some(database) = &mut self.database
-            && let Err(e) = database.close()
-        {
-            log::error!("Failed to close database during dispose: {e}");
+        if let Err(e) = self.try_dispose() {
+            log::error!("Failed to close database during dispose: {e:#}");
         }
+    }
+
+    /// Disposes resources and reports a failed cache writer flush to the host.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database close error after completing the remaining cleanup.
+    pub fn try_dispose(&mut self) -> anyhow::Result<()> {
+        self.reset();
+        if let Some(database) = &mut self.database {
+            database.close()?;
+        }
+        Ok(())
     }
 
     /// Flushes the cache database, permanently removing the data the backing owns.

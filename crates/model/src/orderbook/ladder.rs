@@ -24,7 +24,7 @@ use std::{
 use nautilus_core::correctness::{CorrectnessError, CorrectnessResult};
 
 use crate::{
-    data::order::BookOrder,
+    data::order::{BookOrder, OrderId},
     enums::{BookType, OrderSide, RecordFlag},
     orderbook::BookLevel,
     types::{Price, Quantity},
@@ -149,6 +149,15 @@ impl BookLadder {
     #[allow(dead_code)]
     pub(crate) fn is_empty(&self) -> bool {
         self.levels.is_empty()
+    }
+
+    /// Returns the resting order with the `order_id`, if present.
+    #[must_use]
+    pub(crate) fn get_order(&self, order_id: OrderId) -> Option<&BookOrder> {
+        self.levels
+            .get(self.cache.get(&order_id)?)?
+            .orders
+            .get(&order_id)
     }
 
     #[must_use]

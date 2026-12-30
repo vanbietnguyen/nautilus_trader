@@ -1150,14 +1150,40 @@ pub fn publish_trade(topic: MStr<Topic>, trade: &TradeTick) {
 
 /// Publishes a bar to subscribers on a topic.
 pub fn publish_bar(topic: MStr<Topic>, bar: &Bar) {
+    publish_bar_in_scope(topic, bar, PublicationScope::enter());
+}
+
+/// Publishes a historical display bar immediately after its precomputed drawables.
+/// Only use this before subscribing the live bar consumers. The next historical group
+/// may already be ready in this callback, without an intervening dispatcher drain.
+pub fn publish_display_bar(topic: MStr<Topic>, bar: &Bar) {
     publish_typed(
         topic,
         &BAR_HANDLERS,
         |bus, h| bus.router_bars.fill_matching_handlers(topic, h),
         bar,
     );
-
     forward_to_external_egress(topic, BusPayloadType::Bar, bar);
+}
+
+/// Publishes an internal close that precedes the update that ended the bar (a non-inclusive range
+/// close, a time bar closed by a later tick) before subscribers receive that update.
+/// Forming bars and inclusive closes use the ordinary publication order.
+#[doc(hidden)]
+pub fn publish_range_close(topic: MStr<Topic>, bar: &Bar) {
+    publish_bar_in_scope(topic, bar, PublicationScope::range_close());
+}
+
+fn publish_bar_in_scope(topic: MStr<Topic>, bar: &Bar, scope: PublicationScope) {
+    publish_typed_in_scope(
+        &scope,
+        topic,
+        &BAR_HANDLERS,
+        |bus, h| bus.router_bars.fill_matching_handlers(topic, h),
+        bar,
+    );
+
+    super::external::forward_bar_to_external_egress(topic, bar);
 }
 
 /// Publishes a mark price update to subscribers on a topic.
@@ -1374,7 +1400,17 @@ fn publish_typed<T: 'static>(
     fill_fn: impl FnOnce(&mut MessageBus, &mut SmallVec<[TypedHandler<T>; HANDLER_BUFFER_CAP]>),
     message: &T,
 ) {
-    let _publication = PublicationScope::enter();
+    publish_typed_in_scope(&PublicationScope::enter(), topic, tls, fill_fn, message);
+}
+
+#[inline]
+fn publish_typed_in_scope<T: 'static>(
+    _publication: &PublicationScope,
+    topic: MStr<Topic>,
+    tls: &'static LocalKey<RefCell<SmallVec<[TypedHandler<T>; HANDLER_BUFFER_CAP]>>>,
+    fill_fn: impl FnOnce(&mut MessageBus, &mut SmallVec<[TypedHandler<T>; HANDLER_BUFFER_CAP]>),
+    message: &T,
+) {
     dispatch_tap_publish(topic, message);
 
     // Move only spilled storage to keep the empty inline buffer in place
@@ -1482,6 +1518,17 @@ pub fn send_response_envelope(message: &DataResponseEnvelope) {
     } else {
         log::debug!("Response handler not found for correlation_id '{correlation_id}'");
     }
+}
+
+/// Sends one part of a multi-part [`DataResponse`] to the registered correlation ID handler,
+/// leaving the handler registered for the parts that follow.
+///
+/// The last part is sent with [`send_response`], which removes the handler.
+pub fn send_response_part(correlation_id: &UUID4, message: &DataResponse) {
+    let source = (correlation_id != message.correlation_id()).then_some(*message.correlation_id());
+    let envelope = DataResponseEnvelope::new(message.clone(), false, source)
+        .with_correlation_id(*correlation_id);
+    send_response_envelope(&envelope);
 }
 
 /// Sends a quote tick to an endpoint handler.
@@ -3780,6 +3827,75 @@ mod tests {
         publish_trade("data.trades.TEST".into(), &trade);
 
         assert_eq!(received.borrow().len(), 1);
+    }
+
+    #[rstest]
+    fn queued_bar_egress_seals_each_group_after_its_subscribers() {
+        use crate::actor::{QueuedCallbackScope, drain_callbacks, queue_fixed_delivery};
+
+        let sent = install_capturing_external_egress(SerializationEncoding::Json);
+        let _scope = QueuedCallbackScope::enter();
+        let bar = Bar::default();
+        let topic = crate::msgbus::switchboard::get_bars_topic(bar.bar_type);
+        // History sends its own drawables before publishing each unsubscribed bar.
+        // A pending callback from a previous publication must not delay these bars.
+        queue_fixed_delivery((), |()| true);
+        for _ in 0..2 {
+            publish_trade("drawable".into(), &TradeTick::default());
+            publish_display_bar(topic, &bar);
+        }
+        assert_eq!(
+            sent.borrow()
+                .iter()
+                .map(|entry| entry.topic.as_str())
+                .collect::<Vec<_>>(),
+            ["drawable", topic.as_str(), "drawable", topic.as_str()]
+        );
+        sent.borrow_mut().clear();
+        // No queued receivers. The first close, next open and its close still share one wire order.
+        let forming = crate::msgbus::switchboard::get_bars_forming_topic(bar.bar_type);
+        publish_range_close(topic, &bar);
+        publish_bar(forming, &bar);
+        publish_bar(topic, &bar);
+        while drain_callbacks(1).unwrap() {}
+        assert_eq!(
+            sent.borrow()
+                .iter()
+                .map(|entry| entry.topic.as_str())
+                .collect::<Vec<_>>(),
+            [topic.as_str(), forming.as_str(), topic.as_str()]
+        );
+        sent.borrow_mut().clear();
+        subscribe_bars(
+            topic.into(),
+            TypedHandler::from(|_: &Bar| {
+                queue_fixed_delivery((), |()| {
+                    publish_trade("drawable".into(), &TradeTick::default());
+                    true
+                });
+            }),
+            None,
+        );
+        // Two closes can share both timestamps. Each seals only its own records.
+        publish_range_close(topic, &bar);
+        publish_bar(forming, &bar);
+        publish_bar(topic, &bar);
+        assert!(sent.borrow().is_empty());
+        while drain_callbacks(1).unwrap() {}
+        let sent = sent.borrow();
+        assert_eq!(
+            sent.iter()
+                .map(|entry| entry.topic.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "drawable",
+                topic.as_str(),
+                forming.as_str(),
+                "drawable",
+                topic.as_str()
+            ]
+        );
+        reset_message_bus();
     }
 
     #[rstest]

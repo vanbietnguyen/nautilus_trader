@@ -29,6 +29,7 @@ use nautilus_model::{
         close::InstrumentClose,
         option_chain::{OptionChainSlice, OptionGreeks, OptionStrikeData},
     },
+    enums::TradingState,
     events::{OrderEventAny, PositionEvent},
     identifiers::{ClientOrderId, InstrumentId},
     instruments::{Instrument, InstrumentAny},
@@ -80,6 +81,8 @@ impl Payload for SocketStateChanged {}
 impl Payload for TimeEvent {}
 
 impl Payload for TradeTick {}
+
+impl Payload for TradingState {}
 
 impl Payload for CustomData {
     fn heap_bytes(&self) -> usize {

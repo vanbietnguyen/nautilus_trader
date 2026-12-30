@@ -5794,7 +5794,16 @@ impl OrderMatchingEngine {
         position: Option<&Position>,
     ) -> anyhow::Result<Option<Quantity>> {
         if self.config.use_reduce_only && order.is_reduce_only() {
-            return Ok(Some(self.position_quantity_remaining(order, position)?));
+            let remaining = self.position_quantity_remaining(order, position)?;
+            // Only a native bracket child shares its parent's fills with its siblings
+            let is_bracket_child = self
+                .contingent_parent(order)
+                .is_some_and(|parent| Self::is_native_bracket_pair(&parent, order));
+
+            if is_bracket_child {
+                return Ok(Some(self.parent_capped_leaves(order, remaining)));
+            }
+            return Ok(Some(remaining));
         }
 
         Ok(None)
@@ -6348,7 +6357,23 @@ impl OrderMatchingEngine {
             let child = self
                 .order_snapshot(*id)
                 .ok_or_else(|| anyhow::anyhow!("Order {id} not found in cache"))?;
-            self.update_ouo_child_after_fill(&child, leaves_qty, &excluded);
+            let bracket_peer = self.config.use_reduce_only
+                && order.is_reduce_only()
+                && child.is_reduce_only()
+                && order.parent_order_id().is_some()
+                && order.parent_order_id() == child.parent_order_id()
+                && order.instrument_id() == child.instrument_id()
+                && order.strategy_id() == child.strategy_id()
+                && order.order_side() == child.order_side()
+                && self
+                    .contingent_parent(&child)
+                    .is_some_and(|parent| Self::is_native_bracket_pair(&parent, &child));
+            let leaves = if bracket_peer {
+                self.parent_capped_leaves(&child, leaves_qty)
+            } else {
+                leaves_qty
+            };
+            self.update_ouo_child_after_fill(&child, leaves, &excluded, bracket_peer);
         }
 
         Ok(())
@@ -6359,6 +6384,7 @@ impl OrderMatchingEngine {
         child: &OrderAny,
         leaves_qty: Quantity,
         excluded: &[ClientOrderId],
+        bracket_peer: bool,
     ) {
         if child.is_active_local()
             || self.contingent_order_is_closed(child)
@@ -6371,10 +6397,10 @@ impl OrderMatchingEngine {
         let child_filled_qty = self.engine_filled_qty(child);
         if normalized_leaves.is_zero() && !child.is_closed() {
             self.cancel_order_excluding(child, None, excluded);
-        } else if child_filled_qty >= normalized_leaves {
+        } else if !bracket_peer && child_filled_qty >= normalized_leaves {
             self.cancel_order(child, Some(false));
         } else {
-            self.update_contingent_quantity(child, leaves_qty, false);
+            self.update_contingent_quantity(child, leaves_qty, false, bracket_peer);
         }
     }
 
@@ -6531,20 +6557,56 @@ impl OrderMatchingEngine {
         Ok(())
     }
 
-    fn parent_capped_leaves(&self, order: &OrderAny, leaves: Quantity) -> Quantity {
-        let parent = if self.config.support_contingent_orders {
-            order
-                .parent_order_id()
-                .and_then(|id| self.order_snapshot(id))
-        } else {
-            None
-        };
+    fn contingent_parent(&self, order: &OrderAny) -> Option<OrderAny> {
+        if !self.config.support_contingent_orders {
+            return None;
+        }
 
-        parent.map_or(leaves, |parent| {
-            min(
-                leaves,
-                parent.filled_qty().saturating_sub(order.filled_qty()),
-            )
+        order
+            .parent_order_id()
+            .and_then(|id| self.order_snapshot(id))
+    }
+
+    // An exit of the same strategy on the parent's instrument, closing what the parent opened
+    fn is_native_bracket_pair(parent: &OrderAny, order: &OrderAny) -> bool {
+        parent.instrument_id() == order.instrument_id()
+            && parent.strategy_id() == order.strategy_id()
+            && parent.order_side() != order.order_side()
+    }
+
+    fn parent_capped_leaves(&self, order: &OrderAny, leaves: Quantity) -> Quantity {
+        self.contingent_parent(order).map_or(leaves, |parent| {
+            let mut remaining = self
+                .engine_filled_qty(&parent)
+                .saturating_sub(self.engine_filled_qty(order));
+
+            if Self::is_native_bracket_pair(&parent, order) {
+                let cache = self.cache.borrow();
+                for id in cache.iter_client_order_ids(
+                    None,
+                    Some(&order.instrument_id()),
+                    Some(&order.strategy_id()),
+                    None,
+                ) {
+                    if id == order.client_order_id() {
+                        continue;
+                    }
+
+                    let Some(child) = cache.order_ref(&id) else {
+                        continue;
+                    };
+
+                    if child.parent_order_id() == Some(parent.client_order_id())
+                        && child.order_side() == order.order_side()
+                    {
+                        // Include terminal and MARKET children, using native cumulative fills
+                        // even when their fill events have not reached the cache yet.
+                        remaining = remaining.saturating_sub(self.engine_filled_qty(&child));
+                    }
+                }
+            }
+
+            min(leaves, remaining)
         })
     }
 
@@ -7720,6 +7782,7 @@ impl OrderMatchingEngine {
                         &child_order,
                         parent_leaves_qty,
                         order.is_quote_quantity() && !self.instrument.is_inverse(),
+                        false,
                     );
                 }
             }
@@ -7731,6 +7794,7 @@ impl OrderMatchingEngine {
         order: &OrderAny,
         quantity: Quantity,
         is_quote_quantity: bool,
+        bracket_peer: bool,
     ) {
         if self.contingent_order_is_closed(order)
             || self.inflight_orders.contains(order.client_order_id())
@@ -7740,7 +7804,7 @@ impl OrderMatchingEngine {
 
         let target_leaves_qty = self.quantity_for_order(order, quantity);
         let filled_qty = self.engine_filled_qty(order);
-        if target_leaves_qty <= filled_qty {
+        if !bracket_peer && target_leaves_qty <= filled_qty {
             self.cancel_order(order, Some(false));
             return;
         }

@@ -117,10 +117,7 @@ mod serial_tests {
     fn redis_cache_config() -> RedisCacheConfig {
         RedisCacheConfig {
             host: Some("localhost".to_string()),
-            port: Some(
-                std::env::var("NAUTILUS_TEST_REDIS_PORT")
-                    .map_or(6379, |value| value.parse().unwrap()),
-            ),
+            port: Some(crate::test_redis_port()),
             connection_timeout: 1,
             number_of_retries: 0,
             ..Default::default()
@@ -140,6 +137,10 @@ mod serial_tests {
     #[case::empty_payload(Some(("synthetics:desk:Spread.SYNTH", "SET", "missing record")))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_redis_startup_cache_read(#[case] bad_record: Option<(&str, &str, &str)>) {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let mut writer = get_redis_cache_adapter().await.unwrap();
         let mut con = writer.database.con.clone();
@@ -209,6 +210,10 @@ mod serial_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_redis_startup_rejects_foreign_position_replay_trader() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let mut writer = get_redis_cache_adapter().await.unwrap();
         let trader_id = TraderId::new("test-trader");
@@ -263,6 +268,10 @@ mod serial_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_delimiter_bearing_keys_round_trip_through_redis_bulk_recovery() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let mut writer = get_redis_cache_adapter().await.unwrap();
         let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
@@ -372,6 +381,10 @@ mod serial_tests {
         #[values(SerializationEncoding::Json, SerializationEncoding::MsgPack)]
         encoding: SerializationEncoding,
     ) {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let trader_id = TraderId::from(format!("TRAIL-{}", UUID4::new()));
         let instance_id = UUID4::new();
@@ -661,6 +674,10 @@ mod serial_tests {
         order_type: OrderType,
         #[case] recovery: LastPriceRecovery,
     ) {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let reopened = recovery == LastPriceRecovery::Reopened;
         let inline_oto = recovery == LastPriceRecovery::InlineOto;
@@ -1072,6 +1089,10 @@ mod serial_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_trailing_stop_activation_is_cleared_on_order_reset_and_purge() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let trader_id = TraderId::from(format!("TRAIL-{}", UUID4::new()));
         let database = RedisCacheDatabase::new(
@@ -1156,6 +1177,10 @@ mod serial_tests {
         #[case] encoding: SerializationEncoding,
         #[values(false, true)] no_expiry: bool,
     ) {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let mut fixture: serde_json::Value =
             serde_json::from_str(include_str!("../../test_data/redis_cache_v1.json")).unwrap();
@@ -1423,6 +1448,10 @@ mod serial_tests {
         #[case] encoding: SerializationEncoding,
         #[values(false, true)] iso8601: bool,
     ) {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
 
         let config = CacheConfig {
@@ -1488,6 +1517,10 @@ mod serial_tests {
         #[case] load: u8,
         #[values(1, 2)] batch_size: usize,
     ) {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         ensure_stub_custom_data_registered();
 
@@ -1653,6 +1686,10 @@ mod serial_tests {
         #[values(false, true)] timer: bool,
         #[values(false, true)] purge_from_database: bool,
     ) {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let adapter = get_redis_cache_adapter().await.unwrap();
         let mut cache = Cache::new(None, Some(Box::new(adapter)));
@@ -1813,6 +1850,10 @@ mod serial_tests {
         #[values("none", "source", "destination")] reopen: &str,
         #[values(false, true)] void_fill: bool,
     ) {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let trader_id = TraderId::from(format!("flip-{}", UUID4::new()));
         let database = RedisCacheDatabase::new(
@@ -1882,6 +1923,10 @@ mod serial_tests {
         #[values(SerializationEncoding::Json, SerializationEncoding::MsgPack)]
         encoding: SerializationEncoding,
     ) {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let trader_id = TraderId::from(format!("lists-{}", UUID4::new()));
 
@@ -1952,6 +1997,10 @@ mod serial_tests {
         encoding: SerializationEncoding,
         #[values(ReplayMode::Fresh, ReplayMode::Carry, ReplayMode::Corrected)] mode: ReplayMode,
     ) {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let trader_id = TraderId::from(format!("reopen-{}", UUID4::new()));
 
@@ -1997,6 +2046,10 @@ mod serial_tests {
 
     #[tokio::test]
     async fn test_delete_order() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let adapter = get_redis_cache_adapter()
             .await
@@ -2063,6 +2116,10 @@ mod serial_tests {
 
     #[tokio::test]
     async fn test_delete_position() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let adapter = get_redis_cache_adapter()
             .await
@@ -2122,6 +2179,10 @@ mod serial_tests {
 
     #[tokio::test]
     async fn test_flush_database() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let mut adapter = get_redis_cache_adapter()
             .await
@@ -2141,6 +2202,10 @@ mod serial_tests {
     #[case::startup(true)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_redis_flush_reports_command_rejection(#[case] startup: bool) {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let mut con = create_redis_connection("cache-flush-test", &redis_cache_config())
             .await
@@ -2237,6 +2302,10 @@ mod serial_tests {
 
     #[tokio::test]
     async fn test_delete_operations_are_idempotent() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let adapter = get_redis_cache_adapter()
             .await
@@ -2262,6 +2331,10 @@ mod serial_tests {
     async fn test_account_event_writes_skip_repeat_and_purge_legacy_duplicates(
         #[case] encoding: SerializationEncoding,
     ) {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let trader_id = TraderId::from(format!("ACCOUNTS-{}", UUID4::new()));
         let mut adapter = connect_account_event_test(trader_id, encoding).await;
@@ -2350,6 +2423,10 @@ mod serial_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_account_event_purge_preserves_margin_snapshot_replay() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let trader_id = TraderId::from(format!("ACCOUNT-MARGINS-{}", UUID4::new()));
         let encoding = SerializationEncoding::Json;
@@ -2438,6 +2515,10 @@ mod serial_tests {
         #[values(AccountType::Cash, AccountType::Margin, AccountType::Wallet)]
         account_type: AccountType,
     ) {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let trader_id = TraderId::from(format!("ACCOUNTS-{}", UUID4::new()));
         let adapter = connect_account_event_test(trader_id, encoding).await;
@@ -2611,6 +2692,10 @@ mod serial_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_account_event_purge_keeps_newer_events_in_append_order() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let encoding = SerializationEncoding::Json;
         let trader_id = TraderId::from(format!("ACCOUNTS-{}", UUID4::new()));
@@ -2676,6 +2761,10 @@ mod serial_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_account_event_persistence_without_scripting_permissions() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let mut con = create_redis_connection("account-acl-test", &redis_cache_config())
             .await
@@ -2737,6 +2826,10 @@ mod serial_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_account_event_update_does_not_create_missing_list() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let trader_id = TraderId::from(format!("ACCOUNT-MISSING-{}", UUID4::new()));
         let mut adapter = connect_account_event_test(trader_id, SerializationEncoding::Json).await;
@@ -2758,6 +2851,10 @@ mod serial_tests {
         #[case] code: &str,
         #[case] delay: bool,
     ) {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let trader_id = TraderId::from(format!("ACCOUNT-CURRENCY-{}", UUID4::new()));
         let mut adapter = connect_account_event_test(trader_id, SerializationEncoding::Json).await;
@@ -2852,6 +2949,10 @@ mod serial_tests {
     )]
     #[tokio::test]
     async fn test_delete_order_cleans_up_indexes() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let adapter = get_redis_cache_adapter()
             .await
@@ -2997,6 +3098,10 @@ mod serial_tests {
 
     #[tokio::test]
     async fn test_delete_position_cleans_up_indexes() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let adapter = get_redis_cache_adapter()
             .await
@@ -3095,6 +3200,10 @@ mod serial_tests {
 
     #[tokio::test]
     async fn test_debug_real_index_deletion() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let adapter = get_redis_cache_adapter()
             .await
@@ -3183,6 +3292,10 @@ mod serial_tests {
     /// prevented time-based buffer flushing during idle periods.
     #[tokio::test]
     async fn test_buffer_flushes_on_interval_when_idle() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let trader_id = TraderId::from("test-trader");
         let instance_id = UUID4::new();
@@ -3233,6 +3346,10 @@ mod serial_tests {
     /// without waiting for a timer.
     #[tokio::test]
     async fn test_buffer_flushes_immediately_with_zero_interval() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let trader_id = TraderId::from("test-trader");
         let instance_id = UUID4::new();
@@ -3281,6 +3398,10 @@ mod serial_tests {
 
     #[tokio::test]
     async fn test_buffer_drains_on_close() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let trader_id = TraderId::from(format!("CLOSE-{}", UUID4::new()));
         let instance_id = UUID4::new();
@@ -3330,6 +3451,10 @@ mod serial_tests {
     #[case::partial_transaction(true)]
     #[tokio::test]
     async fn test_close_drains_while_redis_writes_make_progress(#[case] partial: bool) {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let id = UUID4::new();
         let trader_id = TraderId::from(format!("CLOSE-{id}"));
@@ -3395,6 +3520,10 @@ mod serial_tests {
 
     #[tokio::test]
     async fn test_close_drains_after_a_slow_redis_read_for_an_account_write() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let id = UUID4::new();
         let trader_id = TraderId::from(format!("CLOSE-{id}"));
@@ -3537,6 +3666,10 @@ mod serial_tests {
     #[case::exec_rejected(true)]
     #[tokio::test]
     async fn test_close_reports_failed_final_redis_batch(#[case] deny_exec: bool) {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let id = UUID4::new();
         let trader_id = TraderId::from(format!("CLOSE-{id}"));
@@ -3619,6 +3752,10 @@ mod serial_tests {
 
     #[tokio::test]
     async fn test_close_times_out_while_redis_writer_reconnects() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let id = UUID4::new();
         let username = format!("cache-close-{id}");
@@ -3728,6 +3865,10 @@ mod serial_tests {
     /// and identifier.
     #[tokio::test(flavor = "multi_thread")]
     async fn test_add_and_load_custom_data_roundtrip() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         ensure_stub_custom_data_registered();
         let adapter = get_redis_cache_adapter()
@@ -3770,6 +3911,10 @@ mod serial_tests {
     /// (identifier filter).
     #[tokio::test(flavor = "multi_thread")]
     async fn test_load_custom_data_filters_by_identifier() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         ensure_stub_custom_data_registered();
         let adapter = get_redis_cache_adapter()
@@ -3817,6 +3962,10 @@ mod serial_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_index_order_clients_batch_survives_restart() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let mut adapter = get_redis_cache_adapter()
             .await
@@ -3885,6 +4034,10 @@ mod serial_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_instrument_close_replacement_survives_restart() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let adapter = connect_redis_cache_adapter()
             .await
@@ -3936,6 +4089,10 @@ mod serial_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_greeks_and_yield_curve_persistence_is_explicitly_unsupported() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let mut adapter = connect_redis_cache_adapter().await.unwrap();
         let greeks =
             GreeksData::from_delta(InstrumentId::from("SPY.OPRA"), 0.625, 100.0, 123.into());
@@ -3974,6 +4131,10 @@ mod serial_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_restart_recovery_restores_order_indexes() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let adapter = get_redis_cache_adapter()
             .await
@@ -4437,6 +4598,10 @@ mod serial_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_add_and_update_wallet_account() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let mut adapter = get_redis_cache_adapter()
             .await
@@ -4490,6 +4655,10 @@ mod serial_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_update_order_appends_event_and_reloads_latest_state() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let adapter = get_redis_cache_adapter()
             .await
@@ -4559,6 +4728,10 @@ mod serial_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_add_order_replaces_event_log_with_initialized_event() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let adapter = get_redis_cache_adapter()
             .await
@@ -4637,6 +4810,10 @@ mod serial_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_add_position_replaces_event_log_for_reused_position_id() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let adapter = get_redis_cache_adapter()
             .await
@@ -4814,6 +4991,10 @@ mod serial_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_load_position_fails_on_duplicate_fill_or_missing_instrument() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let adapter = get_redis_cache_adapter()
             .await
@@ -4895,6 +5076,10 @@ mod serial_tests {
         #[case] encoding: SerializationEncoding,
         #[case] raw_quote_code: Option<&str>,
     ) {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let trader_id = TraderId::from(format!("void-replay-{}", UUID4::new()));
 
@@ -5028,6 +5213,10 @@ mod serial_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_load_position_uses_settlement_snapshot() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let adapter = get_redis_cache_adapter()
             .await
@@ -5097,6 +5286,10 @@ mod serial_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_update_order_appends_event_when_index_replay_fails() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let adapter = get_redis_cache_adapter()
             .await
@@ -5153,6 +5346,10 @@ mod serial_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_redis_loads_reject_snapshot_market_data_and_signals() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let adapter = get_redis_cache_adapter()
             .await
@@ -5259,6 +5456,10 @@ mod serial_tests {
     async fn test_lazy_instrument_load_registers_persisted_currencies(
         #[values(false, true)] sync: bool,
     ) {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let mut adapter = get_redis_cache_adapter().await.unwrap();
         let mut currency = unregistered_currency(if sync { "ZZQL1" } else { "ZZQL2" });
@@ -5297,6 +5498,10 @@ mod serial_tests {
     /// only if the stored currency reaches the registry first.
     #[tokio::test(flavor = "multi_thread")]
     async fn test_adapter_load_all_registers_a_stored_currency_before_its_dependents() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let adapter = get_redis_cache_adapter()
             .await
@@ -5340,6 +5545,10 @@ mod serial_tests {
     /// The query-level `load_all` registers the currency first as well.
     #[tokio::test(flavor = "multi_thread")]
     async fn test_queries_load_all_registers_a_stored_currency_before_its_dependents() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let adapter = get_redis_cache_adapter()
             .await
@@ -5396,6 +5605,10 @@ mod serial_tests {
         #[case] code: &str,
         #[case] lost_writes: usize,
     ) {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let trader_id = TraderId::from(format!("LOST-{}", UUID4::new()));
         let currency = unregistered_currency(code);
@@ -5466,6 +5679,10 @@ mod serial_tests {
     #[case::account("ZZLW8", true)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_record_write_keeps_a_stored_currency(#[case] code: &str, #[case] account: bool) {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let mut adapter = get_redis_cache_adapter().await.unwrap();
         let currency = unregistered_currency(code);
@@ -5513,6 +5730,10 @@ mod serial_tests {
     #[cfg(not(feature = "defi"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_refused_instrument_currency_write_keeps_other_buffered_writes() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let mut con = create_redis_connection("currency-acl-test", &redis_cache_config())
             .await
@@ -5602,6 +5823,10 @@ mod serial_tests {
     /// key after the collection prefix rather than its last segment.
     #[tokio::test(flavor = "multi_thread")]
     async fn test_load_all_round_trips_a_code_containing_the_delimiter() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let mut adapter = get_redis_cache_adapter()
             .await
@@ -5644,6 +5869,10 @@ mod serial_tests {
     async fn test_load_all_fails_on_a_record_filed_under_another_code(
         #[case] bare_code: Option<&str>,
     ) {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let adapter = get_redis_cache_adapter()
             .await
@@ -5686,6 +5915,10 @@ mod serial_tests {
     /// A stored record that describes an invalid currency fails the load rather than being skipped.
     #[tokio::test(flavor = "multi_thread")]
     async fn test_load_all_fails_on_an_invalid_currency_record() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let adapter = get_redis_cache_adapter()
             .await
@@ -5719,6 +5952,10 @@ mod serial_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_reference_data_round_trips() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let adapter = get_redis_cache_adapter()
             .await

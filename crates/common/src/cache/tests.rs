@@ -4105,6 +4105,17 @@ fn test_flush_db_when_empty(mut cache: Cache) {
 }
 
 #[rstest]
+fn test_try_dispose_reports_failed_writer() {
+    let database = SnapshotBlobTestDatabase {
+        fail_close: true,
+        ..Default::default()
+    };
+    let mut cache = Cache::new(None, Some(Box::new(database)));
+    let error = cache.try_dispose().unwrap_err();
+    assert_eq!(error.to_string(), "cache writer failed");
+}
+
+#[rstest]
 fn test_flush_db_returns_database_error() {
     let mut cache = Cache::new(None, Some(Box::new(SnapshotBlobTestDatabase::fail_flush())));
 
@@ -4160,6 +4171,54 @@ fn test_cache_all_overwrites_instrument_closes() {
     futures::executor::block_on(cache.cache_all()).unwrap();
 
     assert_eq!(cache.instrument_close(&instrument_id), Some(&persisted));
+}
+
+#[rstest]
+fn test_cache_all_keeps_the_instruments_held_in_memory(#[values(false, true)] reload: bool) {
+    let only_held = InstrumentAny::CurrencyPair(audusd_sim());
+    let only_stored = InstrumentAny::CurrencyPair(gbpusd_sim());
+    let held = usdjpy_idealpro();
+    let mut stored = held.clone();
+    stored.ts_init = UnixNanos::from(1);
+    let (held, stored) = (
+        InstrumentAny::CurrencyPair(held),
+        InstrumentAny::CurrencyPair(stored),
+    );
+    let database = SnapshotBlobTestDatabase {
+        instruments: AHashMap::from([
+            (only_stored.id(), only_stored.clone()),
+            (stored.id(), stored),
+        ]),
+        ..Default::default()
+    };
+    let calls = database.database_calls.clone();
+    let mut cache = Cache::default();
+    cache.add_instrument(only_held.clone()).unwrap();
+    cache.add_instrument(held.clone()).unwrap();
+    cache.set_database(Box::new(database));
+
+    if reload {
+        futures::executor::block_on(cache.reload()).unwrap();
+    } else {
+        futures::executor::block_on(cache.cache_all()).unwrap();
+    }
+
+    assert_eq!(cache.instrument(&only_held.id()), Some(&only_held));
+    let kept = cache.instrument(&held.id()).unwrap();
+    assert_eq!(
+        kept.ts_init(),
+        held.ts_init(),
+        "the copy held in memory wins"
+    );
+    assert_eq!(cache.instrument(&only_stored.id()), Some(&only_stored));
+    let written = calls.lock().metadata_writes.clone();
+    assert_eq!(
+        written
+            .iter()
+            .filter(|call| **call == "add_instrument")
+            .count(),
+        2
+    );
 }
 
 #[rstest]
@@ -16001,6 +16060,7 @@ struct SnapshotBlobTestDatabase {
     fail_add: bool,
     fail_add_currency: bool,
     fail_flush: bool,
+    fail_close: bool,
     fail_add_instrument_close: bool,
     fail_market_data: bool,
     fail_add_order: bool,
@@ -16133,6 +16193,7 @@ impl SnapshotBlobTestDatabase {
 #[async_trait::async_trait]
 impl CacheDatabaseAdapter for SnapshotBlobTestDatabase {
     fn close(&mut self) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.fail_close, "cache writer failed");
         Ok(())
     }
 
@@ -16148,6 +16209,7 @@ impl CacheDatabaseAdapter for SnapshotBlobTestDatabase {
         self.database_calls.lock().recovery_reads.push("load_all");
         Ok(CacheMap {
             currencies: self.currencies.clone(),
+            instruments: self.instruments.clone(),
             instrument_closes: self.instrument_closes.lock().clone(),
             greeks: self.greeks.lock().clone(),
             yield_curves: self.yield_curves.lock().clone(),

@@ -84,16 +84,20 @@ fn test_continuous_future_time_bars_preserve_boundary_ticks_across_segments(
         make_trade(pre_id, "100.00", 2, "pre-open", 10_500_000_000 + offset_ns),
         make_trade(pre_id, "101.00", 3, "pre-close", 11_000_000_000 + offset_ns),
     ];
-    engine.response(DataResponse::Trades(TradesResponse::new(
-        child.request_id,
-        client_id,
-        pre_id,
-        trades,
+    engine.response_envelope(DataResponseEnvelope::new(
+        DataResponse::Trades(TradesResponse::new(
+            child.request_id,
+            client_id,
+            pre_id,
+            trades,
+            None,
+            None,
+            UnixNanos::from(11_000_000_000 + offset_ns),
+            child.params,
+        )),
+        true,
         None,
-        None,
-        UnixNanos::from(11_000_000_000 + offset_ns),
-        child.params,
-    )));
+    ));
     assert_eq!(cache.borrow().bars(&bar_type), None);
     assert_eq!(saver.get_messages().len(), 0);
 
@@ -133,16 +137,20 @@ fn test_continuous_future_time_bars_preserve_boundary_ticks_across_segments(
     assert_eq!(saver.get_messages().len(), 0);
 
     let trade = make_trade(post_id, "99.00", 7, "post-last", 12_000_000_000 + offset_ns);
-    engine.response(DataResponse::Trades(TradesResponse::new(
-        child.request_id,
-        client_id,
-        post_id,
-        vec![trade],
+    engine.response_envelope(DataResponseEnvelope::new(
+        DataResponse::Trades(TradesResponse::new(
+            child.request_id,
+            client_id,
+            post_id,
+            vec![trade],
+            None,
+            None,
+            UnixNanos::from(12_000_000_000 + offset_ns),
+            child.params,
+        )),
+        true,
         None,
-        None,
-        UnixNanos::from(12_000_000_000 + offset_ns),
-        child.params,
-    )));
+    ));
 
     let last = Bar::new(
         bar_type,
@@ -245,24 +253,65 @@ fn test_continuous_future_request_adjusts_external_bars_across_transitions(
             .and_then(|params| params.get_str("continuous_future_parent_request_id")),
         Some(parent_id_str.as_str()),
     );
-    data_engine.response(DataResponse::Bars(BarsResponse::new(
-        child.request_id,
-        client_id,
-        child.single_bar_type().unwrap(),
-        vec![make_bar(
+    data_engine.response_envelope(DataResponseEnvelope::new(
+        DataResponse::Bars(BarsResponse::new(
+            child.request_id,
+            client_id,
             child.single_bar_type().unwrap(),
-            "100.00",
-            "101.00",
-            "99.00",
-            "100.50",
-            1,
-            minute(1),
-        )],
+            vec![make_bar(
+                child.single_bar_type().unwrap(),
+                "100.00",
+                "101.00",
+                "99.00",
+                "100.50",
+                1,
+                minute(1),
+            )],
+            None,
+            None,
+            UnixNanos::from(minute(1)),
+            child.params,
+        )),
+        true,
         None,
+    ));
+    // The close at the bar's stamp stays armed until the next segment's first bar
+    assert_eq!(
+        cache
+            .borrow()
+            .bar(&target_bar_type.standard())
+            .map(|bar| bar.open),
+        None
+    );
+
+    let child = recorded_bars_request(&recorder, 1);
+    assert_eq!(
+        child.single_bar_type().unwrap(),
+        BarType::from(format!("ESM24.GLBX-1-MINUTE-{price_type}-EXTERNAL").as_str())
+    );
+    data_engine.response_envelope(DataResponseEnvelope::new(
+        DataResponse::Bars(BarsResponse::new(
+            child.request_id,
+            client_id,
+            child.single_bar_type().unwrap(),
+            vec![make_bar(
+                child.single_bar_type().unwrap(),
+                "96.00",
+                "97.00",
+                "95.50",
+                "96.50",
+                2,
+                minute(2),
+            )],
+            None,
+            None,
+            UnixNanos::from(minute(2)),
+            child.params,
+        )),
+        true,
         None,
-        UnixNanos::from(minute(1)),
-        child.params,
-    )));
+    ));
+    // The first segment's bar, closed before this segment's first bar, keeps its adjustment
     assert_eq!(
         cache
             .borrow()
@@ -271,60 +320,33 @@ fn test_continuous_future_request_adjusts_external_bars_across_transitions(
         Some(Price::from("90.00"))
     );
 
-    let child = recorded_bars_request(&recorder, 1);
-    assert_eq!(
-        child.single_bar_type().unwrap(),
-        BarType::from(format!("ESM24.GLBX-1-MINUTE-{price_type}-EXTERNAL").as_str())
-    );
-    data_engine.response(DataResponse::Bars(BarsResponse::new(
-        child.request_id,
-        client_id,
-        child.single_bar_type().unwrap(),
-        vec![make_bar(
-            child.single_bar_type().unwrap(),
-            "96.00",
-            "97.00",
-            "95.50",
-            "96.50",
-            2,
-            minute(2),
-        )],
-        None,
-        None,
-        UnixNanos::from(minute(2)),
-        child.params,
-    )));
-    assert_eq!(
-        cache
-            .borrow()
-            .bar(&target_bar_type.standard())
-            .map(|bar| bar.open),
-        Some(Price::from("91.00"))
-    );
-
     let child = recorded_bars_request(&recorder, 2);
     assert_eq!(
         child.single_bar_type().unwrap(),
         BarType::from(format!("ESU24.GLBX-1-MINUTE-{price_type}-EXTERNAL").as_str())
     );
-    data_engine.response(DataResponse::Bars(BarsResponse::new(
-        child.request_id,
-        client_id,
-        child.single_bar_type().unwrap(),
-        vec![make_bar(
+    data_engine.response_envelope(DataResponseEnvelope::new(
+        DataResponse::Bars(BarsResponse::new(
+            child.request_id,
+            client_id,
             child.single_bar_type().unwrap(),
-            "106.00",
-            "107.00",
-            "105.50",
-            "106.50",
-            3,
-            minute(3),
-        )],
+            vec![make_bar(
+                child.single_bar_type().unwrap(),
+                "106.00",
+                "107.00",
+                "105.50",
+                "106.50",
+                3,
+                minute(3),
+            )],
+            None,
+            None,
+            UnixNanos::from(minute(3)),
+            child.params,
+        )),
+        true,
         None,
-        None,
-        UnixNanos::from(minute(3)),
-        child.params,
-    )));
+    ));
 
     let cached_bar = cache
         .borrow()
@@ -600,47 +622,82 @@ fn test_continuous_future_request_inserts_history_behind_newer_live_bar(
         child.single_bar_type().unwrap(),
         BarType::from("ESH24.GLBX-1-MINUTE-LAST-EXTERNAL")
     );
-    data_engine.response(DataResponse::Bars(BarsResponse::new(
-        child.request_id,
-        client_id,
+    data_engine.response_envelope(DataResponseEnvelope::new(
+        DataResponse::Bars(BarsResponse::new(
+            child.request_id,
+            client_id,
+            child.single_bar_type().unwrap(),
+            vec![
+                make_bar(
+                    child.single_bar_type().unwrap(),
+                    "100.00",
+                    "100.00",
+                    "100.00",
+                    "100.00",
+                    1,
+                    minute(0),
+                ),
+                make_bar(
+                    child.single_bar_type().unwrap(),
+                    "101.00",
+                    "101.00",
+                    "101.00",
+                    "101.00",
+                    1,
+                    minute(1),
+                ),
+            ],
+            None,
+            None,
+            UnixNanos::from(minute(1)),
+            child.params,
+        )),
+        true,
+        None,
+    ));
+
+    // The second segment is answered too, so the replay reaches the parent's end
+    let child = recorded_bars_request(&recorder, 1);
+    assert_eq!(
         child.single_bar_type().unwrap(),
-        vec![
-            make_bar(
+        BarType::from("ESM24.GLBX-1-MINUTE-LAST-EXTERNAL")
+    );
+    data_engine.response_envelope(DataResponseEnvelope::new(
+        DataResponse::Bars(BarsResponse::new(
+            child.request_id,
+            client_id,
+            child.single_bar_type().unwrap(),
+            vec![make_bar(
                 child.single_bar_type().unwrap(),
-                "100.00",
-                "100.00",
-                "100.00",
-                "100.00",
+                "96.00",
+                "96.00",
+                "96.00",
+                "96.00",
                 1,
-                minute(0),
-            ),
-            make_bar(
-                child.single_bar_type().unwrap(),
-                "101.00",
-                "101.00",
-                "101.00",
-                "101.00",
-                1,
-                minute(1),
-            ),
-        ],
+                minute(2),
+            )],
+            None,
+            None,
+            UnixNanos::from(minute(2)),
+            child.params,
+        )),
+        true,
         None,
-        None,
-        UnixNanos::from(minute(1)),
-        child.params,
-    )));
+    ));
 
     // the requested history is inserted behind the newer live bar
     let stamps: Vec<_> = cache
         .borrow()
         .bars(&standard)
         .map_or_default(|bars| bars.iter().map(|bar| bar.ts_event).collect());
+    // The first segment's bars close at 1 minute, before the second segment's bar; the parent's
+    // end (2 minutes) closes that one
     assert_eq!(
         stamps,
         vec![
             UnixNanos::from(minute(3)),
+            UnixNanos::from(minute(2)),
             UnixNanos::from(minute(1)),
-            UnixNanos::from(minute(0)),
         ],
     );
 }
@@ -704,51 +761,60 @@ fn test_continuous_future_request_applies_ratio_to_external_bars(
         .unwrap();
 
     let child = recorded_bars_request(&recorder, 0);
-    data_engine.response(DataResponse::Bars(BarsResponse::new(
-        child.request_id,
-        client_id,
-        child.single_bar_type().unwrap(),
-        vec![make_bar(
+    data_engine.response_envelope(DataResponseEnvelope::new(
+        DataResponse::Bars(BarsResponse::new(
+            child.request_id,
+            client_id,
             child.single_bar_type().unwrap(),
-            "100.00",
-            "101.00",
-            "99.00",
-            "100.50",
-            1,
-            minute(1),
-        )],
+            vec![make_bar(
+                child.single_bar_type().unwrap(),
+                "100.00",
+                "101.00",
+                "99.00",
+                "100.50",
+                1,
+                minute(1),
+            )],
+            None,
+            None,
+            UnixNanos::from(minute(1)),
+            child.params,
+        )),
+        true,
         None,
-        None,
-        UnixNanos::from(minute(1)),
-        child.params,
-    )));
+    ));
+    // The close at the bar's stamp stays armed until the next segment's first bar
     assert_eq!(
         cache
             .borrow()
             .bar(&target_bar_type.standard())
             .map(|bar| bar.open),
-        Some(Price::from("50.00"))
+        None
     );
 
     let child = recorded_bars_request(&recorder, 1);
-    data_engine.response(DataResponse::Bars(BarsResponse::new(
-        child.request_id,
-        client_id,
-        child.single_bar_type().unwrap(),
-        vec![make_bar(
+    data_engine.response_envelope(DataResponseEnvelope::new(
+        DataResponse::Bars(BarsResponse::new(
+            child.request_id,
+            client_id,
             child.single_bar_type().unwrap(),
-            "55.00",
-            "56.00",
-            "54.50",
-            "55.50",
-            2,
-            minute(2),
-        )],
+            vec![make_bar(
+                child.single_bar_type().unwrap(),
+                "55.00",
+                "56.00",
+                "54.50",
+                "55.50",
+                2,
+                minute(2),
+            )],
+            None,
+            None,
+            UnixNanos::from(minute(2)),
+            child.params,
+        )),
+        true,
         None,
-        None,
-        UnixNanos::from(minute(2)),
-        child.params,
-    )));
+    ));
 
     let cached_bar = cache
         .borrow()
@@ -1790,6 +1856,56 @@ fn test_subscribe_continuous_future_bars_dispatches_child_trade_subscription(
             .any(|name| name.starts_with("continuous-future-roll:")),
         "expected continuous-future-roll timer, found {timer_names:?}"
     );
+}
+
+#[rstest]
+fn test_continuous_future_quote_subscription_publishes_forming_bar(
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+) {
+    let _ = stub_msgbus;
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let pre_id = add_es_contract(&cache, "ESH24.GLBX", "ESH24");
+    let post_id = add_es_contract(&cache, "ESM24.GLBX", "ESM24");
+    let config = DataEngineConfig::builder()
+        .forming_bar_interval_ms(100)
+        .build();
+    let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+    let venue = Venue::from("GLBX");
+    let client = MockDataClient::new(Rc::clone(&clock), Rc::clone(&cache), client_id, Some(venue));
+    let engine = Rc::new(RefCell::new(DataEngine::new(
+        clock,
+        Rc::clone(&cache),
+        Some(config),
+    )));
+    DataEngine::register_msgbus_handlers(&engine);
+    let mut engine = engine.borrow_mut();
+    engine.register_client(
+        DataClientAdapter::new(client_id, Some(venue), true, true, Box::new(client)),
+        None,
+    );
+
+    let bar_type = BarType::from("ES.GLBX-2-TICK-BID-INTERNAL");
+    let topic = switchboard::get_bars_forming_topic(bar_type);
+    let (handler, saver) = get_typed_message_saving_handler::<Bar>(None);
+    msgbus::subscribe_bars(topic.into(), handler, None);
+    let sub = SubscribeBars::new(
+        bar_type,
+        Some(client_id),
+        Some(venue),
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        Some(continuous_future_transitions_params(10, pre_id, post_id)),
+    );
+    engine.execute(DataCommand::Subscribe(SubscribeCommand::Bars(sub)));
+    engine.process_data(Data::Quote(make_quote(pre_id, "100.00", "100.25", 1)));
+
+    let bars = saver.get_messages();
+    assert_eq!(bars.len(), 1);
+    assert_eq!(bars[0].bar_type, bar_type);
+    assert_eq!(bars[0].close, Price::from("105.00"));
+    assert!(cache.borrow().bar(&bar_type).is_none());
 }
 
 #[rstest]

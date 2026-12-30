@@ -1782,8 +1782,8 @@ impl PyStrategy {
 
     /// Modifies an order.
     ///
-    /// For algorithm orders, the native strategy uses the cached execution client when
-    /// `client_id` is omitted. After dispatch, modifications go through risk even if the
+    /// When `client_id` is omitted, the native strategy routes the command to the execution
+    /// client cached for the order. After dispatch, modifications go through risk even if the
     /// execution client has yet to acknowledge the order.
     ///
     /// A supplied `quantity`, `price`, or `trigger_price` counts as an update if it differs from

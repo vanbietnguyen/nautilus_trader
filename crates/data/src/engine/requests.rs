@@ -42,6 +42,16 @@ const CONTINUOUS_FUTURE_ADJUSTMENT_MODE: &str = "continuous_future_adjustment_mo
 const LAST_POST_INSTRUMENT_ID: &str = "last_post_instrument_id";
 const FIRST_PRE_INSTRUMENT_ID: &str = "first_pre_instrument_id";
 const BAR_TYPES: &str = "bar_types";
+pub(super) const INTERLEAVE: &str = "interleave";
+/// The request parameter naming a filter expression, which leaves rows of the window out.
+pub(super) const FILTER_EXPR: &str = "filter_expr";
+const QUOTES: &str = "quotes";
+pub(super) const QUOTES_REFUSED: &str = "Cannot answer the quotes of a `quotes` request";
+const QUOTES_AT: &str = "quotes_at";
+const UNSIDED_TRADES: &str = "unsided_trades";
+pub(super) const QUOTES_AT_REFUSED: &str =
+    "Cannot keep only the quotes a `quotes_at` request reads";
+pub(super) const INTERLEAVE_REFUSED: &str = "Cannot answer an `interleave` request in live order";
 
 #[derive(Clone, Debug)]
 pub(super) struct RequestBarAggregation {
@@ -56,6 +66,10 @@ pub(super) struct RequestBarAggregation {
     pub(super) end_ns: Option<UnixNanos>,
     /// Instruments with data missing at the end of the last window, which no client can fetch.
     pub(super) unfetched: AHashSet<InstrumentId>,
+    /// Answer a trades request as trades and aggregated bars parts in live order (admitted by
+    /// `DataEngine::admit_interleave`; what callers get is documented on
+    /// `DataActor::request_trades`, `nautilus_common::actor`).
+    pub(super) interleave: bool,
 }
 
 impl RequestBarAggregation {
@@ -281,17 +295,7 @@ pub(super) fn request_bar_aggregation_from_params(
         return Ok(None);
     };
 
-    let values = value
-        .as_array()
-        .context("`bar_types` request parameter must be an array")?;
-    let mut bar_types = Vec::with_capacity(values.len());
-    for value in values {
-        let raw = value
-            .as_str()
-            .context("`bar_types` request parameter must contain strings")?;
-        bar_types
-            .push(BarType::from_str(raw).context("failed to parse `bar_types` request parameter")?);
-    }
+    let bar_types = parse_bar_types(value)?;
 
     if bar_types.is_empty() {
         return Ok(None);
@@ -315,6 +319,7 @@ pub(super) fn request_bar_aggregation_from_params(
 
     let update_subscriptions = params.get_bool("update_subscriptions").unwrap_or(false);
     let skip_first_non_full_bar = params.get_bool("skip_first_non_full_bar");
+    let interleave = params.get_bool(INTERLEAVE).unwrap_or(false);
 
     Ok(Some(RequestBarAggregation {
         bar_types: unique_bar_types,
@@ -326,7 +331,130 @@ pub(super) fn request_bar_aggregation_from_params(
         requested_ns: UnixNanos::default(),
         end_ns: None,
         unfetched: AHashSet::new(),
+        interleave,
     }))
+}
+
+fn parse_bar_types(value: &Value) -> anyhow::Result<Vec<BarType>> {
+    let values = value
+        .as_array()
+        .context("`bar_types` request parameter must be an array")?;
+    let mut bar_types = Vec::with_capacity(values.len());
+    for value in values {
+        let raw = value
+            .as_str()
+            .context("`bar_types` request parameter must contain strings")?;
+        bar_types
+            .push(BarType::from_str(raw).context("failed to parse `bar_types` request parameter")?);
+    }
+    Ok(bar_types)
+}
+
+/// Returns whether `req` is a trades request that sets `quotes`: its catalog leg, and its client
+/// for the parts the catalog does not cover, also answer the instrument's quotes, delivered with
+/// its trades in one time order.
+///
+/// Only an admitted request reaches its legs: one that cannot carry its quotes is refused first
+/// (see [`carries_quotes`]). What callers get, and every refusal, is documented on
+/// `DataActor::request_trades` (`nautilus_common::actor`).
+pub(super) fn sets_quotes(req: &RequestCommand) -> bool {
+    matches!(req, RequestCommand::Trades(_))
+        && request_params(req).and_then(|params| params.get_bool(QUOTES)) == Some(true)
+}
+
+/// Returns whether `req` is a trades request whose `quotes` param is present and not `false`
+/// (set, or not a boolean): the engine admits it on its whole route and plan before anything of
+/// it runs, and refuses it by name when it cannot carry its quotes.
+pub(super) fn carries_quotes(req: &RequestCommand) -> bool {
+    matches!(req, RequestCommand::Trades(_))
+        && request_params(req)
+            .and_then(|params| params.get(QUOTES))
+            .is_some_and(|value| value.as_bool() != Some(false))
+}
+
+/// Which quotes of a `quotes` request's merged answer are sent (its `quotes_at` param, see
+/// [`admit_quotes_at`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum QuotesAt {
+    /// Every quote (without the param).
+    Every,
+    /// Only the quote in force at each trade without an aggressor, and each instrument's last.
+    UnsidedTrades,
+}
+
+/// Returns which quotes the merged answer of `req`, an admitted `quotes` request, sends.
+pub(super) fn quotes_at(req: Option<&RequestCommand>) -> QuotesAt {
+    let value = req
+        .and_then(request_params)
+        .and_then(|params| params.get(QUOTES_AT));
+
+    match value.and_then(Value::as_str) {
+        Some(UNSIDED_TRADES) => QuotesAt::UnsidedTrades,
+        _ => QuotesAt::Every,
+    }
+}
+
+/// Admits a request that sets `quotes_at`, or refuses it with a reason naming the first shape
+/// whose quotes cannot be left out. Without the param the request is admitted at once, unread.
+///
+/// # Errors
+///
+/// Returns an error if the request sets `quotes_at` and:
+/// - The value is not `"unsided_trades"`.
+/// - It is not a trades request that sets `quotes` (no merged answer to keep quotes of).
+/// - A bar type in its `bar_types` is not priced from `LAST` (its builder reads every quote).
+///   The error names the first. A `bar_types` that does not parse is admitted here and fails
+///   later with the error it gets without the param.
+/// - It has no `start`: its bar clock would start at the answer's first record, which may be a
+///   quote the request leaves out, so its bars could differ from the whole answer's.
+pub(super) fn admit_quotes_at(req: &RequestCommand) -> anyhow::Result<()> {
+    let params = request_params(req);
+    let Some(value) = params.and_then(|params| params.get(QUOTES_AT)) else {
+        return Ok(());
+    };
+
+    if value.as_str() != Some(UNSIDED_TRADES) {
+        anyhow::bail!(
+            "{QUOTES_AT_REFUSED}: `quotes_at` must be \"{UNSIDED_TRADES}\", received {value}"
+        );
+    }
+
+    if !carries_quotes(req) {
+        anyhow::bail!(
+            "{QUOTES_AT_REFUSED}: only a trades request that sets `quotes` can set `quotes_at`"
+        );
+    }
+
+    if let Ok(Some(state)) = request_bar_aggregation_from_params(params)
+        && let Some(bar_type) = state
+            .bar_types
+            .iter()
+            .find(|bar_type| bar_type.spec().price_type != PriceType::Last)
+    {
+        anyhow::bail!(
+            "{QUOTES_AT_REFUSED}: its bar type {bar_type} is not priced from `LAST`, so its \
+             builder reads every quote"
+        );
+    }
+
+    if matches!(req, RequestCommand::Trades(cmd) if cmd.start.is_none()) {
+        anyhow::bail!(
+            "{QUOTES_AT_REFUSED}: it has no `start`, so its bar clock would start at the \
+             answer's first record, which may be a quote it leaves out"
+        );
+    }
+
+    Ok(())
+}
+
+/// Returns the failure reason of a request that builds bars when no source covers `[start, end]`
+/// of its window, the first such part, for `cause`.
+pub(super) fn uncovered_window_reason(start: UnixNanos, end: UnixNanos, cause: &str) -> String {
+    format!(
+        "No source covers {} to {} of the request's window: {cause}",
+        start.to_datetime_utc(),
+        end.to_datetime_utc(),
+    )
 }
 
 pub(super) fn time_zone_from_params(params: Option<&Params>) -> anyhow::Result<Option<TimeZone>> {
@@ -562,6 +690,7 @@ fn parse_continuous_future(
             requested_ns: UnixNanos::default(),
             end_ns: None,
             unfetched: AHashSet::new(),
+            interleave: false,
         },
         transitions,
         adjustment_mode,

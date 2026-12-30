@@ -49,7 +49,7 @@ mod serial_tests {
     fn redis_cache_config() -> RedisCacheConfig {
         RedisCacheConfig {
             host: Some("localhost".to_string()),
-            port: Some(6379),
+            port: Some(crate::test_redis_port()),
             connection_timeout: 1,
             number_of_retries: 0,
             ..Default::default()
@@ -84,6 +84,10 @@ mod serial_tests {
 
     #[tokio::test]
     async fn test_scan_keys_empty_database() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let mut con = get_redis_connection().await;
 
@@ -98,6 +102,10 @@ mod serial_tests {
 
     #[tokio::test]
     async fn test_scan_keys_with_matching_keys() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let mut con = get_redis_connection().await;
 
@@ -128,6 +136,10 @@ mod serial_tests {
 
     #[tokio::test]
     async fn test_scan_keys_handles_large_dataset() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let mut con = get_redis_connection().await;
 
@@ -161,6 +173,10 @@ mod serial_tests {
 
     #[tokio::test]
     async fn test_read_bulk_empty_keys() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let con = get_redis_connection().await;
         let keys: Vec<String> = vec![];
@@ -172,6 +188,10 @@ mod serial_tests {
 
     #[tokio::test]
     async fn test_read_bulk_single_key() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let mut con = get_redis_connection().await;
 
@@ -192,6 +212,10 @@ mod serial_tests {
 
     #[tokio::test]
     async fn test_read_bulk_multiple_keys() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let mut con = get_redis_connection().await;
 
@@ -216,6 +240,10 @@ mod serial_tests {
 
     #[tokio::test]
     async fn test_read_bulk_with_missing_keys() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let mut con = get_redis_connection().await;
 
@@ -242,6 +270,10 @@ mod serial_tests {
 
     #[tokio::test]
     async fn test_read_bulk_performance_vs_individual() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let mut con = get_redis_connection().await;
 
@@ -290,6 +322,10 @@ mod serial_tests {
 
     #[tokio::test]
     async fn test_load_currencies_empty() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let (database, trader_key) = setup_test_database().await;
 
@@ -306,6 +342,10 @@ mod serial_tests {
 
     #[tokio::test]
     async fn test_load_currencies_with_bulk_loading() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let (database, trader_key) = setup_test_database().await;
 
@@ -364,6 +404,10 @@ mod serial_tests {
 
     #[tokio::test]
     async fn test_serialize_deserialize_payload() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let currency = Currency::USD();
 
@@ -389,6 +433,10 @@ mod serial_tests {
 
     #[tokio::test]
     async fn test_read_bulk_handles_very_large_keys() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let mut con = get_redis_connection().await;
 
@@ -413,6 +461,10 @@ mod serial_tests {
 
     #[tokio::test]
     async fn test_read_bulk_batched() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let mut con = get_redis_connection().await;
 
@@ -443,6 +495,10 @@ mod serial_tests {
 
     #[tokio::test]
     async fn test_read_bulk_batched_zero_batch_size_error() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let con = get_redis_connection().await;
         let keys: Vec<String> = vec!["key1".to_string(), "key2".to_string()];
@@ -460,6 +516,10 @@ mod serial_tests {
 
     #[tokio::test]
     async fn test_scan_keys_with_special_characters() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let mut con = get_redis_connection().await;
 
@@ -486,6 +546,10 @@ mod serial_tests {
 
     #[tokio::test]
     async fn test_load_currency_single() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let (database, trader_key) = setup_test_database().await;
 
@@ -530,6 +594,10 @@ mod serial_tests {
 
     #[tokio::test]
     async fn test_load_currency_not_found() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let (database, trader_key) = setup_test_database().await;
 
@@ -547,6 +615,10 @@ mod serial_tests {
 
     #[tokio::test]
     async fn test_load_custom_data_roundtrip_and_sorting() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         ensure_stub_custom_data_registered();
         let (database, trader_key) = setup_test_database().await;
@@ -585,6 +657,10 @@ mod serial_tests {
 
     #[tokio::test]
     async fn test_load_custom_data_filters_by_identifier() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         ensure_stub_custom_data_registered();
         let (database, trader_key) = setup_test_database().await;
@@ -624,6 +700,10 @@ mod serial_tests {
 
     #[tokio::test]
     async fn test_load_custom_data_filters_by_metadata() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         ensure_stub_custom_data_registered();
         let (database, trader_key) = setup_test_database().await;
@@ -663,6 +743,10 @@ mod serial_tests {
 
     #[tokio::test]
     async fn test_load_custom_data_skips_unregistered_payloads() {
+        if crate::skip_without_test_redis() {
+            return;
+        }
+
         let _guard = redis_test_mutex().lock().await;
         let (database, trader_key) = setup_test_database().await;
 

@@ -21,6 +21,18 @@ use nautilus_model::{
 };
 use serde::{Deserialize, Serialize};
 
+/// The hours of the day a session bar covers, within one local day.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BarSessionWindow {
+    /// The IANA time zone of `open` and `close`.
+    pub time_zone: String,
+    /// The first instant in the session, from local midnight.
+    pub open: Duration,
+    /// The first instant after the session, from the same midnight.
+    pub close: Duration,
+}
+
 /// Configuration for `DataEngine` instances.
 #[cfg_attr(
     feature = "python",
@@ -54,8 +66,22 @@ pub struct DataEngineConfig {
     /// A dictionary mapping time bar aggregations to their origin time offsets.
     #[builder(default)]
     pub time_bars_origin_offset: HashMap<BarAggregation, Duration>,
+    /// The hours of each session bar aggregation. One without hours here cannot be aggregated.
+    #[builder(default)]
+    pub time_bars_session_windows: HashMap<BarAggregation, BarSessionWindow>,
     /// The IANA time zone for day and longer bars, defaulting to UTC.
     pub time_bars_time_zone: Option<String>,
+    /// Minimum interval in milliseconds between live snapshots of the same forming bar.
+    ///
+    /// Defaults to `None` (disabled, with no snapshot work). When enabled, live bar handlers
+    /// publish on `data.bars.forming.<bar_type>` via `msgbus::publish_bar`, bypassing the cache
+    /// and indicators. The interval uses input initialization timestamps. Each newly opened
+    /// bar can publish immediately, and `Some(0)` publishes on every applied update that leaves
+    /// a forming bar.
+    ///
+    /// Wildcard `data.bars.*` subscribers such as `SandboxExecutionClient` match this topic.
+    /// Enable only on chart or display nodes without a sandbox execution client.
+    pub forming_bar_interval_ms: Option<u64>,
     /// If data objects timestamp sequencing will be validated and handled.
     #[builder(default)]
     pub validate_data_sequence: bool,

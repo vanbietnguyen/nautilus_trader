@@ -23,6 +23,7 @@ use databento::{
         self,
         decode::{AsyncDbnDecoder, DbnMetadata},
     },
+    error::ApiError,
     historical::timeseries::GetRangeParams,
 };
 use indexmap::IndexMap;
@@ -34,13 +35,18 @@ use nautilus_model::{
     instruments::{Instrument, InstrumentAny},
 };
 use reqwest::{ClientBuilder, Url, redirect::Policy};
+use time::{
+    OffsetDateTime, PrimitiveDateTime,
+    format_description::well_known::{Iso8601, Rfc3339},
+};
 use tokio::io::AsyncReadExt;
 
 use crate::{
     common::{Credential, get_date_time_range, ohlcv_schema_from_aggregation},
     decode::{
-        MboDeltaBuffer, decode_imbalance_msg, decode_instrument_def_msg, decode_mbo_msg,
-        decode_mbp10_msg, decode_record, decode_statistics_msg, decode_status_msg,
+        DatabentoDecodeConfig, MboDeltaBuffer, TsEventSource, decode_imbalance_msg,
+        decode_instrument_def_msg, decode_mbo_msg, decode_mbp10_msg, decode_record,
+        decode_record_with_config, decode_statistics_msg, decode_status_msg,
         is_supported_stat_type, skip_glbx_outright_without_multiplier,
     },
     symbology::{
@@ -49,6 +55,99 @@ use crate::{
     },
     types::{DatabentoImbalance, DatabentoPublisher, DatabentoStatistics, PublisherId},
 };
+
+/// The decode config of a range stamped from `ts_event_source`: none for the receive time, so
+/// such a range decodes as [`decode_record`] does.
+pub(crate) fn ts_event_decode_config(
+    ts_event_source: TsEventSource,
+) -> Option<DatabentoDecodeConfig> {
+    (ts_event_source == TsEventSource::Exchange).then(|| DatabentoDecodeConfig {
+        ts_event_source,
+        ..DatabentoDecodeConfig::default()
+    })
+}
+
+/// Decodes one record of a trades range into its trade, if it carries one, as the range does:
+/// `ts_init` is the record's `ts_recv`.
+///
+/// # Errors
+///
+/// Returns an error if the record fails to decode or decodes to data other than a trade.
+pub(crate) fn decode_range_trade(
+    record: &dbn::RecordRef,
+    instrument_id: InstrumentId,
+    price_precision: u8,
+    decode_config: Option<&DatabentoDecodeConfig>,
+) -> anyhow::Result<Option<TradeTick>> {
+    let (data, data2) = decode_record_with_config(
+        record,
+        instrument_id,
+        price_precision,
+        None,
+        true,
+        true,
+        decode_config,
+    )?;
+
+    match (data, data2) {
+        (Some(Data::Trade(trade)), _) | (_, Some(Data::Trade(trade))) => Ok(Some(trade)),
+        (Some(_) | None, None) => Ok(None),
+        (None, Some(data)) | (Some(data), Some(_)) => {
+            anyhow::bail!("Invalid data element not `TradeTick`, was {data:?}")
+        }
+    }
+}
+
+/// Decodes one record of a quotes range into its quote, as the range does: none when its bid or
+/// ask price is undefined; `ts_init` is the record's `ts_recv`.
+///
+/// # Errors
+///
+/// Returns an error if the record fails to decode or decodes to data other than a quote.
+pub(crate) fn decode_range_quote(
+    record: &dbn::RecordRef,
+    instrument_id: InstrumentId,
+    price_precision: u8,
+    decode_config: Option<&DatabentoDecodeConfig>,
+) -> anyhow::Result<Option<QuoteTick>> {
+    let (data, _) = decode_record_with_config(
+        record,
+        instrument_id,
+        price_precision,
+        None,
+        false, // Don't include trades
+        true,
+        decode_config,
+    )?;
+
+    match data {
+        Some(Data::Quote(quote)) => Ok(Some(quote)),
+        None => Ok(None),
+        _ => anyhow::bail!("Invalid data element not `QuoteTick`, was {data:?}"),
+    }
+}
+
+/// The available end a range was clamped to, which it excludes; none when it was not clamped.
+fn clamped_end(range_end: RangeEnd) -> anyhow::Result<Option<UnixNanos>> {
+    range_end
+        .clamped
+        .then(|| offset_date_time_to_unix_nanos(range_end.end))
+        .transpose()
+}
+
+/// Where a range with no data yet stops short: the available end the API named, or `start`.
+fn unavailable_from(
+    available_end: Option<OffsetDateTime>,
+    start: UnixNanos,
+) -> anyhow::Result<UnixNanos> {
+    available_end.map_or(Ok(start), offset_date_time_to_unix_nanos)
+}
+
+/// Databento API error case for a range whose `start` is after the dataset's available end.
+const DATA_START_AFTER_AVAILABLE_END: &str = "data_start_after_available_end";
+
+/// Databento API error case for a range whose `end` is after the dataset's available end.
+const DATA_END_AFTER_AVAILABLE_END: &str = "data_end_after_available_end";
 
 /// Core Databento historical client for fetching historical market data.
 ///
@@ -77,6 +176,48 @@ pub struct RangeQueryParams {
     pub end: Option<UnixNanos>,
     pub limit: Option<u64>,
     pub price_precision: Option<u8>,
+}
+
+/// The end a timeseries range was asked through, which Databento excludes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RangeEnd {
+    /// The requested end, or the dataset's available end when the request was clamped to it.
+    pub end: OffsetDateTime,
+    /// Whether the request's end was clamped to the dataset's available end.
+    pub clamped: bool,
+}
+
+/// What a timeseries range was answered with.
+enum RangeAnswer<D> {
+    /// The range's records, with the end it was asked through.
+    Data(D, RangeEnd),
+    /// No data yet within the range; the dataset's available end when the API named one.
+    Unavailable(Option<OffsetDateTime>),
+}
+
+/// The trade ticks of a range, with where the range really ended.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TradesRange {
+    pub trades: Vec<TradeTick>,
+    /// The dataset's available end, which it excludes, when the request's end was clamped to it.
+    pub available_end: Option<UnixNanos>,
+    /// The exchange time of the last trade decoded: its record header's `ts_event`, where the
+    /// tick's `ts_event` is the record's `ts_recv`.
+    pub last_trade_exchange_ts: Option<UnixNanos>,
+    /// When the dataset had no data yet anywhere in the range: its available end, or the
+    /// range's start when the API named none.
+    pub unavailable_from: Option<UnixNanos>,
+}
+
+/// The quote ticks of a range, with where the range really ended (as [`TradesRange`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct QuotesRange {
+    pub quotes: Vec<QuoteTick>,
+    /// The dataset's available end, which it excludes, when the request's end was clamped to it.
+    pub available_end: Option<UnixNanos>,
+    /// When the dataset had no data yet anywhere in the range: its available end, or the
+    /// range's start when the API named none.
+    pub unavailable_from: Option<UnixNanos>,
 }
 
 /// Result containing dataset date range information.
@@ -292,6 +433,101 @@ impl DatabentoHistoricalClient {
         })
     }
 
+    /// Requests a timeseries range, clamping its end to the data the dataset has available.
+    ///
+    /// Databento Historical lags real time, so a request ending at the current time can be
+    /// rejected with `data_end_after_available_end`. Such a request is retried once with its
+    /// end clamped to the available end, taken from the error payload or, when the payload
+    /// lacks it, from the dataset range. Returns the decoder with the end it was asked through,
+    /// or `None` when the dataset has no data yet within the requested range.
+    async fn get_range_clamped(
+        &self,
+        range_params: GetRangeParams,
+    ) -> anyhow::Result<Option<(AsyncDbnDecoder<impl AsyncReadExt + Unpin>, RangeEnd)>> {
+        Ok(match self.get_range_answer(range_params).await? {
+            RangeAnswer::Data(decoder, end) => Some((decoder, end)),
+            RangeAnswer::Unavailable(_) => None,
+        })
+    }
+
+    /// Requests a timeseries range as [`Self::get_range_clamped`] does, saying, when the dataset
+    /// has no data yet within the range, the available end it named: the
+    /// `data_start_after_available_end` error's payload `available_end` (no other request is
+    /// made for it), or the available end found for a range wholly at or after it.
+    async fn get_range_answer(
+        &self,
+        mut range_params: GetRangeParams,
+    ) -> anyhow::Result<RangeAnswer<AsyncDbnDecoder<impl AsyncReadExt + Unpin>>> {
+        let mut client = (*self.inner).clone();
+        let api_err = match client.timeseries().get_range(&range_params).await {
+            Ok(decoder) => {
+                let end = RangeEnd {
+                    end: range_params.date_time_range.end,
+                    clamped: false,
+                };
+                return Ok(RangeAnswer::Data(decoder, end));
+            }
+            Err(databento::Error::Api(api_err)) => api_err,
+            Err(e) => anyhow::bail!("Failed to get range: {e}"),
+        };
+
+        match api_err.case.as_deref() {
+            Some(DATA_START_AFTER_AVAILABLE_END) => {
+                log::info!(
+                    "No {} {} data available yet from {}: {}",
+                    range_params.dataset,
+                    range_params.schema,
+                    range_params.date_time_range.start,
+                    api_err.message,
+                );
+                return Ok(RangeAnswer::Unavailable(payload_available_end(&api_err)));
+            }
+            Some(DATA_END_AFTER_AVAILABLE_END) => {}
+            _ => anyhow::bail!("Failed to get range: {}", databento::Error::Api(api_err)),
+        }
+
+        let Some(available_end) = available_end(&mut client, &range_params, &api_err).await else {
+            anyhow::bail!("Failed to get range: {}", databento::Error::Api(api_err));
+        };
+        let requested = &range_params.date_time_range;
+
+        if available_end <= requested.start {
+            log::info!(
+                "No {} {} data available yet from {}: available end is {available_end}",
+                range_params.dataset,
+                range_params.schema,
+                requested.start,
+            );
+            return Ok(RangeAnswer::Unavailable(Some(available_end)));
+        }
+
+        if available_end >= requested.end {
+            anyhow::bail!("Failed to get range: {}", databento::Error::Api(api_err));
+        }
+
+        log::info!(
+            "Clamping {} {} request end from {} to available end {available_end}",
+            range_params.dataset,
+            range_params.schema,
+            requested.end,
+        );
+        range_params.date_time_range.end = available_end;
+
+        let end = RangeEnd {
+            end: available_end,
+            clamped: true,
+        };
+
+        client
+            .timeseries()
+            .get_range(&range_params)
+            .await
+            .map(|decoder| RangeAnswer::Data(decoder, end))
+            .map_err(|e| {
+                anyhow::anyhow!("Failed to get range after clamping end to {available_end}: {e}")
+            })
+    }
+
     /// Fetches instrument definitions for the given parameters.
     ///
     /// # Errors
@@ -322,12 +558,9 @@ impl DatabentoHistoricalClient {
             .maybe_limit(params.limit.and_then(NonZeroU64::new))
             .build();
 
-        let mut client = (*self.inner).clone();
-        let mut decoder = client
-            .timeseries()
-            .get_range(&range_params)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to get range: {e}"))?;
+        let Some((mut decoder, _)) = self.get_range_clamped(range_params).await? else {
+            return Ok(Vec::new());
+        };
 
         let metadata = decoder.metadata().clone();
         let mut metadata_cache = MetadataCache::new(metadata);
@@ -416,6 +649,45 @@ impl DatabentoHistoricalClient {
         params: RangeQueryParams,
         schema: Option<String>,
     ) -> anyhow::Result<Vec<QuoteTick>> {
+        self.get_range_quotes_stamped(params, schema, TsEventSource::Receive)
+            .await
+    }
+
+    /// Fetches quote ticks for the given parameters as [`Self::get_range_quotes`] does, each
+    /// stamped as `ts_event_source` says: with [`TsEventSource::Exchange`] a quote's `ts_event` is
+    /// its record header's `ts_event` (the exchange's time) instead of `ts_recv`. Only `ts_event`
+    /// changes: `ts_init` stays the record's `ts_recv`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the API request or data processing fails.
+    pub async fn get_range_quotes_stamped(
+        &self,
+        params: RangeQueryParams,
+        schema: Option<String>,
+        ts_event_source: TsEventSource,
+    ) -> anyhow::Result<Vec<QuoteTick>> {
+        Ok(self
+            .get_range_quotes_range_stamped(params, schema, ts_event_source)
+            .await?
+            .quotes)
+    }
+
+    /// Fetches quote ticks for the given parameters as [`Self::get_range_quotes_stamped`] does,
+    /// with where the range really ended: the dataset's available end when the request's end
+    /// was clamped to it (see [`Self::get_range_clamped`]), or, when the dataset had no data yet
+    /// anywhere in the range, that end or the range's start.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the API request or data processing fails.
+    pub async fn get_range_quotes_range_stamped(
+        &self,
+        params: RangeQueryParams,
+        schema: Option<String>,
+        ts_event_source: TsEventSource,
+    ) -> anyhow::Result<QuotesRange> {
+        let decode_config = ts_event_decode_config(ts_event_source);
         let (raw_symbols, requested_symbols) = self.prepare_symbols(&params);
         let symbols: Vec<&str> = raw_symbols.iter().map(String::as_str).collect();
         check_consistent_symbology(&symbols)?;
@@ -455,12 +727,15 @@ impl DatabentoHistoricalClient {
 
         let price_precision_arg = params.price_precision;
 
-        let mut client = (*self.inner).clone();
-        let mut decoder = client
-            .timeseries()
-            .get_range(&range_params)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to get range: {e}"))?;
+        let (mut decoder, range_end) = match self.get_range_answer(range_params).await? {
+            RangeAnswer::Data(decoder, range_end) => (decoder, range_end),
+            RangeAnswer::Unavailable(available_end) => {
+                return Ok(QuotesRange {
+                    unavailable_from: Some(unavailable_from(available_end, params.start)?),
+                    ..QuotesRange::default()
+                });
+            }
+        };
 
         let metadata = decoder.metadata().clone();
         let mut metadata_cache = MetadataCache::new(metadata);
@@ -476,19 +751,14 @@ impl DatabentoHistoricalClient {
                 &mut precision_cache,
             )?;
 
-            let (data, _) = decode_record(
+            // Skip records with undefined bid/ask prices
+            if let Some(quote) = decode_range_quote(
                 &record,
                 instrument_id,
                 price_precision,
-                None,
-                false, // Don't include trades
-                true,
-            )?;
-
-            match data {
-                Some(Data::Quote(quote)) => result.push(quote),
-                None => {} // Skip records with undefined bid/ask prices
-                _ => anyhow::bail!("Invalid data element not `QuoteTick`, was {data:?}"),
+                decode_config.as_ref(),
+            )? {
+                result.push(quote);
             }
             Ok(())
         };
@@ -532,7 +802,11 @@ impl DatabentoHistoricalClient {
             _ => anyhow::bail!("Invalid schema {dbn_schema}"),
         }
 
-        Ok(result)
+        Ok(QuotesRange {
+            quotes: result,
+            available_end: clamped_end(range_end)?,
+            unavailable_from: None,
+        })
     }
 
     /// Fetches order book depth snapshots for the given parameters.
@@ -574,12 +848,9 @@ impl DatabentoHistoricalClient {
 
         let price_precision_arg = params.price_precision;
 
-        let mut client = (*self.inner).clone();
-        let mut decoder = client
-            .timeseries()
-            .get_range(&range_params)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to get range: {e}"))?;
+        let Some((mut decoder, _)) = self.get_range_clamped(range_params).await? else {
+            return Ok(Vec::new());
+        };
 
         let metadata = decoder.metadata().clone();
         let mut metadata_cache = MetadataCache::new(metadata);
@@ -642,12 +913,9 @@ impl DatabentoHistoricalClient {
 
         let price_precision_arg = params.price_precision;
 
-        let mut client = (*self.inner).clone();
-        let mut decoder = client
-            .timeseries()
-            .get_range(&range_params)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to get range: {e}"))?;
+        let Some((mut decoder, _)) = self.get_range_clamped(range_params).await? else {
+            return Ok(Vec::new());
+        };
 
         let metadata = decoder.metadata().clone();
         let mut metadata_cache = MetadataCache::new(metadata);
@@ -698,6 +966,40 @@ impl DatabentoHistoricalClient {
         params: RangeQueryParams,
         schema: Option<String>,
     ) -> anyhow::Result<Vec<TradeTick>> {
+        Ok(self.get_range_trades_range(params, schema).await?.trades)
+    }
+
+    /// Fetches trade ticks for the given parameters, with where the range really ended: the
+    /// dataset's available end when the request's end was clamped to it (see
+    /// [`Self::get_range_clamped`]), and the exchange time of the last trade decoded.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the API request or data processing fails.
+    pub async fn get_range_trades_range(
+        &self,
+        params: RangeQueryParams,
+        schema: Option<String>,
+    ) -> anyhow::Result<TradesRange> {
+        self.get_range_trades_range_stamped(params, schema, TsEventSource::Receive)
+            .await
+    }
+
+    /// Fetches trade ticks for the given parameters as [`Self::get_range_trades_range`] does,
+    /// each stamped as `ts_event_source` says: with [`TsEventSource::Exchange`] a trade's
+    /// `ts_event` is its record header's `ts_event` (the exchange's time) instead of `ts_recv`.
+    /// Only `ts_event` changes: `ts_init` stays the record's `ts_recv`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the API request or data processing fails.
+    pub async fn get_range_trades_range_stamped(
+        &self,
+        params: RangeQueryParams,
+        schema: Option<String>,
+        ts_event_source: TsEventSource,
+    ) -> anyhow::Result<TradesRange> {
+        let decode_config = ts_event_decode_config(ts_event_source);
         let (raw_symbols, requested_symbols) = self.prepare_symbols(&params);
         let symbols: Vec<&str> = raw_symbols.iter().map(String::as_str).collect();
         check_consistent_symbology(&symbols)?;
@@ -734,17 +1036,21 @@ impl DatabentoHistoricalClient {
 
         let price_precision_arg = params.price_precision;
 
-        let mut client = (*self.inner).clone();
-        let mut decoder = client
-            .timeseries()
-            .get_range(&range_params)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to get range: {e}"))?;
+        let (mut decoder, range_end) = match self.get_range_answer(range_params).await? {
+            RangeAnswer::Data(decoder, range_end) => (decoder, range_end),
+            RangeAnswer::Unavailable(available_end) => {
+                return Ok(TradesRange {
+                    unavailable_from: Some(unavailable_from(available_end, params.start)?),
+                    ..TradesRange::default()
+                });
+            }
+        };
 
         let metadata = decoder.metadata().clone();
         let mut metadata_cache = MetadataCache::new(metadata);
         let mut precision_cache = AHashMap::new();
         let mut result: Vec<TradeTick> = Vec::new();
+        let mut last_trade_exchange_ts = None;
 
         let mut process_record = |record: dbn::RecordRef| -> anyhow::Result<()> {
             let instrument_id =
@@ -755,18 +1061,14 @@ impl DatabentoHistoricalClient {
                 &mut precision_cache,
             )?;
 
-            let (data, data2) =
-                decode_record(&record, instrument_id, price_precision, None, true, true)?;
-
-            match (data, data2) {
-                (Some(Data::Trade(trade)), _) | (_, Some(Data::Trade(trade))) => result.push(trade),
-                (Some(_) | None, None) => {}
-                (None, Some(data)) => {
-                    anyhow::bail!("Invalid data element not `TradeTick`, was {data:?}")
-                }
-                (Some(data), Some(_)) => {
-                    anyhow::bail!("Invalid data element not `TradeTick`, was {data:?}")
-                }
+            if let Some(trade) = decode_range_trade(
+                &record,
+                instrument_id,
+                price_precision,
+                decode_config.as_ref(),
+            )? {
+                result.push(trade);
+                last_trade_exchange_ts = Some(UnixNanos::from(record.header().ts_event));
             }
             Ok(())
         };
@@ -800,7 +1102,12 @@ impl DatabentoHistoricalClient {
             _ => anyhow::bail!("Invalid schema {dbn_schema}"),
         }
 
-        Ok(result)
+        Ok(TradesRange {
+            trades: result,
+            available_end: clamped_end(range_end)?,
+            last_trade_exchange_ts,
+            unavailable_from: None,
+        })
     }
 
     /// Fetches bars for the given parameters.
@@ -839,12 +1146,9 @@ impl DatabentoHistoricalClient {
 
         let price_precision_arg = params.price_precision;
 
-        let mut client = (*self.inner).clone();
-        let mut decoder = client
-            .timeseries()
-            .get_range(&range_params)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to get range: {e}"))?;
+        let Some((mut decoder, _)) = self.get_range_clamped(range_params).await? else {
+            return Ok(Vec::new());
+        };
 
         let metadata = decoder.metadata().clone();
         let mut metadata_cache = MetadataCache::new(metadata);
@@ -912,12 +1216,9 @@ impl DatabentoHistoricalClient {
 
         let price_precision_arg = params.price_precision;
 
-        let mut client = (*self.inner).clone();
-        let mut decoder = client
-            .timeseries()
-            .get_range(&range_params)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to get range: {e}"))?;
+        let Some((mut decoder, _)) = self.get_range_clamped(range_params).await? else {
+            return Ok(Vec::new());
+        };
 
         let metadata = decoder.metadata().clone();
         let mut metadata_cache = MetadataCache::new(metadata);
@@ -972,12 +1273,9 @@ impl DatabentoHistoricalClient {
 
         let price_precision_arg = params.price_precision;
 
-        let mut client = (*self.inner).clone();
-        let mut decoder = client
-            .timeseries()
-            .get_range(&range_params)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to get range: {e}"))?;
+        let Some((mut decoder, _)) = self.get_range_clamped(range_params).await? else {
+            return Ok(Vec::new());
+        };
 
         let metadata = decoder.metadata().clone();
         let mut metadata_cache = MetadataCache::new(metadata);
@@ -1039,12 +1337,9 @@ impl DatabentoHistoricalClient {
             .maybe_limit(params.limit.and_then(NonZeroU64::new))
             .build();
 
-        let mut client = (*self.inner).clone();
-        let mut decoder = client
-            .timeseries()
-            .get_range(&range_params)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to get range: {e}"))?;
+        let Some((mut decoder, _)) = self.get_range_clamped(range_params).await? else {
+            return Ok(Vec::new());
+        };
 
         let metadata = decoder.metadata().clone();
         let mut metadata_cache = MetadataCache::new(metadata);
@@ -1139,8 +1434,73 @@ where
     Ok(Some((record, msg)))
 }
 
+/// Resolves the available end of the dataset that rejected `range_params`.
+///
+/// Prefers the `available_end` from the error payload and falls back to the schema's end
+/// (or the dataset's end) from the dataset range.
+async fn available_end(
+    client: &mut databento::HistoricalClient,
+    range_params: &GetRangeParams,
+    api_err: &ApiError,
+) -> Option<OffsetDateTime> {
+    if let Some(end) = payload_available_end(api_err) {
+        return Some(end);
+    }
+
+    match client
+        .metadata()
+        .get_dataset_range(&range_params.dataset)
+        .await
+    {
+        Ok(dataset_range) => Some(
+            dataset_range
+                .range_by_schema
+                .get(&range_params.schema)
+                .map_or(dataset_range.end, |range| range.end),
+        ),
+        Err(e) => {
+            log::warn!(
+                "Failed to get dataset range for {}: {e}",
+                range_params.dataset
+            );
+            None
+        }
+    }
+}
+
+/// The `available_end` of a Databento API error's payload, when it names one.
+fn payload_available_end(api_err: &ApiError) -> Option<OffsetDateTime> {
+    api_err
+        .payload
+        .as_deref()
+        .and_then(|payload| payload.get("available_end"))
+        .and_then(serde_json::Value::as_str)
+        .and_then(parse_available_end)
+}
+
+fn offset_date_time_to_unix_nanos(value: OffsetDateTime) -> anyhow::Result<UnixNanos> {
+    Ok(UnixNanos::from(u64::try_from(
+        value.unix_timestamp_nanos(),
+    )?))
+}
+
+/// Parses an `available_end` timestamp from a Databento API error payload.
+///
+/// Accepts RFC 3339 and ISO 8601 timestamps, including Databento's space-separated form
+/// (`2026-11-25 10:00:00+00:00`). A timestamp without an offset is taken as UTC.
+fn parse_available_end(value: &str) -> Option<OffsetDateTime> {
+    let normalized = value.trim().replacen(' ', "T", 1);
+
+    OffsetDateTime::parse(&normalized, &Rfc3339)
+        .or_else(|_| OffsetDateTime::parse(&normalized, &Iso8601::DEFAULT))
+        .or_else(|_| {
+            PrimitiveDateTime::parse(&normalized, &Iso8601::DEFAULT).map(|dt| dt.assume_utc())
+        })
+        .ok()
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{
         ffi::c_char, io::ErrorKind, net::TcpListener as StdTcpListener, process::Command,
         time::Duration,
@@ -1154,7 +1514,7 @@ mod tests {
     use nautilus_core::time::get_atomic_clock_realtime;
     use nautilus_model::types::{Price, Quantity};
     use rstest::{fixture, rstest};
-    use time::macros::date;
+    use time::macros::{date, datetime};
     use tokio::{
         io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
         net::TcpListener,
@@ -1189,10 +1549,72 @@ mod tests {
         }
     }
 
+    // A trade whose exchange time (`hd.ts_event`) is 3 ms before its capture time (`ts_recv`)
+    fn trade_record(ts_recv: u64, sequence: u32) -> dbn::TradeMsg {
+        dbn::TradeMsg {
+            hd: dbn::RecordHeader::new::<dbn::TradeMsg>(
+                dbn::rtype::MBP_0,
+                1,
+                1,
+                ts_recv - 3_000_000,
+            ),
+            price: 4_800_250_000_000,
+            size: 2,
+            action: 'T' as c_char,
+            side: 'A' as c_char,
+            flags: dbn::FlagSet::empty(),
+            depth: 0,
+            ts_recv,
+            ts_in_delta: 0,
+            sequence,
+        }
+    }
+
+    // A trade-sampled top of book: a trade and the quote before it, its header's `ts_event` (the
+    // exchange's time) 3 ms before its `ts_recv`
+    pub(crate) fn tbbo_record(ts_recv: u64, sequence: u32) -> dbn::TbboMsg {
+        dbn::TbboMsg {
+            hd: dbn::RecordHeader::new::<dbn::TbboMsg>(
+                dbn::rtype::MBP_1,
+                1,
+                1,
+                ts_recv - 3_000_000,
+            ),
+            price: 4_800_250_000_000,
+            size: 2,
+            action: 'T' as c_char,
+            side: 'A' as c_char,
+            flags: dbn::FlagSet::empty(),
+            depth: 0,
+            ts_recv,
+            ts_in_delta: 0,
+            sequence,
+            levels: [dbn::BidAskPair {
+                bid_px: 4_800_000_000_000,
+                ask_px: 4_800_250_000_000,
+                bid_sz: 3,
+                ask_sz: 4,
+                bid_ct: 1,
+                ask_ct: 1,
+            }],
+        }
+    }
+
+    fn encode_trades_response(records: &[dbn::TradeMsg]) -> Vec<u8> {
+        encode_response(dbn::Schema::Trades, records)
+    }
+
     fn encode_mbo_response(records: &[dbn::MboMsg]) -> Vec<u8> {
+        encode_response(dbn::Schema::Mbo, records)
+    }
+
+    pub(crate) fn encode_response<R: dbn::encode::DbnEncodable>(
+        schema: dbn::Schema,
+        records: &[R],
+    ) -> Vec<u8> {
         let metadata = dbn::Metadata::builder()
             .dataset("GLBX.MDP3")
-            .schema(Some(dbn::Schema::Mbo))
+            .schema(Some(schema))
             .start(1_609_160_400_000_000_000)
             .stype_in(Some(dbn::SType::RawSymbol))
             .stype_out(dbn::SType::InstrumentId)
@@ -1219,17 +1641,143 @@ mod tests {
         body
     }
 
-    async fn serve_response(listener: TcpListener, body: Vec<u8>) {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let _ = read_headers(&mut stream).await;
+    pub(crate) struct MockResponse {
+        status: &'static str,
+        content_type: &'static str,
+        body: Vec<u8>,
+    }
 
-        let headers = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len(),
-        );
-        stream.write_all(headers.as_bytes()).await.unwrap();
-        stream.write_all(&body).await.unwrap();
-        stream.shutdown().await.unwrap();
+    impl MockResponse {
+        pub(crate) fn dbn(body: Vec<u8>) -> Self {
+            Self {
+                status: "200 OK",
+                content_type: "application/octet-stream",
+                body,
+            }
+        }
+
+        fn json(status: &'static str, body: &serde_json::Value) -> Self {
+            Self {
+                status,
+                content_type: "application/json",
+                body: body.to_string().into_bytes(),
+            }
+        }
+    }
+
+    async fn serve_response(listener: TcpListener, body: Vec<u8>) {
+        serve_responses(listener, vec![MockResponse::dbn(body)]).await;
+    }
+
+    /// Answers one connection per scripted response, in order, then closes the listener.
+    ///
+    /// Returns each request's head and body so tests can assert what was sent.
+    pub(crate) async fn serve_responses(
+        listener: TcpListener,
+        responses: Vec<MockResponse>,
+    ) -> Vec<String> {
+        let mut requests = Vec::new();
+
+        for response in responses {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            requests.push(read_request(&mut stream).await);
+
+            let headers = format!(
+                "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                response.status,
+                response.content_type,
+                response.body.len(),
+            );
+            stream.write_all(headers.as_bytes()).await.unwrap();
+            stream.write_all(&response.body).await.unwrap();
+            stream.shutdown().await.unwrap();
+        }
+
+        requests
+    }
+
+    async fn read_request(stream: &mut tokio::net::TcpStream) -> String {
+        let mut request = Vec::new();
+        let mut buffer = [0_u8; 1024];
+        let mut expected_len = None;
+
+        loop {
+            if expected_len.is_none()
+                && let Some(head_end) = request.windows(4).position(|window| window == b"\r\n\r\n")
+            {
+                let head = String::from_utf8_lossy(&request[..head_end]).to_lowercase();
+                let body_len = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .map_or(0, |len| len.trim().parse::<usize>().unwrap());
+                expected_len = Some(head_end + 4 + body_len);
+            }
+
+            if expected_len.is_some_and(|len| request.len() >= len) {
+                break;
+            }
+
+            let read = stream.read(&mut buffer).await.unwrap();
+            if read == 0 {
+                break;
+            }
+            request.extend_from_slice(&buffer[..read]);
+        }
+
+        String::from_utf8_lossy(&request).into_owned()
+    }
+
+    fn mock_client(listener: &TcpListener) -> DatabentoHistoricalClient {
+        DatabentoHistoricalClient::new_with_base_url(
+            Credential::new(test_api_key()),
+            publishers_path(),
+            get_atomic_clock_realtime(),
+            false,
+            &format!("http://{}/", listener.local_addr().unwrap()),
+        )
+        .unwrap()
+    }
+
+    fn unix_nanos(date_time: OffsetDateTime) -> UnixNanos {
+        UnixNanos::from(u64::try_from(date_time.unix_timestamp_nanos()).unwrap())
+    }
+
+    fn intraday_deltas_params() -> RangeQueryParams {
+        RangeQueryParams {
+            dataset: "GLBX.MDP3".to_string(),
+            symbols: vec!["ESM4".to_string()],
+            start: unix_nanos(datetime!(2026-11-25 09:00:00 UTC)),
+            end: Some(unix_nanos(datetime!(2026-11-25 10:02:42.438655057 UTC))),
+            limit: None,
+            price_precision: Some(2),
+        }
+    }
+
+    pub(crate) fn api_error(case: &str, payload: &serde_json::Value) -> MockResponse {
+        MockResponse::json(
+            "422 Unprocessable Entity",
+            &serde_json::json!({
+                "detail": {
+                    "case": case,
+                    "message": "The dataset GLBX.MDP3 has data available up to '2026-11-25 10:00:00+00:00'.",
+                    "status_code": 422,
+                    "docs": "https://databento.com/docs/api-reference-historical/basics/datasets",
+                    "payload": payload,
+                }
+            }),
+        )
+    }
+
+    fn end_form_field(date_time: OffsetDateTime) -> String {
+        format!("end={}", date_time.unix_timestamp_nanos())
+    }
+
+    fn two_deltas_body() -> Vec<u8> {
+        encode_mbo_response(&[
+            mbo_record('C' as c_char, 0, 1),
+            mbo_record('N' as c_char, dbn::flags::LAST, 2),
+            mbo_record('C' as c_char, 0, 3),
+        ])
     }
 
     #[fixture]
@@ -2056,5 +2604,333 @@ mod tests {
                 ts.into(),
             )]
         );
+    }
+
+    #[rstest]
+    #[case("2026-11-25T10:00:00Z")]
+    #[case("2026-11-25 10:00:00+00:00")]
+    #[tokio::test]
+    async fn test_get_range_end_after_available_end_retries_once_with_payload_end(
+        #[case] available_end: &str,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = mock_client(&listener);
+        let server = tokio::spawn(serve_responses(
+            listener,
+            vec![
+                api_error(
+                    "data_end_after_available_end",
+                    &serde_json::json!({ "dataset": "GLBX.MDP3", "available_end": available_end }),
+                ),
+                MockResponse::dbn(two_deltas_body()),
+            ],
+        ));
+
+        let deltas = client
+            .get_range_order_book_deltas(intraday_deltas_params())
+            .await
+            .unwrap();
+        let requests = server.await.unwrap();
+
+        assert_eq!(deltas.len(), 2);
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].contains(&end_form_field(
+            datetime!(2026-11-25 10:02:42.438655057 UTC)
+        )));
+        assert!(requests[1].starts_with("POST /v0/timeseries.get_range"));
+        assert!(requests[1].contains(&end_form_field(datetime!(2026-11-25 10:00:00 UTC))));
+    }
+
+    #[rstest]
+    #[case(true, datetime!(2026-11-25 09:58:00 UTC))]
+    #[case(false, datetime!(2026-11-25 10:00:00 UTC))]
+    #[tokio::test]
+    async fn test_get_range_end_after_available_end_falls_back_to_dataset_range(
+        #[case] schema_listed: bool,
+        #[case] expected_end: OffsetDateTime,
+    ) {
+        let schema = if schema_listed { "mbo" } else { "ohlcv-1m" };
+        let dataset_range = serde_json::json!({
+            "start": "2017-05-21T00:00:00.000000000Z",
+            "end": "2026-11-25T10:00:00.000000000Z",
+            "schema": {
+                schema: {
+                    "start": "2017-05-21T00:00:00.000000000Z",
+                    "end": "2026-11-25T09:58:00.000000000Z",
+                },
+            },
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = mock_client(&listener);
+        let server = tokio::spawn(serve_responses(
+            listener,
+            vec![
+                api_error(
+                    "data_end_after_available_end",
+                    &serde_json::json!({ "dataset": "GLBX.MDP3" }),
+                ),
+                MockResponse::json("200 OK", &dataset_range),
+                MockResponse::dbn(two_deltas_body()),
+            ],
+        ));
+
+        let deltas = client
+            .get_range_order_book_deltas(intraday_deltas_params())
+            .await
+            .unwrap();
+        let requests = server.await.unwrap();
+
+        assert_eq!(deltas.len(), 2);
+        assert_eq!(requests.len(), 3);
+        assert!(requests[1].starts_with("GET /v0/metadata.get_dataset_range?dataset=GLBX.MDP3"));
+        assert!(requests[2].starts_with("POST /v0/timeseries.get_range"));
+        assert!(requests[2].contains(&end_form_field(expected_end)));
+    }
+
+    #[rstest]
+    #[case(api_error(
+        "data_end_after_available_end",
+        &serde_json::json!({ "available_end": "2026-11-25T09:00:00Z" }),
+    ))]
+    #[case(api_error(
+        "data_end_after_available_end",
+        &serde_json::json!({ "available_end": "2026-11-25 08:59:59+00:00" }),
+    ))]
+    #[case(api_error(
+        "data_start_after_available_end",
+        &serde_json::json!({ "available_end": "2026-11-25T08:59:59Z" }),
+    ))]
+    #[tokio::test]
+    async fn test_get_range_without_available_data_returns_empty_without_retry(
+        #[case] response: MockResponse,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = mock_client(&listener);
+        let server = tokio::spawn(serve_responses(listener, vec![response]));
+
+        let deltas = client
+            .get_range_order_book_deltas(intraday_deltas_params())
+            .await
+            .unwrap();
+        let requests = server.await.unwrap();
+
+        assert!(deltas.is_empty());
+        assert_eq!(requests.len(), 1);
+    }
+
+    #[rstest]
+    #[case(
+        api_error("data_start_before_available_start", &serde_json::json!({})),
+        "(case: data_start_before_available_start)",
+    )]
+    #[case(
+        api_error(
+            "data_end_after_available_end",
+            &serde_json::json!({ "available_end": "2026-11-25T10:02:42.438655057Z" }),
+        ),
+        "(case: data_end_after_available_end)",
+    )]
+    #[case(
+        MockResponse::json(
+            "500 Internal Server Error",
+            &serde_json::json!({ "detail": "Internal server error" }),
+        ),
+        "500 Internal Server Error Internal server error",
+    )]
+    #[tokio::test]
+    async fn test_get_range_other_errors_propagate_without_retry(
+        #[case] response: MockResponse,
+        #[case] expected: &str,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = mock_client(&listener);
+        let server = tokio::spawn(serve_responses(listener, vec![response]));
+
+        let err = client
+            .get_range_order_book_deltas(intraday_deltas_params())
+            .await
+            .expect_err("expected the API error to propagate");
+        let requests = server.await.unwrap();
+        let err_msg = format!("{err}");
+
+        assert_eq!(requests.len(), 1);
+        assert!(
+            err_msg.starts_with("Failed to get range: API error: "),
+            "unexpected error message: {err_msg}",
+        );
+        assert!(
+            err_msg.contains(expected),
+            "unexpected error message: {err_msg}"
+        );
+    }
+
+    /// A trades range clamped to the available end reports it, and the exchange time of the last
+    /// trade decoded (its record header's `ts_event`); one not clamped reports no available end.
+    /// The trades are the same either way, each stamped with its record's `ts_recv`.
+    #[rstest]
+    #[case::clamped(true)]
+    #[case::not_clamped(false)]
+    #[tokio::test]
+    async fn test_get_range_trades_range_reports_where_it_ended(#[case] clamped: bool) {
+        let first_recv = 1_609_160_400_000_000_000;
+        let last_recv = first_recv + 1_000_000_000;
+        let body =
+            encode_trades_response(&[trade_record(first_recv, 1), trade_record(last_recv, 2)]);
+        let mut responses = vec![MockResponse::dbn(body)];
+        if clamped {
+            responses.insert(
+                0,
+                api_error(
+                    "data_end_after_available_end",
+                    &serde_json::json!({ "available_end": "2026-11-25T10:00:00Z" }),
+                ),
+            );
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = mock_client(&listener);
+        let server = tokio::spawn(serve_responses(listener, responses));
+
+        let range = client
+            .get_range_trades_range(intraday_deltas_params(), None)
+            .await
+            .unwrap();
+        let requests = server.await.unwrap();
+
+        assert_eq!(requests.len(), if clamped { 2 } else { 1 });
+        assert_eq!(
+            range.available_end,
+            clamped.then(|| unix_nanos(datetime!(2026-11-25 10:00:00 UTC))),
+        );
+        assert_eq!(
+            range.last_trade_exchange_ts,
+            Some(UnixNanos::from(last_recv - 3_000_000)),
+        );
+        let stamps: Vec<_> = range
+            .trades
+            .iter()
+            .map(|trade| (trade.ts_event.as_u64(), trade.ts_init.as_u64()))
+            .collect();
+        assert_eq!(stamps, [(first_recv, first_recv), (last_recv, last_recv)]);
+    }
+
+    /// The trades and the quotes of a `tbbo` range are stamped with each record's `ts_recv` as
+    /// their `ts_event` by default, and with its header's `ts_event` (the exchange's time) when
+    /// asked for the exchange's time; their `ts_init` is the record's `ts_recv` either way, and
+    /// the last trade's exchange time is reported either way.
+    #[rstest]
+    #[case::receive(TsEventSource::Receive)]
+    #[case::exchange(TsEventSource::Exchange)]
+    #[tokio::test]
+    async fn test_get_range_stamped_sets_ts_event_from_the_source_asked(
+        #[case] ts_event_source: TsEventSource,
+    ) {
+        let ts_recv = 1_609_160_400_000_000_000;
+        let exchange_ts = ts_recv - 3_000_000;
+        let body = || encode_response(dbn::Schema::Tbbo, &[tbbo_record(ts_recv, 1)]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = mock_client(&listener);
+        let server = tokio::spawn(serve_responses(
+            listener,
+            vec![MockResponse::dbn(body()), MockResponse::dbn(body())],
+        ));
+
+        let trades = client
+            .get_range_trades_range_stamped(
+                intraday_deltas_params(),
+                Some("tbbo".to_string()),
+                ts_event_source,
+            )
+            .await
+            .unwrap();
+        let quotes = client
+            .get_range_quotes_stamped(
+                intraday_deltas_params(),
+                Some("tbbo".to_string()),
+                ts_event_source,
+            )
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        let ts_event = match ts_event_source {
+            TsEventSource::Receive => ts_recv,
+            TsEventSource::Exchange => exchange_ts,
+        };
+        let trade_stamps: Vec<_> = trades
+            .trades
+            .iter()
+            .map(|trade| (trade.ts_event.as_u64(), trade.ts_init.as_u64()))
+            .collect();
+        let quote_stamps: Vec<_> = quotes
+            .iter()
+            .map(|quote| (quote.ts_event.as_u64(), quote.ts_init.as_u64()))
+            .collect();
+        assert_eq!(trade_stamps, [(ts_event, ts_recv)]);
+        assert_eq!(quote_stamps, [(ts_event, ts_recv)]);
+        assert_eq!(
+            trades.last_trade_exchange_ts,
+            Some(UnixNanos::from(exchange_ts))
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_get_range_clamped_retry_error_propagates() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = mock_client(&listener);
+        let server = tokio::spawn(serve_responses(
+            listener,
+            vec![
+                api_error(
+                    "data_end_after_available_end",
+                    &serde_json::json!({ "available_end": "2026-11-25T10:00:00Z" }),
+                ),
+                api_error(
+                    "data_end_after_available_end",
+                    &serde_json::json!({ "available_end": "2026-11-25T09:59:00Z" }),
+                ),
+            ],
+        ));
+
+        let err = client
+            .get_range_order_book_deltas(intraday_deltas_params())
+            .await
+            .expect_err("expected the retry error to propagate");
+        let requests = server.await.unwrap();
+        let err_msg = format!("{err}");
+
+        assert_eq!(requests.len(), 2);
+        assert!(
+            err_msg.starts_with(
+                "Failed to get range after clamping end to 2026-11-25 10:00:00.0 +00:00:00: "
+            ),
+            "unexpected error message: {err_msg}",
+        );
+        assert!(
+            err_msg.contains("(case: data_end_after_available_end)"),
+            "unexpected error message: {err_msg}",
+        );
+    }
+
+    #[rstest]
+    #[case("2026-11-25T10:00:00Z", Some(datetime!(2026-11-25 10:00:00 UTC)))]
+    #[case("2026-11-25T10:00:00+00:00", Some(datetime!(2026-11-25 10:00:00 UTC)))]
+    #[case("2026-11-25 10:00:00+00:00", Some(datetime!(2026-11-25 10:00:00 UTC)))]
+    #[case(
+        "2026-11-25 10:00:00.123456789+00:00",
+        Some(datetime!(2026-11-25 10:00:00.123456789 UTC))
+    )]
+    #[case(
+        "2026-11-25T10:00:00.000000000Z",
+        Some(datetime!(2026-11-25 10:00:00 UTC))
+    )]
+    #[case(
+        "2026-11-25T05:00:00.5-05:00",
+        Some(datetime!(2026-11-25 10:00:00.5 UTC))
+    )]
+    #[case("2026-11-25 10:00:00", Some(datetime!(2026-11-25 10:00:00 UTC)))]
+    #[case("not a timestamp", None)]
+    fn test_parse_available_end(#[case] value: &str, #[case] expected: Option<OffsetDateTime>) {
+        assert_eq!(parse_available_end(value), expected);
     }
 }

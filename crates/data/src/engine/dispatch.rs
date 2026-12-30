@@ -190,6 +190,20 @@ impl DataEngine {
         msgbus::publish_trade(topic, &trade);
     }
 
+    /// Caches and publishes the bars deferred until their completing update was delivered,
+    /// in completion order.
+    ///
+    /// Pops one bar at a time so no borrow of the queue is held while subscribers run; a bar
+    /// completed by a handler of a published bar is published in the same drain.
+    pub(super) fn publish_deferred_bars(&self) {
+        loop {
+            let Some(bar) = self.deferred_bars.borrow_mut().pop_front() else {
+                return;
+            };
+            process_engine_bar(&self.cache, self.config.validate_data_sequence, true, bar);
+        }
+    }
+
     pub(super) fn handle_bar(&self, bar: Bar) {
         process_engine_bar(&self.cache, self.config.validate_data_sequence, true, bar);
     }
@@ -498,6 +512,29 @@ pub(super) fn process_engine_bar(
     publish: bool,
     bar: Bar,
 ) {
+    let closed_before_update = bar.bar_type.is_internally_aggregated()
+        && bar.bar_type.spec().aggregation == nautilus_model::enums::BarAggregation::Range;
+    cache_and_publish_bar(cache, validate_sequence, publish, closed_before_update, bar);
+}
+
+/// As [`process_engine_bar`], for a bar whose close precedes the update that ended it: published,
+/// it goes out ahead of that update (see [`msgbus::publish_range_close`]).
+pub(super) fn process_engine_bar_closed_before_update(
+    cache: &Rc<RefCell<Cache>>,
+    validate_sequence: bool,
+    publish: bool,
+    bar: Bar,
+) {
+    cache_and_publish_bar(cache, validate_sequence, publish, true, bar);
+}
+
+fn cache_and_publish_bar(
+    cache: &Rc<RefCell<Cache>>,
+    validate_sequence: bool,
+    publish: bool,
+    closed_before_update: bool,
+    bar: Bar,
+) {
     debug_assert!(
         bar.bar_type.is_standard(),
         "bars must be published and cached under the standard bar type"
@@ -513,7 +550,11 @@ pub(super) fn process_engine_bar(
 
     if publish {
         let topic = switchboard::get_bars_topic(bar.bar_type);
-        msgbus::publish_bar(topic, &bar);
+        if closed_before_update {
+            msgbus::publish_range_close(topic, &bar);
+        } else {
+            msgbus::publish_bar(topic, &bar);
+        }
     }
 }
 

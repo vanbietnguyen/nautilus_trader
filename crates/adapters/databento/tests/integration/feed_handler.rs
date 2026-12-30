@@ -892,6 +892,107 @@ async fn test_reconnection_resubscribes() {
 
 #[rstest]
 #[tokio::test]
+async fn test_reconnect_command_resubscribes() {
+    let server = MockLsgServer::new(TEST_DATASET).await;
+    let (cmd_tx, mut msg_rx, mut handler) = create_test_handler(&server.addr(), TEST_DATASET);
+
+    server.authenticate();
+    server.expect_subscription();
+    server.start();
+    server.send_record(symbol_mapping_msg(INSTRUMENT_ID, RAW_SYMBOL));
+    server.send_record(trade_msg(INSTRUMENT_ID, 100_000_000_000, 50));
+
+    // Second session, reached only through the reconnect command (the gateway never drops)
+    server.authenticate();
+    server.expect_subscription();
+    server.start();
+    server.send_record(symbol_mapping_msg(INSTRUMENT_ID, RAW_SYMBOL));
+    server.send_record(trade_msg(INSTRUMENT_ID, 101_000_000_000, 25));
+
+    let handle = tokio::spawn(async move { handler.run().await });
+
+    cmd_tx
+        .send(HandlerCommand::Subscribe(subscription(dbn::Schema::Trades)))
+        .unwrap();
+    cmd_tx.send(HandlerCommand::Start).unwrap();
+
+    let first = recv_msg(&mut msg_rx).await;
+    assert!(matches!(first, DatabentoMessage::Data(Data::Trade(_))));
+
+    cmd_tx.send(HandlerCommand::Reconnect).unwrap();
+
+    let second = recv_msg(&mut msg_rx).await;
+    let DatabentoMessage::Data(Data::Trade(trade)) = second else {
+        panic!("expected a trade from the second session, was {second:?}");
+    };
+    assert_eq!(trade.size, Quantity::from(25));
+
+    cmd_tx.send(HandlerCommand::Close).unwrap();
+    let _ = handle.await;
+    server.stop().await;
+}
+
+// Scripts one gateway session that streams a single trade of `size`
+fn script_trade_session(server: &MockLsgServer, size: u32) {
+    server.authenticate();
+    server.expect_subscription();
+    server.start();
+    server.send_record(symbol_mapping_msg(INSTRUMENT_ID, RAW_SYMBOL));
+    server.send_record(trade_msg(INSTRUMENT_ID, 100_000_000_000, size));
+}
+
+async fn recv_trade_size(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<DatabentoMessage>,
+) -> Quantity {
+    let msg = recv_msg(rx).await;
+    let DatabentoMessage::Data(Data::Trade(trade)) = msg else {
+        panic!("expected a trade, was {msg:?}");
+    };
+    trade.size
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_reconnect_commands_in_quick_succession_keep_feed_alive() {
+    let server = MockLsgServer::new(TEST_DATASET).await;
+    let (cmd_tx, mut msg_rx, mut handler) = create_test_handler_with_config(
+        &server.addr(),
+        TEST_DATASET,
+        &TestHandlerConfig {
+            reconnect_timeout_mins: Some(0),
+            ..Default::default()
+        },
+    );
+
+    let sizes = [50, 25, 10, 5];
+    for size in sizes {
+        script_trade_session(&server, size);
+    }
+
+    let handle = tokio::spawn(async move { handler.run().await });
+
+    cmd_tx
+        .send(HandlerCommand::Subscribe(subscription(dbn::Schema::Trades)))
+        .unwrap();
+    cmd_tx.send(HandlerCommand::Start).unwrap();
+    assert_eq!(recv_trade_size(&mut msg_rx).await, Quantity::from(sizes[0]));
+
+    for size in &sizes[1..] {
+        cmd_tx.send(HandlerCommand::Reconnect).unwrap();
+        assert_eq!(recv_trade_size(&mut msg_rx).await, Quantity::from(*size));
+    }
+
+    let lines = server.subscription_lines();
+    assert_eq!(lines.len(), sizes.len());
+    assert!(lines.iter().all(|line| line == &lines[0]), "{lines:?}");
+
+    cmd_tx.send(HandlerCommand::Close).unwrap();
+    handle.await.unwrap().unwrap();
+    server.stop().await;
+}
+
+#[rstest]
+#[tokio::test]
 async fn test_system_msg_subscription_ack() {
     let server = MockLsgServer::new(TEST_DATASET).await;
     let (cmd_tx, mut msg_rx, mut handler) = create_test_handler(&server.addr(), TEST_DATASET);

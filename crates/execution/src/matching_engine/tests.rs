@@ -9059,6 +9059,246 @@ fn test_mark_price_precision_is_independent_of_trading_tick(
     assert_eq!(engine.precision_mismatch_streak, 19);
 }
 
+// Builds an L1 engine whose events are recorded and applied to its cache, as the execution engine does
+fn l1_engine_recording_events() -> (OrderMatchingEngine, Rc<RefCell<Vec<OrderEventAny>>>) {
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let mut engine = OrderMatchingEngine::new(
+        InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt()),
+        1,
+        FillModelHandle::default(),
+        FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into(),
+        BookType::L1_MBP,
+        OmsType::Netting,
+        AccountType::Margin,
+        Rc::new(RefCell::new(VirtualClock::new())),
+        cache.clone(),
+        OrderMatchingEngineConfig::default(),
+    );
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let recorded = Rc::clone(&events);
+    engine.set_event_handler(Rc::new(move |event: OrderEventAny| {
+        if let Ok(mut cache) = cache.try_borrow_mut() {
+            let _ = cache.update_order(&event);
+        }
+        recorded.borrow_mut().push(event);
+    }));
+    (engine, events)
+}
+
+// An L1 engine with no order work skips matching on market data. After every tick it must hold
+// the state an engine whose resting order kept every tick on the full path holds, and a market
+// order submitted after the ticks must fill exactly as there.
+#[rstest]
+fn test_idle_l1_fast_path_leaves_state_of_full_path(
+    #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
+    #[values(false, true)] with_quote: bool,
+) {
+    enum Tick {
+        Trade(TradeTick),
+        Quote(QuoteTick),
+    }
+
+    let account_id = AccountId::from("ACCOUNT-001");
+    let (mut idle, idle_events) = l1_engine_recording_events();
+    let (mut busy, busy_events) = l1_engine_recording_events();
+    let instrument_id = idle.instrument.id();
+    let trade = |price: &str, size: &str, aggressor: AggressorSide, ts: u64| {
+        TradeTick::new(
+            instrument_id,
+            Price::from(price),
+            Quantity::from(size),
+            aggressor,
+            TradeId::new(ts.to_string()),
+            UnixNanos::from(ts),
+            UnixNanos::from(ts),
+        )
+    };
+
+    let opening = trade("1000.00", "1.000", AggressorSide::Buy, 1);
+    idle.process_trade_tick(&opening);
+    busy.process_trade_tick(&opening);
+
+    // A sell limit far above the market rests on the busy engine and never matches
+    let mut resting = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument_id)
+        .side(OrderSide::Sell)
+        .price(Price::from("9000.00"))
+        .quantity(Quantity::from("1.000"))
+        .client_order_id(ClientOrderId::from("O-19700101-000000-001-001-1"))
+        .submit(true)
+        .build();
+    process_cached_order(&mut busy, &mut resting, account_id);
+    assert!(busy.core.order_exists(resting.client_order_id()));
+    assert!(!busy.has_nothing_to_match(UnixNanos::from(2)));
+    busy_events.borrow_mut().clear();
+
+    let quote = |bid: &str, ask: &str, ts: u64| {
+        QuoteTick::new(
+            instrument_id,
+            Price::from(bid),
+            Price::from(ask),
+            Quantity::from("4.000"),
+            Quantity::from("6.000"),
+            UnixNanos::from(ts),
+            UnixNanos::from(ts),
+        )
+    };
+
+    // Every field the full path writes for a trade or quote tick on an engine with no order work.
+    // The order-work fields themselves stay empty: `has_nothing_to_match` is asserted before every tick.
+    let state = |engine: &OrderMatchingEngine| {
+        let reopen = &engine.trailing_reopen_prices;
+        (
+            (
+                engine.core.bid,
+                engine.core.ask,
+                engine.core.last,
+                engine.core.mark,
+            ),
+            (
+                engine.book.best_bid_price(),
+                engine.book.best_ask_price(),
+                engine.book.best_bid_size(),
+                engine.book.best_ask_size(),
+                engine.book.update_count,
+            ),
+            (
+                engine.last_trade_size,
+                engine.l1_trade_size,
+                engine.trade_consumption,
+            ),
+            (engine.last_quote_bid, engine.last_quote_ask),
+            (engine.target_bid, engine.target_ask, engine.target_last),
+            (
+                reopen.bids.iter().copied().collect::<Vec<_>>(),
+                reopen.asks.iter().copied().collect::<Vec<_>>(),
+                reopen.last_stale,
+                reopen.mark,
+            ),
+            (
+                engine.queue_excess.clone(),
+                engine.bid_consumption.clone(),
+                engine.ask_consumption.clone(),
+            ),
+        )
+    };
+
+    if with_quote {
+        let opening_quote = quote("999.50", "1000.50", 2);
+        idle.process_quote_tick(&opening_quote);
+        busy.process_quote_tick(&opening_quote);
+    }
+
+    // A close and reopen leaves the closing prices stale for trailing stops until data confirms them
+    for engine in [&mut idle, &mut busy] {
+        engine.process_status(MarketStatusAction::Close);
+        engine.process_status(MarketStatusAction::Trading);
+    }
+    assert!(idle.trailing_reopen_prices.last_stale);
+    assert_eq!(state(&idle), state(&busy));
+
+    let ticks = [
+        with_quote.then(|| Tick::Quote(quote("999.75", "1000.50", 3))),
+        Some(Tick::Trade(trade(
+            "1000.50",
+            "2.000",
+            AggressorSide::Buy,
+            4,
+        ))),
+        Some(Tick::Trade(trade(
+            "1000.00",
+            "3.000",
+            AggressorSide::Sell,
+            5,
+        ))),
+        // A buy below the quoted ask after a sell
+        Some(Tick::Trade(trade(
+            "1000.25",
+            "1.000",
+            AggressorSide::Buy,
+            6,
+        ))),
+        with_quote.then(|| Tick::Quote(quote("1000.00", "1000.75", 7))),
+        Some(Tick::Trade(trade(
+            "1000.25",
+            "1.000",
+            AggressorSide::NoAggressor,
+            8,
+        ))),
+        // Consecutive sells, the later one higher: the passive side follows the trade
+        Some(Tick::Trade(trade(
+            "1000.75",
+            "2.000",
+            AggressorSide::Sell,
+            9,
+        ))),
+        Some(Tick::Trade(trade(
+            "1001.00",
+            "1.000",
+            AggressorSide::Sell,
+            10,
+        ))),
+        // Consecutive buys, the later one lower
+        Some(Tick::Trade(trade(
+            "1000.50",
+            "1.000",
+            AggressorSide::Buy,
+            11,
+        ))),
+        Some(Tick::Trade(trade(
+            "1000.25",
+            "1.000",
+            AggressorSide::Buy,
+            12,
+        ))),
+    ];
+
+    for tick in ticks.into_iter().flatten() {
+        let ts = match &tick {
+            Tick::Trade(trade_tick) => trade_tick.ts_init,
+            Tick::Quote(quote_tick) => quote_tick.ts_init,
+        };
+        assert!(idle.has_nothing_to_match(ts));
+        assert!(!busy.has_nothing_to_match(ts));
+
+        for engine in [&mut idle, &mut busy] {
+            match &tick {
+                Tick::Trade(trade_tick) => engine.process_trade_tick(trade_tick),
+                Tick::Quote(quote_tick) => engine.process_quote_tick(quote_tick),
+            }
+        }
+        assert_eq!(state(&idle), state(&busy), "state after the tick at {ts}");
+    }
+
+    assert!(idle_events.borrow().is_empty());
+    assert!(busy_events.borrow().is_empty());
+
+    let fills = |engine: &mut OrderMatchingEngine, events: &Rc<RefCell<Vec<OrderEventAny>>>| {
+        let mut market = OrderTestBuilder::new(OrderType::Market)
+            .instrument_id(instrument_id)
+            .side(side)
+            .quantity(Quantity::from("5.000"))
+            .client_order_id(ClientOrderId::from("O-19700101-000000-001-001-2"))
+            .submit(true)
+            .build();
+        process_cached_order(engine, &mut market, account_id);
+        events
+            .borrow()
+            .iter()
+            .filter_map(|event| match event {
+                OrderEventAny::Filled(fill) => {
+                    Some((fill.last_px, fill.last_qty, fill.liquidity_side))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let idle_fills = fills(&mut idle, &idle_events);
+    let busy_fills = fills(&mut busy, &busy_events);
+    assert!(!idle_fills.is_empty());
+    assert_eq!(idle_fills, busy_fills);
+}
+
 #[rstest]
 fn test_spread_consumption_rejection_preserves_reservations(
     #[values(BookType::L1_MBP, BookType::L2_MBP, BookType::L3_MBO)] book_type: BookType,

@@ -626,6 +626,9 @@ Market data such as quotes, trades, and book updates uses Databento `ts_recv` as
 Databento synchronizes its capture clocks to UTC and documents `ts_recv` as monotonic per symbol. Publisher
 event timestamps can come from different clocks and arrive out of order. For BBO and CBBO, `ts_recv` marks
 the end of the interval. Bars use the DBN bar interval timestamp.
+A historical quotes or trades request with
+`params["ts_event_source"] = "exchange"` stamps `ts_event` with the record header's `ts_event` (the
+matching-engine time) instead; `ts_init` keeps `ts_recv`.
 `bars_timestamp_on_close` controls whether Nautilus bars use the interval open or close timestamp.
 `InstrumentStatus` uses the DBN record header `ts_event`. `DatabentoImbalance` and `DatabentoStatistics`
 keep the Databento `ts_event` and `ts_recv` fields separately. `DatabentoStatistics` also keeps `ts_ref`

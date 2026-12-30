@@ -37,7 +37,7 @@ use super::{
     is_monotonically_increasing_by_init, make_object_store_path, make_sql_safe_identifier,
     parquet_data_path_prefix, parse_filename_timestamps, query_intersects_filename,
     read_parquet_from_object_store, read_parquet_schema_from_object_store,
-    session::{MergedPages, TypedPages, decode_typed_pages},
+    session::{MergedPages, PendingPages, TypedPages, decode_typed_pages},
     urisafe_instrument_id,
 };
 use crate::{
@@ -442,6 +442,12 @@ impl ParquetDataCatalog {
         Ok(all_records)
     }
 
+    /// Streams the matching rows of every file in `ts_init` order, opening each file table only
+    /// once the merge reaches its declared start.
+    ///
+    /// Building the stream reads the Parquet footer of every file table with a timestamped name,
+    /// one file after another, before the first row: one read per file, which on a remote object
+    /// store is at least a HEAD and a footer request per file.
     pub(super) fn query_typed_pages<T>(
         &mut self,
         identifiers: Option<Vec<String>>,
@@ -465,21 +471,19 @@ impl ParquetDataCatalog {
 
         let tables =
             self.resolve_tables_for_datafusion("parquet", &files, optimize_file_loading)?;
+        let opener = self.session.table_opener();
         let mut sources = Vec::with_capacity(tables.len());
         for table in tables {
+            let first_ts = declared_start(&opener, &table.path);
             let sql = build_query(&table.name, start, end, where_clause);
-            let stream = self.session.parquet_files_batch_stream(
-                &table.name,
-                vec![table.path],
-                Some(&sql),
-            )?;
-            let pages = decode_typed_pages::<T>(stream);
-            sources.push(
-                Box::new(datafusion::BlockingBatchStream::from_stream_with_runtime(
-                    pages,
-                    &self.session.runtime,
-                )) as TypedPages<T>,
-            );
+            let opener = opener.clone();
+            let label = table.path.clone();
+            let open = move || {
+                let pages =
+                    opener.open(&table.name, vec![table.path], &sql, decode_typed_pages::<T>)?;
+                Ok(Box::new(pages) as TypedPages<T>)
+            };
+            sources.push(PendingPages::new(label, first_ts, Box::new(open)));
         }
 
         Ok(Box::new(MergedPages::new(sources, self.batch_size)))
@@ -1089,6 +1093,29 @@ impl ParquetDataCatalog {
     }
 }
 
+// The earliest `ts_init` a file table can hold: the earlier of its filename start and the smallest
+// `ts_init` its Parquet statistics record, since a write may name a start later than its first row.
+// A directory table and a file without a timestamped name declare no start. Neither does a file
+// whose statistics record no minimum or whose footer cannot be read, as its bound is unknown: it
+// opens before the first row, where an unreadable file reports its failure.
+//
+// Cost: one footer read per file table with a timestamped name, one after another and blocking the
+// caller, all before the first row and whether or not any row is then consumed. Each query starts a
+// new session, so its file metadata cache starts empty. On an object store a read is a HEAD and a
+// footer request, plus the page index that a read into the cache also loads. A file without the
+// statistic or with an unreadable footer opens up front and loses the lazy opening for itself
+// only. Opening the file later reuses the cached footer while the cache (50 MB by default) holds
+// it.
+fn declared_start(opener: &datafusion::TableOpener, path: &str) -> Option<UnixNanos> {
+    let (name_start, _) = parse_filename_timestamps(path)?;
+    let name_start = UnixNanos::from(name_start);
+
+    match opener.min_ts_init(path) {
+        Ok(Some(min_ts_init)) => Some(name_start.min(min_ts_init)),
+        Ok(None) | Err(_) => None,
+    }
+}
+
 fn is_parquet_instrument_type_prefix(prefix: &str) -> bool {
     INSTRUMENT_PATH_PREFIXES.contains(&prefix)
 }
@@ -1197,5 +1224,86 @@ fn display_batch_identifier(
         path_identifier.map(str::to_string)
     } else {
         catalog_identifier_from_metadata(metadata).or_else(|| path_identifier.map(str::to_string))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nautilus_model::data::{QuoteTick, stubs::quote_audusd};
+    use rstest::rstest;
+    use tempfile::TempDir;
+
+    use super::{ParquetDataCatalog, UnixNanos};
+
+    fn quote(ts: u64) -> QuoteTick {
+        QuoteTick {
+            ts_event: UnixNanos::from(ts),
+            ts_init: UnixNanos::from(ts),
+            ..quote_audusd()
+        }
+    }
+
+    #[rstest]
+    fn typed_pages_register_each_file_table_only_while_it_is_read() {
+        let directory = TempDir::new().unwrap();
+        let mut catalog = ParquetDataCatalog::new(directory.path(), None, Some(1), None, None);
+        for ts in [10, 20, 30] {
+            catalog
+                .write_to_parquet(&[quote(ts), quote(ts + 1)], None, None, None)
+                .unwrap();
+        }
+
+        let pages = catalog
+            .query_typed_pages::<QuoteTick>(None, None, None, None, None, false)
+            .unwrap();
+        let context = catalog.session.session_ctx.clone();
+        let registered = || {
+            (0..3)
+                .map(|index| context.table_exist(format!("parquet_{index}")).unwrap())
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(registered(), [false, false, false]);
+        let mut timeline = Vec::new();
+
+        for page in pages {
+            let page = page.unwrap();
+            timeline.push((page[0].ts_init.as_u64(), registered()));
+        }
+
+        assert_eq!(
+            timeline,
+            vec![
+                (10, vec![true, false, false]),
+                (11, vec![false, false, false]),
+                (20, vec![false, true, false]),
+                (21, vec![false, false, false]),
+                (30, vec![false, false, true]),
+                (31, vec![false, false, false]),
+            ]
+        );
+    }
+
+    #[rstest]
+    fn typed_pages_release_registered_tables_when_dropped() {
+        let directory = TempDir::new().unwrap();
+        let mut catalog = ParquetDataCatalog::new(directory.path(), None, Some(1), None, None);
+        for ts in [10, 20] {
+            catalog
+                .write_to_parquet(&[quote(ts), quote(ts + 1)], None, None, None)
+                .unwrap();
+        }
+
+        let mut pages = catalog
+            .query_typed_pages::<QuoteTick>(None, None, None, None, None, false)
+            .unwrap();
+        let context = catalog.session.session_ctx.clone();
+        pages.next().unwrap().unwrap();
+        assert!(context.table_exist("parquet_0").unwrap());
+
+        drop(pages);
+
+        assert!(!context.table_exist("parquet_0").unwrap());
+        assert!(!context.table_exist("parquet_1").unwrap());
     }
 }

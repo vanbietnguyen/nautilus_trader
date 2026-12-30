@@ -14,12 +14,22 @@
 // -------------------------------------------------------------------------------------------------
 
 //! External message bus stream encoding and republishing.
+//!
+//! A publication made on a thread while it encodes another for a way out that numbers its entries
+//! (a type whose serializer publishes) is refused by that way out before a number is reserved, so
+//! the numbers of a stream reach the way out in the order they were reserved; its delivery inside
+//! the program is untouched. The first refusal of each pair of topics is logged at error level.
 
-use std::{any::Any, cell::Cell};
+use std::{
+    any::Any,
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::{Mutex, PoisonError},
+};
 
 use anyhow::Context;
 use nautilus_model::{
-    data::{CustomData, Data, deserialize_custom_from_json},
+    data::{Bar, CustomData, Data, deserialize_custom_from_json},
     instruments::Instrument,
     reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
 };
@@ -31,7 +41,7 @@ pub(crate) mod codec;
 use self::codec::{PayloadCodecError, deserialize_payload};
 use super::{
     BusMessage, BusMessageSource, BusPayloadType, HAS_EXTERNAL_DATA_INGRESS, HAS_EXTERNAL_EGRESS,
-    MessagingSwitchboard, SUPPRESS_EXTERNAL_DEPTH, SuppressExternalGuard,
+    MessageBusExternalEgress, MessagingSwitchboard, SUPPRESS_EXTERNAL_DEPTH, SuppressExternalGuard,
     api::{
         publish_any, publish_bar, publish_deltas, publish_depth, publish_funding_rate,
         publish_index_price, publish_instrument, publish_mark_price, publish_option_greeks,
@@ -41,9 +51,9 @@ use super::{
     get_message_bus,
     mstr::{MStr, Topic},
     switchboard::{
-        get_bars_topic, get_book_deltas_topic, get_book_depth_topic, get_funding_rate_topic,
-        get_index_price_topic, get_instrument_topic, get_mark_price_topic, get_option_greeks_topic,
-        get_quotes_topic, get_trades_topic,
+        get_bars_forming_topic, get_bars_topic, get_book_deltas_topic, get_book_depth_topic,
+        get_funding_rate_topic, get_index_price_topic, get_instrument_topic, get_mark_price_topic,
+        get_option_greeks_topic, get_quotes_topic, get_trades_topic,
     },
 };
 use crate::{
@@ -132,10 +142,28 @@ where
     true
 }
 
+pub(super) fn forward_bar_to_external_egress(topic: MStr<Topic>, bar: &Bar) {
+    if HAS_EXTERNAL_EGRESS.with(Cell::get) {
+        forward_message(topic, BusPayloadType::Bar, bar, Some(bar));
+    }
+}
+
+fn forward_external_message<T: serde::Serialize + Any>(
+    topic: MStr<Topic>,
+    payload_type: BusPayloadType,
+    message: &T,
+) {
+    forward_message(topic, payload_type, message, None);
+}
+
 #[cold]
 #[inline(never)]
-fn forward_external_message<T>(topic: MStr<Topic>, payload_type: BusPayloadType, message: &T)
-where
+fn forward_message<T>(
+    topic: MStr<Topic>,
+    payload_type: BusPayloadType,
+    message: &T,
+    live_bar: Option<&Bar>,
+) where
     T: serde::Serialize + Any,
 {
     if SUPPRESS_EXTERNAL_DEPTH.with(Cell::get) > 0 {
@@ -154,7 +182,12 @@ where
             return;
         }
 
-        if bus.types_filter().contains(&payload_type) {
+        // The types filter keeps payload types off the stream; a topic routed to Pub/Sub never
+        // reaches the stream, so its route decides and the filter applies to stream topics only.
+        // Only a filtered type pays for the route check
+        if bus.types_filter().contains(&payload_type)
+            && !external_egress.borrow().routes_to_pubsub(*topic)
+        {
             return;
         }
 
@@ -169,6 +202,65 @@ where
         return;
     }
 
+    if let Some(outer) = NUMBERED_ENCODING.get() {
+        refuse_nested_publication(outer, *topic);
+        return;
+    }
+
+    // Keep a live close and its forming snapshots on the same queue even when all local
+    // subscribers run inline. Only precomputed history seals its drawables immediately.
+    // Capture destination and encoding now, and number the entry only when sent.
+    if let Some(bar) = live_bar
+        && crate::actor::callbacks_queued()
+        && (topic == get_bars_forming_topic(bar.bar_type) || topic == get_bars_topic(bar.bar_type))
+    {
+        crate::actor::queue_fixed_delivery(
+            (
+                external_egress,
+                topic,
+                *bar,
+                encoding,
+                timestamps_as_iso8601,
+            ),
+            |(egress, topic, bar, encoding, iso)| {
+                if !egress.borrow().is_closed() {
+                    encode_and_publish(egress, *topic, BusPayloadType::Bar, bar, *encoding, *iso);
+                }
+                true
+            },
+        );
+        return;
+    }
+
+    encode_and_publish(
+        &external_egress,
+        topic,
+        payload_type,
+        message,
+        encoding,
+        timestamps_as_iso8601,
+    );
+}
+
+fn encode_and_publish<T: serde::Serialize + Any>(
+    external_egress: &Rc<RefCell<Box<dyn MessageBusExternalEgress>>>,
+    topic: MStr<Topic>,
+    payload_type: BusPayloadType,
+    message: &T,
+    encoding: SerializationEncoding,
+    timestamps_as_iso8601: bool,
+) {
+    // Numbered before encoding, so a publication that cannot be encoded leaves a hole
+    let reserved = external_egress.borrow().reserve_source(*topic);
+    let source = match reserved {
+        Ok(source) => source,
+        Err(e) => {
+            log::error!("{e}");
+            return;
+        }
+    };
+
+    let numbered_encoding = source.map(|_| NumberedEncoding::start(*topic));
     let payload =
         match codec::serialize_payload(encoding, payload_type, message, timestamps_as_iso8601) {
             Ok(payload) => payload,
@@ -181,6 +273,7 @@ where
                 return;
             }
         };
+    drop(numbered_encoding);
 
     let external_egress = external_egress.borrow();
     if external_egress.is_closed() {
@@ -188,7 +281,78 @@ where
     }
 
     // Serialization can close the original destination or replace it on the bus
-    external_egress.publish(BusMessage::new(*topic, payload_type, payload, encoding));
+    let mut message = BusMessage::new(*topic, payload_type, payload, encoding);
+    message.source = source;
+    external_egress.publish(message);
+}
+
+/// Most pairs of topics whose first refusal is logged. The first new pair past them is logged with
+/// a last line saying so, and no later new pair is logged.
+const MAX_LOGGED_REFUSALS: usize = 64;
+
+/// The pairs of topics whose refusal was logged in this process.
+static LOGGED_REFUSALS: Mutex<LoggedRefusals> = Mutex::new(LoggedRefusals {
+    pairs: Vec::new(),
+    past_max: false,
+});
+
+/// The pairs of topics, the publication being encoded and the one refused, whose refusal was
+/// logged, at most [`MAX_LOGGED_REFUSALS`], and whether the line past them was logged.
+struct LoggedRefusals {
+    pairs: Vec<(Ustr, Ustr)>,
+    past_max: bool,
+}
+
+thread_local! {
+    /// The topic of the publication this thread encodes for a way out that numbered it.
+    static NUMBERED_ENCODING: Cell<Option<Ustr>> = const { Cell::new(None) };
+}
+
+/// Marks this thread as encoding a numbered publication of a topic until it is dropped, which
+/// every exit of the encoding does, an unwinding panic included.
+struct NumberedEncoding;
+
+impl NumberedEncoding {
+    fn start(topic: Ustr) -> Self {
+        NUMBERED_ENCODING.set(Some(topic));
+        Self
+    }
+}
+
+impl Drop for NumberedEncoding {
+    fn drop(&mut self) {
+        NUMBERED_ENCODING.set(None);
+    }
+}
+
+/// Refuses a publication on `topic` made while a publication on `outer` is encoded for a way out
+/// that numbers its entries, logging the first refusal of each pair of topics at error level.
+fn refuse_nested_publication(outer: Ustr, topic: Ustr) {
+    let past_max = {
+        let mut logged = LOGGED_REFUSALS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if logged.past_max || logged.pairs.contains(&(outer, topic)) {
+            return;
+        }
+
+        if logged.pairs.len() == MAX_LOGGED_REFUSALS {
+            logged.past_max = true;
+        } else {
+            logged.pairs.push((outer, topic));
+        }
+        logged.past_max
+    };
+
+    if past_max {
+        log::error!(
+            "Refused the publication on '{topic}' made while a publication on '{outer}' was encoded for a numbered stream; past {MAX_LOGGED_REFUSALS} pairs of topics, no later refusal is logged"
+        );
+    } else {
+        log::error!(
+            "Refused the publication on '{topic}' made while a publication on '{outer}' was encoded for a numbered stream: a serializer must not publish; every later one of this pair is refused without a line"
+        );
+    }
 }
 
 thread_local! {

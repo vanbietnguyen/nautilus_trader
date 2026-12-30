@@ -15,21 +15,21 @@
 
 //! Bar aggregation machinery.
 //!
-//! Defines the `BarAggregator` trait and core aggregation types (tick, volume, value, time),
+//! Defines the `BarAggregator` trait and core aggregation types (tick, volume, value, time, range),
 //! along with the `BarBuilder` and `BarAggregatorCore` components for constructing bars.
 
 use std::{
     any::Any,
     cell::{Cell, RefCell},
     fmt::Debug,
-    ops::Add,
+    ops::{Add, RangeInclusive},
     rc::{Rc, Weak},
     sync::Arc,
 };
 
 use ahash::AHashMap;
 use anyhow::Context;
-use jiff::{SignedDuration, civil::Date, tz::TimeZone};
+use jiff::{SignedDuration, Timestamp, civil::Date, tz::TimeZone};
 use nautilus_common::{
     clock::{Clock, VirtualClock},
     timer::{TimeEvent, TimeEventCallback, TimerSchedule},
@@ -62,6 +62,28 @@ use nautilus_model::{
 };
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 
+macro_rules! impl_forming_bar {
+    () => {
+        fn forming_bar(&self) -> Option<Bar> {
+            self.core.forming_bar()
+        }
+
+        fn forming_bar_updates(&self) -> usize {
+            self.core.forming_bar_updates()
+        }
+
+        fn forming_bar_generation(&self) -> usize {
+            self.core.builder.generation
+        }
+    };
+}
+
+mod range;
+mod range_inclusive;
+
+pub use range::RangeBarAggregator;
+pub use range_inclusive::RangeInclusiveBarAggregator;
+
 pub(crate) const TIME_BAR_TIMER_PREFIX: &str = "TIME_BAR_";
 
 /// Type alias for bar handler to reduce type complexity.
@@ -80,6 +102,19 @@ pub trait BarAggregator: Any + Debug {
         None
     }
 
+    /// Returns the current forming bar, when supported and open.
+    fn forming_bar(&self) -> Option<Bar> {
+        None
+    }
+    /// Returns the number of updates applied to the currently forming bar.
+    fn forming_bar_updates(&self) -> usize {
+        0
+    }
+    /// Identifies the builder's current bar across resets.
+    #[doc(hidden)]
+    fn forming_bar_generation(&self) -> usize {
+        0
+    }
     /// If the aggregator is running and will receive data from the message bus.
     fn is_running(&self) -> bool;
     /// Sets the running state of the aggregator (receiving updates when `true`).
@@ -131,6 +166,12 @@ pub trait BarAggregator: Any + Debug {
     /// Default implementation does nothing, `TimeBarAggregator` overrides.
     /// Takes an optional Rc to create weak reference internally.
     fn start_timer(&mut self, _aggregator_rc: Option<Rc<RefCell<Box<dyn BarAggregator>>>>) {}
+    /// Fires, without an update, the closes due through `ts` of an aggregator building
+    /// historical data: a time bar's interval closes, a range bar's daily boundary. Nothing
+    /// fires before the first update has started the aggregator, nor for a `ts` it has reached.
+    /// Default implementation does nothing, `TimeBarAggregator` and
+    /// `RangeBarAggregator` override.
+    fn advance_historical(&mut self, _ts: UnixNanos) {}
 
     /// Sets the weak reference to the aggregator wrapper (for historical mode).
     /// Default implementation does nothing, `TimeBarAggregator` overrides.
@@ -168,7 +209,9 @@ pub struct BarBuilder {
     price_precision: u8,
     size_precision: u8,
     initialized: bool,
+    ts_first: Option<UnixNanos>,
     ts_last: UnixNanos,
+    generation: usize,
     updates_applied: u64,
     last_close: Option<Price>,
     open: Option<Price>,
@@ -204,7 +247,9 @@ impl BarBuilder {
             price_precision,
             size_precision,
             initialized: false,
+            ts_first: None,
             ts_last: UnixNanos::default(),
+            generation: 0,
             updates_applied: 0,
             last_close: None,
             open: None,
@@ -379,6 +424,7 @@ impl BarBuilder {
             self.open = Some(open);
             self.high = Some(high);
             self.low = Some(low);
+            self.ts_first = Some(ts_init);
             self.initialized = true;
         } else {
             if high > self.high.expect("An open bar has a high") {
@@ -409,12 +455,22 @@ impl BarBuilder {
         self.low = None;
         self.close = None;
         self.volume = Quantity::zero(self.size_precision);
+        self.ts_first = None;
         self.count = 0;
+        self.generation = self.generation.wrapping_add(1);
     }
 
     /// Return the aggregated bar and reset.
     pub fn build_now(&mut self) -> Bar {
         self.build(self.ts_last, self.ts_last)
+    }
+
+    /// Returns the forming bar without resetting, or `None` when no update
+    /// has opened one since the last build.
+    #[must_use]
+    pub fn peek(&self) -> Option<Bar> {
+        let prices = self.bar_prices()?;
+        Some(self.bar(prices, self.ts_first.unwrap_or(self.ts_last), self.ts_last))
     }
 
     /// Returns the aggregated bar for the given timestamps, then resets the builder.
@@ -516,6 +572,14 @@ impl BarAggregatorCore {
         self.handler = handler;
     }
 
+    fn forming_bar(&self) -> Option<Bar> {
+        self.builder.peek()
+    }
+
+    const fn forming_bar_updates(&self) -> usize {
+        self.builder.count
+    }
+
     fn is_stale(&self, ts_init: UnixNanos) -> bool {
         ts_init < self.builder.ts_last
     }
@@ -551,6 +615,7 @@ macro_rules! impl_core_bar_aggregator {
         }
 
         $bar_forming
+        impl_forming_bar!();
 
         fn is_running(&self) -> bool {
             self.core.is_running
@@ -1621,6 +1686,10 @@ pub struct TimeBarAggregator {
     stored_open_ns: UnixNanos,
     last_close_ns: Option<UnixNanos>,
     next_close_ns: UnixNanos,
+    /// When a session bar's session opens, from local midnight.
+    session_open: Option<SignedDuration>,
+    /// The first and the last instant of the session that the bar being built covers.
+    session: Option<RangeInclusive<UnixNanos>>,
     skip_first_non_full_bar: bool,
     first_close_ns: UnixNanos,
     skip_gap_bar: bool,
@@ -1704,6 +1773,8 @@ impl TimeBarAggregator {
             stored_open_ns: UnixNanos::default(),
             last_close_ns: None,
             next_close_ns: UnixNanos::default(),
+            session_open: None,
+            session: None,
             skip_first_non_full_bar,
             first_close_ns: UnixNanos::default(),
             skip_gap_bar: skip_first_non_full_bar,
@@ -1718,6 +1789,18 @@ impl TimeBarAggregator {
             warmup_dependents: Vec::new(),
             warmup_time_dependents: Vec::new(),
         }
+    }
+
+    /// Leaves out of each bar what trades before `open` of the local day it closes in, or after
+    /// its close.
+    #[must_use]
+    pub fn with_session_open(mut self, open: Option<SignedDuration>) -> Self {
+        // The session's configured exclusive close is represented by its last inclusive nanosecond.
+        if open.is_some() {
+            self.is_left_open = true;
+        }
+        self.session_open = open;
+        self
     }
 
     /// Returns the calendar time zone used to align bar boundaries.
@@ -1748,18 +1831,50 @@ impl TimeBarAggregator {
         &mut self,
         aggregator_rc: Option<Rc<RefCell<Box<dyn BarAggregator>>>>,
     ) {
+        let now = self.clock.borrow().timestamp_ns();
+        self.start_timer_from(now, aggregator_rc);
+    }
+
+    fn start_timer_from(
+        &mut self,
+        now: UnixNanos,
+        aggregator_rc: Option<Rc<RefCell<Box<dyn BarAggregator>>>>,
+    ) {
+        let first_close_ns = self.arm_timer(now, aggregator_rc);
+        let armed_at = self.clock.borrow().timestamp_ns();
+
+        if armed_at > first_close_ns {
+            self.next_close_ns = first_close_ns;
+            self.arm_timer(armed_at, None);
+        }
+    }
+
+    /// Builds the bar the builder holds of an interval that ended before `now`, then schedules the
+    /// closes from `now` on. Returns the first one.
+    fn arm_timer(
+        &mut self,
+        now: UnixNanos,
+        aggregator_rc: Option<Rc<RefCell<Box<dyn BarAggregator>>>>,
+    ) -> UnixNanos {
+        let ended = self.next_close_ns != UnixNanos::default() && self.next_close_ns < now;
+
+        if ended && self.core.builder.count > 0 {
+            self.close_interval(self.pending_close());
+        }
+
         // Read before the new callback resets the timer flag, a stopped timer tracks no close
         let prior_pending = self.next_close();
         let callback = self.create_timer_callback(aggregator_rc);
 
-        let now = self.clock.borrow().utc_now();
+        let now = now.to_datetime_utc();
         let today = self.time_zone.to_datetime(now).date();
+        let delay = SignedDuration::from_micros(self.bar_build_delay as i64);
 
         if self.historical_mode {
             self.warmup_origin = Some(today);
         }
         // A live timer which continues warmup stays on the warmup's grid
-        self.calendar_origin = Some(self.warmup_origin.unwrap_or(today));
+        self.calendar_origin = Some(self.warmup_origin.or(self.calendar_origin).unwrap_or(today));
         let (previous, open, close) = get_time_bar_bounds(
             now,
             &self.bar_type(),
@@ -1767,7 +1882,6 @@ impl TimeBarAggregator {
             &self.time_zone,
             self.calendar_origin,
         );
-        let delay = SignedDuration::from_micros(self.bar_build_delay as i64);
         let start_time = open + delay;
         let start_time_ns = UnixNanos::from(start_time);
         let uses_calendar_timer = self.uses_calendar_timer();
@@ -1775,7 +1889,7 @@ impl TimeBarAggregator {
         // Warmup can process the close at the start time before the live timer starts, or with a
         // build delay leave it pending just ahead
         let fire_immediately = if starts_on_close {
-            self.last_close_ns != Some(start_time_ns)
+            self.last_close_ns != Some(start_time_ns) && self.next_close_ns <= start_time_ns
         } else {
             start_time > now && prior_pending == Some(start_time_ns)
         };
@@ -1843,6 +1957,14 @@ impl TimeBarAggregator {
                 .unwrap_or(first_close_ns)
         };
 
+        // Every interval that ended before `now` is closed, whether or not it held an update: a
+        // late tick of one is refused, as after a close by the timer
+        if ended {
+            self.last_close_ns = self.last_close_ns.max(Some(self.stored_open_ns));
+        }
+
+        self.open_session(first_close_ns.to_datetime_utc() - delay);
+
         log::debug!(
             "Started timer {}, start_time={:?}, historical_mode={}, fire_immediately={}, now={:?}, bar_build_delay={}",
             self.timer_name,
@@ -1852,6 +1974,8 @@ impl TimeBarAggregator {
             now,
             self.bar_build_delay
         );
+
+        first_close_ns
     }
 
     fn create_timer_callback(
@@ -2119,6 +2243,7 @@ impl TimeBarAggregator {
                 self.calendar_origin,
                 delay,
             ) {
+                self.open_session(next.to_datetime_utc() - delay);
                 self.next_close_ns = next;
             } else {
                 self.timer_active.set(false);
@@ -2153,9 +2278,32 @@ impl TimeBarAggregator {
         }
     }
 
+    /// Places the session of the bar that closes at `close`, without the build delay.
+    fn open_session(&mut self, close: Timestamp) {
+        let Some(open) = self.session_open else {
+            return;
+        };
+        let midnight = self.time_zone.to_datetime(close).date().at(0, 0, 0, 0);
+        let open = self
+            .time_zone
+            .to_timestamp(midnight.checked_add(open).expect("valid session open"))
+            .expect("valid session open");
+        self.session = Some(UnixNanos::from(open)..=UnixNanos::from(close));
+    }
+
+    /// Whether a session bar leaves out what trades at `ts_init`. After the bar's close too: its
+    /// timer can be late, and the next bar's session is not open yet.
+    fn is_outside_session(&self, ts_init: UnixNanos) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| !session.contains(&ts_init))
+    }
+
     fn bar_timestamp(&self, close: UnixNanos) -> UnixNanos {
         if self.timestamp_on_close {
             close
+        } else if let Some(session) = &self.session {
+            *session.start()
         } else {
             self.stored_open_ns
         }
@@ -2214,18 +2362,16 @@ impl TimeBarAggregator {
     }
 
     fn uses_calendar_timer(&self) -> bool {
-        matches!(
-            self.bar_type().spec().aggregation,
-            BarAggregation::Month | BarAggregation::Year
-        ) || (self.time_zone != TimeZone::UTC
-            && matches!(
-                self.bar_type().spec().aggregation,
-                BarAggregation::Day | BarAggregation::Week
-            ))
+        match self.bar_type().spec().aggregation {
+            BarAggregation::Month | BarAggregation::Year => true,
+            BarAggregation::Day | BarAggregation::Week => self.time_zone != TimeZone::UTC,
+            aggregation => aggregation.is_session(),
+        }
     }
 
     fn advance_live_time(&mut self, ts_init: UnixNanos, include_close: bool) -> bool {
-        if !self.timer_active.get() {
+        // Stop cancels alerts, but the engine keeps processing ticks on an established grid
+        if self.calendar_origin.is_none() {
             return true;
         }
 
@@ -2314,6 +2460,12 @@ impl TimeBarAggregator {
         test_clock.set_time(ts_init);
     }
 
+    /// Returns whether the aggregator builds historical data on a clock its first update has
+    /// already started.
+    pub(crate) fn has_started_historical_clock(&self) -> bool {
+        self.historical_mode && self.clock.borrow().timestamp_ns() != UnixNanos::default()
+    }
+
     /// Flushes the deferred historical close, if any, and returns whether there was one.
     ///
     /// Call once no more updates can arrive at its timestamp.
@@ -2355,6 +2507,7 @@ impl BarAggregator for TimeBarAggregator {
         let ts_event = self.bar_timestamp(close);
         Some(builder.bar(prices, ts_event, close))
     }
+    impl_forming_bar!();
 
     fn is_running(&self) -> bool {
         self.core.is_running
@@ -2389,9 +2542,21 @@ impl BarAggregator for TimeBarAggregator {
             self.advance_live_time(ts_init, self.is_left_open)
         };
 
-        if accepted {
-            self.core.builder.update(price, size, ts_init);
+        if !accepted && !self.historical_mode {
+            // Named one by one, so a run can count what its closed intervals left out of the bars
+            log::warn!(
+                "{} refused a live update stamped {ts_init}: its last close was {}, \
+                 price {price}, size {size}",
+                self.bar_type(),
+                self.last_close_ns.unwrap_or_default(),
+            );
         }
+
+        if !accepted || self.is_outside_session(ts_init) {
+            return;
+        }
+
+        self.core.builder.update(price, size, ts_init);
     }
 
     fn update_bar(&mut self, bar: Bar, volume: Quantity, ts_init: UnixNanos) {
@@ -2465,6 +2630,13 @@ impl BarAggregator for TimeBarAggregator {
 
     fn start_timer(&mut self, aggregator_rc: Option<Rc<RefCell<Box<dyn BarAggregator>>>>) {
         self.start_timer_internal(aggregator_rc);
+    }
+
+    fn advance_historical(&mut self, ts: UnixNanos) {
+        let now = self.clock.borrow().timestamp_ns();
+        if self.has_started_historical_clock() && ts > now {
+            self.preprocess_historical_events(ts, false, now);
+        }
     }
 
     fn set_adjustment(&mut self, adjustment: Decimal, mode: ContinuousFutureAdjustmentType) {
@@ -3407,8 +3579,13 @@ mod fixtures;
 mod tests {
     use std::sync::Arc;
 
-    use nautilus_common::clock::VirtualClock;
-    use nautilus_core::UnixNanos;
+    use nautilus_common::{
+        clock::VirtualClock,
+        live::clock::LiveClock,
+        runner::{TimeEventMessage, TimeEventSender},
+        timer::TimeEvent,
+    };
+    use nautilus_core::{UUID4, UnixNanos};
     #[cfg(feature = "defi")]
     use nautilus_model::identifiers::TradeId;
     use nautilus_model::{
@@ -3422,6 +3599,440 @@ mod tests {
     use rstest::rstest;
 
     use super::{fixtures::*, *};
+
+    #[rstest]
+    fn test_takeover_rejects_a_skipped_minute_but_keeps_the_current_one(equity_aapl: Equity) {
+        let at = |second: u64| UnixNanos::from(second * 1_000_000_000);
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        clock.borrow_mut().set_time(at(119));
+        let (builder, bars) = start_time_bar_aggregator(
+            &InstrumentAny::Equity(equity_aapl),
+            BarSpecification::new(1, BarAggregation::Minute, PriceType::Last),
+            &clock,
+            false,
+            BarIntervalType::LeftOpen,
+        );
+        let trade = |size: u64, second| {
+            builder
+                .borrow_mut()
+                .update(Price::from("100.00"), Quantity::from(size), at(second));
+        };
+        trade(1, 119);
+        builder.borrow_mut().stop();
+        clock.borrow_mut().set_time(at(421));
+        builder.borrow_mut().start_timer(Some(Rc::clone(&builder)));
+        trade(2, 300);
+        trade(4, 421);
+        advance_and_fire(&clock, at(480));
+
+        let bars = bars.lock();
+        assert_eq!(bars.len(), 2);
+        assert_eq!(
+            (bars[0].ts_init, bars[0].volume),
+            (at(120), Quantity::from(1))
+        );
+        assert_eq!(
+            (bars[1].ts_init, bars[1].volume),
+            (at(480), Quantity::from(4))
+        );
+    }
+
+    const NEW_YORK: SessionHours = (
+        BarAggregation::SessionNewYork,
+        "America/New_York",
+        (34_200, 57_600),
+    );
+    const LONDON: SessionHours = (
+        BarAggregation::SessionLondon,
+        "Europe/London",
+        (28_800, 59_400),
+    );
+    const ASIA: SessionHours = (BarAggregation::SessionAsia, "Asia/Tokyo", (32_400, 54_000));
+
+    /// The zone and the open and close, in seconds from local midnight.
+    type SessionHours = (BarAggregation, &'static str, (i64, i64));
+
+    struct SessionBars {
+        clock: Rc<RefCell<VirtualClock>>,
+        builder: Rc<RefCell<Box<dyn BarAggregator>>>,
+        published: Arc<Mutex<Vec<Bar>>>,
+    }
+
+    impl SessionBars {
+        fn new((aggregation, zone, (open, close)): SessionHours, historical_mode: bool) -> Self {
+            let clock = Rc::new(RefCell::new(VirtualClock::new()));
+            let bar_type = BarType::new(
+                InstrumentId::from("MNQM6.GLBX"),
+                BarSpecification::new(1, aggregation, PriceType::Last),
+                AggregationSource::Internal,
+            );
+            let (published, record) = recording_handler();
+            let mut aggregator = TimeBarAggregator::new(
+                bar_type,
+                2,
+                0,
+                Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
+                record,
+                false,
+                true,
+                BarIntervalType::LeftOpen,
+                Some(SignedDuration::from_secs(close) - SignedDuration::from_nanos(1)),
+                nautilus_core::datetime::get_timezone(zone).unwrap(),
+                0,
+                false,
+            )
+            .with_session_open(Some(SignedDuration::from_secs(open)));
+            aggregator.historical_mode = historical_mode;
+            let builder: Rc<RefCell<Box<dyn BarAggregator>>> =
+                Rc::new(RefCell::new(Box::new(aggregator)));
+            builder
+                .borrow_mut()
+                .set_aggregator_weak(Rc::downgrade(&builder));
+            Self {
+                clock,
+                builder,
+                published,
+            }
+        }
+
+        fn trade(&self, size: u64, at: UnixNanos) {
+            self.builder
+                .borrow_mut()
+                .update(Price::from("100.00"), Quantity::from(size), at);
+        }
+
+        /// When each bar closed, and its volume.
+        fn published(&self) -> Vec<(UnixNanos, Quantity)> {
+            self.published
+                .lock()
+                .iter()
+                .map(|bar| (bar.ts_event, bar.volume))
+                .collect()
+        }
+    }
+
+    fn utc(at: &str) -> UnixNanos {
+        UnixNanos::from(at.parse::<Timestamp>().unwrap())
+    }
+
+    const NANO: DurationNanos = DurationNanos::new(1);
+
+    /// The days before and after a clock change: a trade at the open is in the bar, one at the
+    /// close is not.
+    #[rstest]
+    #[case::new_york_spring(NEW_YORK, [("2026-03-06T14:30:00Z", "2026-03-06T21:00:00Z"), ("2026-03-09T13:30:00Z", "2026-03-09T20:00:00Z")])]
+    #[case::new_york_autumn(NEW_YORK, [("2026-10-30T13:30:00Z", "2026-10-30T20:00:00Z"), ("2026-11-02T14:30:00Z", "2026-11-02T21:00:00Z")])]
+    #[case::london_spring(LONDON, [("2026-03-27T08:00:00Z", "2026-03-27T16:30:00Z"), ("2026-03-30T07:00:00Z", "2026-03-30T15:30:00Z")])]
+    #[case::london_autumn(LONDON, [("2026-10-23T07:00:00Z", "2026-10-23T15:30:00Z"), ("2026-10-26T08:00:00Z", "2026-10-26T16:30:00Z")])]
+    #[case::asia_spring(ASIA, [("2026-03-06T00:00:00Z", "2026-03-06T06:00:00Z"), ("2026-03-09T00:00:00Z", "2026-03-09T06:00:00Z")])]
+    #[case::asia_autumn(ASIA, [("2026-10-30T00:00:00Z", "2026-10-30T06:00:00Z"), ("2026-11-02T00:00:00Z", "2026-11-02T06:00:00Z")])]
+    fn test_session_bar_holds_its_hours_on_both_sides_of_a_clock_change(
+        #[case] hours: SessionHours,
+        #[case] days: [(&str, &str); 2],
+    ) {
+        let bars = SessionBars::new(hours, true);
+        let days = days.map(|(open, close)| (utc(open), utc(close)));
+
+        for (open, close) in days {
+            bars.trade(1, open - NANO);
+            bars.trade(2, open);
+            bars.trade(4, close - NANO);
+            bars.trade(8, close);
+        }
+
+        let expected = days.map(|(_, close)| (close - NANO, Quantity::from(6)));
+        assert_eq!(bars.published(), expected);
+    }
+
+    /// Thursday's bar, then no trade in Friday's session: Monday's open is Monday's own.
+    #[rstest]
+    #[case::no_trade_all_day(&[])]
+    #[case::trades_outside_its_hours(&["2026-04-24T08:00:00Z", "2026-04-24T20:30:00Z"])]
+    fn test_session_bar_after_a_day_without_one_opens_at_its_own_open(#[case] friday: &[&str]) {
+        let bars = SessionBars::new(NEW_YORK, true);
+        bars.trade(1, utc("2026-04-23T15:00:00Z"));
+        for at in friday {
+            bars.trade(16, utc(at));
+        }
+        let open = utc("2026-04-27T13:30:00Z");
+        bars.trade(2, open - NANO);
+        bars.trade(4, open);
+        bars.builder
+            .borrow_mut()
+            .advance_historical(utc("2026-04-27T21:00:00Z"));
+
+        assert_eq!(
+            bars.published(),
+            [
+                (utc("2026-04-23T20:00:00Z") - NANO, Quantity::from(1)),
+                (utc("2026-04-27T20:00:00Z") - NANO, Quantity::from(4)),
+            ]
+        );
+    }
+
+    #[rstest]
+    fn test_session_open_timestamp_uses_the_configured_open() {
+        let bars = SessionBars::new(NEW_YORK, true);
+        bars.builder
+            .borrow_mut()
+            .as_any_mut()
+            .downcast_mut::<TimeBarAggregator>()
+            .unwrap()
+            .timestamp_on_close = false;
+        bars.trade(1, utc("2026-04-23T15:00:00Z"));
+        bars.trade(2, utc("2026-04-24T15:00:00Z"));
+        bars.trade(4, utc("2026-04-24T20:00:00Z"));
+        assert_eq!(
+            bars.published(),
+            [
+                (utc("2026-04-23T13:30:00Z"), Quantity::from(1)),
+                (utc("2026-04-24T13:30:00Z"), Quantity::from(2))
+            ]
+        );
+    }
+
+    #[rstest]
+    fn test_session_takeover_at_a_completed_close_arms_only_the_next_day() {
+        let bars = SessionBars::new(NEW_YORK, true);
+        let close = utc("2026-04-23T20:00:00Z") - NANO;
+        bars.trade(1, utc("2026-04-23T15:00:00Z"));
+        let mut builder = bars.builder.borrow_mut();
+        builder.advance_historical(close);
+        assert_eq!(bars.published(), [(close, Quantity::from(1))]);
+        builder.stop();
+        builder.set_historical_mode(false, Box::new(|_| panic!("duplicate session close")));
+        builder.start_timer(Some(Rc::clone(&bars.builder)));
+        let next = builder
+            .as_any()
+            .downcast_ref::<TimeBarAggregator>()
+            .unwrap()
+            .next_close();
+        assert_eq!(next, Some(utc("2026-04-24T20:00:00Z") - NANO));
+    }
+
+    /// A tick can advance a session before its delayed timer runs.
+    #[rstest]
+    fn test_trade_at_session_close_closes_the_bar_before_the_timer_and_is_in_neither_bar() {
+        let bars = SessionBars::new(NEW_YORK, false);
+        bars.clock
+            .borrow_mut()
+            .set_time(utc("2026-04-23T12:00:00Z"));
+        bars.builder
+            .borrow_mut()
+            .start_timer(Some(Rc::clone(&bars.builder)));
+        let close = utc("2026-04-23T20:00:00Z");
+        bars.trade(1, utc("2026-04-23T15:00:00Z"));
+        bars.trade(8, close);
+        assert_eq!(bars.published(), [(close - NANO, Quantity::from(1))]);
+        assert_eq!(bars.builder.borrow().bar_forming(), None);
+        advance_and_fire(&bars.clock, close + DurationNanos::from_millis(5));
+        assert_eq!(bars.builder.borrow().bar_forming(), None);
+
+        bars.trade(2, utc("2026-04-24T13:30:00Z"));
+        let next_close = utc("2026-04-24T20:00:00Z");
+        advance_and_fire(&bars.clock, next_close);
+
+        assert_eq!(
+            bars.published(),
+            [
+                (close - NANO, Quantity::from(1)),
+                (next_close - NANO, Quantity::from(2)),
+            ]
+        );
+    }
+
+    #[derive(Debug)]
+    struct IgnoredTimeEvents;
+
+    impl TimeEventSender for IgnoredTimeEvents {
+        fn send(&self, _message: TimeEventMessage) {}
+    }
+
+    /// A minute ends between the clock reading and the registration of the live timer, which then
+    /// fires late, and by the same offset at every later close. The minute's bar is built with its
+    /// own trade, and the next close is a whole minute.
+    #[rstest]
+    fn test_close_passing_before_the_live_timer_is_set_keeps_later_closes_on_the_grid(
+        equity_aapl: Equity,
+    ) {
+        let minute = DurationNanos::from_secs(60);
+        let live = LiveClock::new(Some(Arc::new(IgnoredTimeEvents)));
+        let close = live.timestamp_ns().floor(minute);
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(live));
+        let bar_type = BarType::new(
+            equity_aapl.id,
+            BarSpecification::new(1, BarAggregation::Minute, PriceType::Last),
+            AggregationSource::Internal,
+        );
+        let (handler, record) = recording_handler();
+        let mut aggregator = TimeBarAggregator::new(
+            bar_type,
+            equity_aapl.price_precision,
+            equity_aapl.size_precision(),
+            Rc::clone(&clock),
+            record,
+            false,
+            true,
+            BarIntervalType::LeftOpen,
+            None,
+            TimeZone::UTC,
+            0,
+            false,
+        );
+        let before = close.saturating_sub(DurationNanos::new(1));
+        aggregator.update(Price::from("100.00"), Quantity::from(3), before);
+        let rc: Rc<RefCell<Box<dyn BarAggregator>>> = Rc::new(RefCell::new(Box::new(aggregator)));
+
+        rc.borrow_mut()
+            .as_any_mut()
+            .downcast_mut::<TimeBarAggregator>()
+            .unwrap()
+            .start_timer_from(before, Some(Rc::clone(&rc)));
+
+        let next = clock
+            .borrow()
+            .next_time_ns(&format!("TIME_BAR_{bar_type}"))
+            .unwrap();
+        assert_eq!(next, next.floor(minute));
+        assert!(next > close);
+        let bars = handler.lock();
+        assert_eq!(bars.len(), 1);
+        assert_eq!(
+            (bars[0].ts_init, bars[0].volume),
+            (close, Quantity::from(3))
+        );
+        drop(bars);
+
+        // A late trade of the minute just built is refused, as after a close by the timer
+        let mut taken_over = rc.borrow_mut();
+        let taken_over = taken_over
+            .as_any_mut()
+            .downcast_mut::<TimeBarAggregator>()
+            .unwrap();
+        taken_over.update(Price::from("101.00"), Quantity::from(5), before);
+        assert_eq!(taken_over.core.builder.count, 0);
+    }
+
+    #[rstest]
+    fn test_time_bar_aggregator_stop_clears_timer_and_allows_restart(
+        equity_aapl: Equity,
+        #[values(0, 15)] restart_micros: u64,
+    ) {
+        let instrument = InstrumentAny::Equity(equity_aapl);
+        let bar_spec = BarSpecification::new(1, BarAggregation::Second, PriceType::Last);
+        let bar_type = BarType::new(instrument.id(), bar_spec, AggregationSource::Internal);
+        let timer_name = format!("TIME_BAR_{bar_type}");
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+
+        let aggregator = TimeBarAggregator::new(
+            bar_type,
+            instrument.price_precision(),
+            instrument.size_precision(),
+            Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
+            |_bar: Bar| {},
+            true,
+            false,
+            BarIntervalType::LeftOpen,
+            None,
+            TimeZone::UTC,
+            15,
+            false,
+        );
+
+        let boxed: Box<dyn BarAggregator> = Box::new(aggregator);
+        let rc = Rc::new(RefCell::new(boxed));
+
+        rc.borrow_mut().start_timer(Some(Rc::clone(&rc)));
+        assert_eq!(clock.borrow().timer_names(), vec![timer_name.as_str()]);
+
+        let first_close = clock.borrow().next_time_ns(&timer_name).unwrap();
+
+        rc.borrow_mut().stop();
+        assert!(clock.borrow().timer_names().is_empty());
+        clock
+            .borrow_mut()
+            .set_time(UnixNanos::from_micros(restart_micros));
+
+        rc.borrow_mut().start_timer(Some(Rc::clone(&rc)));
+        assert_eq!(clock.borrow().timer_names(), vec![timer_name.as_str()]);
+        assert_eq!(clock.borrow().next_time_ns(&timer_name), Some(first_close));
+    }
+
+    #[rstest]
+    fn test_composite_time_bar_keeps_standard_timer_name_and_grid_on_restart(
+        equity_aapl: Equity,
+        #[values(false, true)] skip_partial: bool,
+    ) {
+        let instrument = InstrumentAny::Equity(equity_aapl);
+        let bar_type = BarType::new_composite(
+            instrument.id(),
+            BarSpecification::new(5, BarAggregation::Minute, PriceType::Last),
+            AggregationSource::Internal,
+            1,
+            BarAggregation::Minute,
+            AggregationSource::External,
+        );
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let minute = |n: u64| UnixNanos::from(n * 60_000_000_000);
+        clock.borrow_mut().set_time(minute(9));
+        let (bars, record) = recording_handler();
+
+        let aggregator = TimeBarAggregator::new(
+            bar_type,
+            instrument.price_precision(),
+            instrument.size_precision(),
+            Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
+            record,
+            false,
+            true,
+            BarIntervalType::LeftOpen,
+            None,
+            TimeZone::UTC,
+            0,
+            skip_partial,
+        );
+
+        let boxed: Box<dyn BarAggregator> = Box::new(aggregator);
+        let rc = Rc::new(RefCell::new(boxed));
+        rc.borrow_mut().start_timer(Some(Rc::clone(&rc)));
+
+        let expected = format!("TIME_BAR_{}", bar_type.standard());
+        assert!(
+            clock.borrow().timer_names().contains(&expected.as_str()),
+            "timer names {:?} should contain {expected}",
+            clock.borrow().timer_names(),
+        );
+
+        rc.borrow_mut().stop();
+        let price = Price::from("100.00");
+        for (end, volume) in [(10, 1_u64), (11, 2)] {
+            let at = minute(end);
+            clock.borrow_mut().set_time(at);
+            rc.borrow_mut().handle_bar(Bar::new(
+                bar_type.composite(),
+                price,
+                price,
+                price,
+                price,
+                Quantity::from(volume),
+                at,
+                at,
+            ));
+        }
+        assert!(clock.borrow().timer_names().is_empty());
+        rc.borrow_mut().start_timer(Some(Rc::clone(&rc)));
+        advance_and_fire(&clock, minute(15));
+        let actual: Vec<_> = bars
+            .lock()
+            .iter()
+            .map(|bar| (bar.ts_init, bar.volume))
+            .collect();
+        let expected = [
+            (minute(10), Quantity::from(1)),
+            (minute(15), Quantity::from(2)),
+        ];
+        assert_eq!(actual, expected[usize::from(skip_partial)..]);
+    }
 
     #[rstest]
     fn test_bar_builder_initialization(equity_aapl: Equity) {
@@ -3441,6 +4052,84 @@ mod tests {
 
         assert!(!builder.initialized);
         assert_eq!(builder.ts_last, 0);
+        assert_eq!(builder.count, 0);
+    }
+
+    #[rstest]
+    fn test_bar_builder_peek_preserves_forming_bar(equity_aapl: Equity) {
+        let bar_type = BarType::new(
+            equity_aapl.id,
+            BarSpecification::new(3, BarAggregation::Tick, PriceType::Last),
+            AggregationSource::Internal,
+        );
+        let mut builder = BarBuilder::new(
+            bar_type,
+            equity_aapl.price_precision,
+            equity_aapl.size_precision(),
+        );
+
+        assert!(builder.peek().is_none());
+        let first = Price::from("100.00");
+        builder.update(first, Quantity::from(1), 1000.into());
+        assert_eq!(
+            builder.peek(),
+            Some(Bar::new(
+                bar_type,
+                first,
+                first,
+                first,
+                first,
+                1.into(),
+                1000.into(),
+                1000.into()
+            )),
+        );
+        assert_eq!(builder.count, 1);
+
+        let second = Price::from("95.00");
+        builder.update(second, Quantity::from(2), 2000.into());
+        let expected_peek = Bar::new(
+            bar_type,
+            first,
+            first,
+            second,
+            second,
+            3.into(),
+            1000.into(),
+            2000.into(),
+        );
+        let expected_built = Bar::new(
+            bar_type,
+            first,
+            first,
+            second,
+            second,
+            3.into(),
+            2000.into(),
+            2000.into(),
+        );
+        assert_eq!(builder.peek(), Some(expected_peek));
+        assert_eq!(builder.count, 2);
+        assert_eq!(builder.build_now(), expected_built);
+        assert!(builder.initialized);
+        assert!(builder.peek().is_none());
+
+        builder.update(first, Quantity::from(1), 3000.into());
+        assert_eq!(
+            builder.peek(),
+            Some(Bar::new(
+                bar_type,
+                first,
+                first,
+                first,
+                first,
+                1.into(),
+                3000.into(),
+                3000.into(),
+            ))
+        );
+        builder.reset();
+        assert!(builder.peek().is_none());
         assert_eq!(builder.count, 0);
     }
 

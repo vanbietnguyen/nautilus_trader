@@ -139,6 +139,7 @@ pub struct BacktestEngine {
     run_finished: Option<UnixNanos>,
     backtest_start: Option<UnixNanos>,
     backtest_end: Option<UnixNanos>,
+    replay_end: Option<UnixNanos>,
     precision_skip_warned: Cell<bool>,
     funding_error: Option<String>,
     terminal_error: Option<TerminalRunError>,
@@ -209,6 +210,7 @@ impl BacktestEngine {
             run_finished: None,
             backtest_start: None,
             backtest_end: None,
+            replay_end: None,
             precision_skip_warned: Cell::new(false),
             funding_error: None,
             terminal_error: None,
@@ -285,6 +287,13 @@ impl BacktestEngine {
     #[must_use]
     pub const fn backtest_start(&self) -> Option<UnixNanos> {
         self.backtest_start
+    }
+
+    /// Returns the clock after the last replay timers, before managed exits and residual
+    /// order latency can advance it beyond the observed replay window.
+    #[must_use]
+    pub const fn replay_end(&self) -> Option<UnixNanos> {
+        self.replay_end
     }
 
     /// Returns the last backtest range end, if any.
@@ -698,6 +707,26 @@ impl BacktestEngine {
         if item.is_order_book_data() {
             self.replay_metadata.has_book_data.insert(instr_id);
         }
+    }
+
+    /// Routes the given data to the simulated exchanges before a run, as a run routes the data
+    /// it replays, so the exchanges start from the market state that data leaves.
+    ///
+    /// The data is not cached, published or added to the engine's data.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an exchange fails to process the data.
+    pub fn add_exchange_data(&mut self, data: &[Data]) -> anyhow::Result<()> {
+        for item in data {
+            Self::route_data_to_exchange(
+                &self.venues,
+                &mut self.has_book_processed,
+                &self.kernel.clock,
+                item.into(),
+            )?;
+        }
+        Ok(())
     }
 
     /// Adds an actor to the backtest engine.
@@ -1488,6 +1517,7 @@ impl BacktestEngine {
             self.settle_venues(ts_now, SettlementScope::All)?;
         }
 
+        self.replay_end = Some(ts_now);
         let shutdown = self.kernel.begin_trader_shutdown();
         let exit_result = self.settle_strategy_exits(&mut ts_now);
         let stop_result = self
@@ -1795,6 +1825,7 @@ impl BacktestEngine {
         self.run_finished = None;
         self.backtest_start = None;
         self.backtest_end = None;
+        self.replay_end = None;
         self.precision_skip_warned.set(false);
         self.funding_error = None;
         self.iteration = 0;
@@ -3549,8 +3580,11 @@ mod tests {
         },
         msgbus::{
             self, MessagingSwitchboard, ShareableMessageHandler, TypedHandler, TypedIntoHandler,
-            stubs::{TypedIntoMessageSavingHandler, get_typed_into_message_saving_handler},
-            switchboard::{get_event_order_topic, get_quotes_topic},
+            stubs::{
+                TypedIntoMessageSavingHandler, get_typed_into_message_saving_handler,
+                get_typed_message_saving_handler,
+            },
+            switchboard::{get_event_order_topic, get_quotes_topic, get_trades_topic},
         },
         nautilus_actor,
         runner::{DataCommandSender, TradingCommandMessage, TradingCommandSender},
@@ -3578,17 +3612,17 @@ mod tests {
     use nautilus_model::{
         data::{
             Bar, BarSpecification, BarType, Data, IndexPriceUpdate, InstrumentClose,
-            InstrumentStatus, QuoteTick,
+            InstrumentStatus, QuoteTick, TradeTick,
         },
         enums::{
-            AccountType, BarAggregation, BookType, ContingencyType, InstrumentCloseType,
-            LiquiditySide, MarketStatus, MarketStatusAction, OmsType, OrderSide, OrderStatus,
-            OrderType, PositionSide, TimeInForce, TriggerType,
+            AccountType, AggressorSide, BarAggregation, BookType, ContingencyType,
+            InstrumentCloseType, LiquiditySide, MarketStatus, MarketStatusAction, OmsType,
+            OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce, TriggerType,
         },
         events::{OrderEventAny, order::spec::OrderUpdatedSpec},
         identifiers::{
             AccountId, ActorId, ClientId, ClientOrderId, ExecAlgorithmId, OrderListId, PositionId,
-            StrategyId, TraderId, Venue, VenueOrderId,
+            StrategyId, TradeId, TraderId, Venue, VenueOrderId,
         },
         instruments::{
             BinaryOption, CryptoPerpetual, Instrument, InstrumentAny,
@@ -7534,7 +7568,8 @@ mod tests {
             .run(Some(0.into()), Some(1.into()), None, true)
             .unwrap();
         let clock = engine.kernel.trader.borrow().get_component_clocks()[0].clone();
-        let end = clock.borrow().timestamp_ns() + DurationNanos::new(100_000_000);
+        let replay_end = clock.borrow().timestamp_ns();
+        let end = replay_end + DurationNanos::new(100_000_000);
         let fired = Rc::new(Cell::new(false));
         let flag = fired.clone();
         let callback = TimeEventCallback::RustLocal(Rc::new(move |_| flag.set(true)));
@@ -7545,8 +7580,12 @@ mod tests {
 
         engine.end().unwrap();
 
+        assert_eq!(engine.replay_end(), Some(replay_end));
         assert_eq!(engine.backtest_end(), Some(end));
         assert!(!fired.get());
+
+        engine.reset().unwrap();
+        assert_eq!(engine.replay_end(), None);
     }
 
     #[rstest]
@@ -9148,5 +9187,306 @@ instance = ResetStrategy(config)
             .unwrap()
             .market_status;
         assert_eq!(market_status, MarketStatus::Closed);
+    }
+
+    // Adds the venue options of our backtests (netting, margin, an L1 book that trades move,
+    // a static latency of 250 ms) and ETHUSDT-PERP.BINANCE, returning the instrument's ID
+    fn add_exchange_data_venue(engine: &mut BacktestEngine) -> InstrumentId {
+        let instrument = crypto_perpetual_ethusdt();
+        let instrument_id = instrument.id();
+        let venue_config = SimulatedVenueConfig::builder()
+            .venue(instrument_id.venue)
+            .oms_type(OmsType::Netting)
+            .account_type(AccountType::Margin)
+            .book_type(BookType::L1_MBP)
+            .starting_balances(vec![Money::from("1_000_000 USDT")])
+            .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+            .latency_model(LatencyModelHandle::new(StaticLatencyModel::new(
+                DurationNanos::new(250_000_000),
+                DurationNanos::default(),
+                DurationNanos::default(),
+                DurationNanos::default(),
+            )))
+            .use_reduce_only(true)
+            .support_contingent_orders(true)
+            .build()
+            .unwrap();
+        engine.add_venue(venue_config).unwrap();
+        engine
+            .add_instrument(&InstrumentAny::CryptoPerpetual(instrument))
+            .unwrap();
+        instrument_id
+    }
+
+    // Logging is bypassed so these tests can share one process
+    fn exchange_data_config() -> BacktestEngineConfig {
+        BacktestEngineConfig {
+            bypass_logging: true,
+            ..Default::default()
+        }
+    }
+
+    fn create_exchange_data_engine() -> (BacktestEngine, InstrumentId) {
+        let mut engine = BacktestEngine::new(exchange_data_config()).unwrap();
+        let instrument_id = add_exchange_data_venue(&mut engine);
+        (engine, instrument_id)
+    }
+
+    fn exchange_trade(
+        instrument_id: InstrumentId,
+        price: &str,
+        aggressor_side: AggressorSide,
+        ts_event: u64,
+        ts_init: u64,
+    ) -> Data {
+        Data::Trade(TradeTick::new(
+            instrument_id,
+            Price::from(price),
+            Quantity::from("2.000"),
+            aggressor_side,
+            TradeId::from(format!("T-{ts_init}").as_str()),
+            UnixNanos::from(ts_event),
+            UnixNanos::from(ts_init),
+        ))
+    }
+
+    fn exchange_quote(instrument_id: InstrumentId, bid: &str, ask: &str, ts: u64) -> Data {
+        Data::Quote(QuoteTick::new(
+            instrument_id,
+            Price::from(bid),
+            Price::from(ask),
+            Quantity::from("3.000"),
+            Quantity::from("4.000"),
+            UnixNanos::from(ts),
+            UnixNanos::from(ts),
+        ))
+    }
+
+    // What order handling reads from a matching engine: its L1 book and its core's prices
+    #[derive(Debug, PartialEq)]
+    struct MatchingEngineState {
+        bid: Option<Price>,
+        ask: Option<Price>,
+        bid_size: Option<Quantity>,
+        ask_size: Option<Quantity>,
+        ts_last: UnixNanos,
+        update_count: u64,
+        core_bid: Option<Price>,
+        core_ask: Option<Price>,
+        core_last: Option<Price>,
+    }
+
+    fn matching_engine_state(
+        engine: &BacktestEngine,
+        instrument_id: InstrumentId,
+    ) -> MatchingEngineState {
+        let exchange = engine.venues[&instrument_id.venue].borrow();
+        let matching_engine = exchange.get_matching_engine(&instrument_id).unwrap();
+        let book = matching_engine.get_book();
+        let core = matching_engine.get_core();
+        MatchingEngineState {
+            bid: book.best_bid_price(),
+            ask: book.best_ask_price(),
+            bid_size: book.best_bid_size(),
+            ask_size: book.best_ask_size(),
+            ts_last: book.ts_last,
+            update_count: book.update_count,
+            core_bid: core.bid,
+            core_ask: core.ask,
+            core_last: core.last,
+        }
+    }
+
+    // Records of the session before the start: trades only (fills against trades), a quote
+    // then a buy trade (the core's bid is restored from the quote), and a trade arriving
+    // after one with a later event time (stale, skipped)
+    #[rstest]
+    #[case::trades(vec![
+        ("trade", "1000.00", "", AggressorSide::Buy, 100, 100),
+        ("trade", "1000.50", "", AggressorSide::Sell, 200, 200),
+        ("trade", "1001.00", "", AggressorSide::NoAggressor, 300, 300),
+    ], Price::from("1001.00"), Price::from("1001.00"))]
+    #[case::quote_then_trade(vec![
+        ("quote", "999.00", "1001.00", AggressorSide::NoAggressor, 100, 100),
+        ("trade", "1002.00", "", AggressorSide::Buy, 200, 200),
+    ], Price::from("999.00"), Price::from("1002.00"))]
+    #[case::stale_trade(vec![
+        ("trade", "1000.00", "", AggressorSide::NoAggressor, 900, 900),
+        ("trade", "1001.00", "", AggressorSide::NoAggressor, 850, 950),
+    ], Price::from("1000.00"), Price::from("1000.00"))]
+    fn test_add_exchange_data_equals_the_streamed_state(
+        #[case] rows: Vec<(&str, &str, &str, AggressorSide, u64, u64)>,
+        #[case] core_bid: Price,
+        #[case] core_last: Price,
+    ) {
+        let (mut engine, instrument_id) = create_exchange_data_engine();
+        let records: Vec<Data> = rows
+            .iter()
+            .map(|(kind, first, second, aggressor_side, ts_event, ts_init)| {
+                if *kind == "quote" {
+                    exchange_quote(instrument_id, first, second, *ts_init)
+                } else {
+                    exchange_trade(instrument_id, first, *aggressor_side, *ts_event, *ts_init)
+                }
+            })
+            .collect();
+        let (trade_handler, trades_published) = get_typed_message_saving_handler::<TradeTick>(None);
+        let (quote_handler, quotes_published) = get_typed_message_saving_handler::<QuoteTick>(None);
+        msgbus::subscribe_trades(get_trades_topic(instrument_id).into(), trade_handler, None);
+        msgbus::subscribe_quotes(get_quotes_topic(instrument_id).into(), quote_handler, None);
+        let clock_before = engine.kernel.clock.borrow().timestamp_ns();
+
+        engine.add_exchange_data(&records).unwrap();
+
+        let applied = matching_engine_state(&engine, instrument_id);
+        assert_eq!(applied.core_bid, Some(core_bid));
+        assert_eq!(applied.core_last, Some(core_last));
+        assert!(trades_published.get_messages().is_empty());
+        assert!(quotes_published.get_messages().is_empty());
+        let cache = engine.kernel.cache.borrow();
+        assert!(cache.trades(&instrument_id).is_none());
+        assert!(cache.quotes(&instrument_id).is_none());
+        drop(cache);
+        assert_eq!(engine.kernel.clock.borrow().timestamp_ns(), clock_before);
+
+        let (mut streamed, _) = create_exchange_data_engine();
+        streamed.add_data(records, None, true, true).unwrap();
+        streamed.run(None, None, None, false).unwrap();
+        assert_eq!(applied, matching_engine_state(&streamed, instrument_id));
+    }
+
+    // Submits a market buy at its submit alert; its settle alert, after the order's latency,
+    // lets the venue handle the order, both before the run's first record
+    #[derive(Debug)]
+    struct MarketBuyAtAlert {
+        core: StrategyCore,
+        instrument_id: InstrumentId,
+        submit_ns: UnixNanos,
+        settle_ns: UnixNanos,
+    }
+
+    impl MarketBuyAtAlert {
+        fn new(instrument_id: InstrumentId, submit_ns: u64, settle_ns: u64) -> Self {
+            Self {
+                core: StrategyCore::new(StrategyConfig {
+                    strategy_id: Some(StrategyId::from("MARKET-BUY-001")),
+                    order_id_tag: Some("001".to_string()),
+                    ..Default::default()
+                }),
+                instrument_id,
+                submit_ns: UnixNanos::from(submit_ns),
+                settle_ns: UnixNanos::from(settle_ns),
+            }
+        }
+    }
+
+    impl DataActor for MarketBuyAtAlert {
+        fn on_start(&mut self) -> anyhow::Result<()> {
+            let (submit_ns, settle_ns) = (self.submit_ns, self.settle_ns);
+            self.clock()
+                .set_time_alert_ns("submit", submit_ns, None, None)?;
+            self.clock()
+                .set_time_alert_ns("settle", settle_ns, None, None)?;
+            Ok(())
+        }
+
+        fn on_time_event(&mut self, event: &TimeEvent) -> anyhow::Result<()> {
+            if event.name == "submit" {
+                let order = self.order().market(
+                    self.instrument_id,
+                    OrderSide::Buy,
+                    Quantity::from("1.000"),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+                self.submit_order(order, None, None, None)?;
+            }
+            Ok(())
+        }
+    }
+
+    nautilus_strategy!(MarketBuyAtAlert);
+
+    // The run starts at 1 s and its first record comes at 5 s: the order sent at 2 s reaches
+    // the venue at 2.25 s and is handled at 2.5 s, against the book the call gave the
+    // exchange, or against an empty book
+    #[rstest]
+    #[case::applied(true)]
+    #[case::not_applied(false)]
+    fn test_add_exchange_data_market_order_before_the_first_record(#[case] applied: bool) {
+        let (mut engine, instrument_id) = create_exchange_data_engine();
+        let last_trade = exchange_trade(
+            instrument_id,
+            "1000.00",
+            AggressorSide::Buy,
+            500_000_000,
+            500_000_000,
+        );
+        if applied {
+            engine
+                .add_exchange_data(std::slice::from_ref(&last_trade))
+                .unwrap();
+        }
+
+        // The history's answer, from which the risk engine prices the order
+        let Data::Trade(cached_trade) = last_trade else {
+            unreachable!();
+        };
+        engine
+            .kernel
+            .cache
+            .borrow_mut()
+            .add_trade(cached_trade)
+            .unwrap();
+        engine
+            .add_strategy(MarketBuyAtAlert::new(
+                instrument_id,
+                2_000_000_000,
+                2_500_000_000,
+            ))
+            .unwrap();
+        let first_record = exchange_trade(
+            instrument_id,
+            "1100.00",
+            AggressorSide::Buy,
+            5_000_000_000,
+            5_000_000_000,
+        );
+        engine
+            .add_data(vec![first_record], None, true, true)
+            .unwrap();
+
+        engine
+            .run(
+                Some(UnixNanos::from(1_000_000_000)),
+                Some(UnixNanos::from(10_000_000_000)),
+                None,
+                false,
+            )
+            .unwrap();
+
+        let cache = engine.kernel.cache.borrow();
+        let orders = cache.orders(None, Some(&instrument_id), None, None, None);
+        assert_eq!(orders.len(), 1);
+        let order = &orders[0];
+
+        if applied {
+            assert_eq!(order.status(), OrderStatus::Filled);
+            assert_eq!(order.avg_px(), Some(Price::from("1000.00").as_decimal()));
+        } else {
+            assert_eq!(order.status(), OrderStatus::Rejected);
+            let OrderEventAny::Rejected(rejected) = order.last_event() else {
+                panic!("not rejected: {:?}", order.last_event());
+            };
+            assert_eq!(
+                rejected.reason.as_str(),
+                "No market for ETHUSDT-PERP.BINANCE"
+            );
+        }
     }
 }

@@ -92,9 +92,25 @@ pub(crate) struct PublicationScope {
 
 impl PublicationScope {
     pub(crate) fn enter() -> Self {
+        Self::begin(false)
+    }
+
+    // A close that precedes the update that ended the bar (a non-inclusive range close, a time
+    // bar closed by a later tick) belongs immediately before that update. Share its ordinal so
+    // the aggregator priority also orders queued recipients. A timer close shares its timer's
+    // ordinal, and a close outside any publication takes its own as usual.
+    pub(crate) fn range_close() -> Self {
+        Self::begin(true)
+    }
+
+    fn begin(range_close: bool) -> Self {
         let previous = DISPATCH.try_with(|state| {
             let mut state = state.borrow_mut();
-            let ordinal = state.sequence();
+            let ordinal = if range_close && state.publication.is_some() {
+                state.publication
+            } else {
+                state.sequence()
+            };
             state.depth += 1;
             let previous_chain = state.current.clone();
 
@@ -133,6 +149,11 @@ impl Drop for PublicationScope {
             });
         }
     }
+}
+
+pub(super) fn reserve_replay_batch<T: 'static>(value: T, run: fn(&mut T) -> bool) {
+    let _batch = ChainScope::enter(None);
+    super::queue_fixed_delivery(value, run);
 }
 
 // Reserve before constructing owned captures; committing never rejects transferred ownership

@@ -13,6 +13,9 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+use std::collections::HashMap;
+
+use nautilus_data::engine::config::BarSessionWindow;
 use nautilus_model::{
     enums::{
         BarAggregation,
@@ -422,7 +425,8 @@ fn test_request_scoped_time_bar_aggregation_handles_trade_response(
     venue: Venue,
 ) {
     let _ = stub_msgbus;
-    let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+    // The engine clock reads the time the answer carries, so its end covers the last trade
+    let clock = data_engine_clock_at(1_000_000_000);
     let cache: Rc<RefCell<Cache>> = Rc::new(RefCell::new(Cache::default()));
 
     let instrument_id = audusd_sim.id;
@@ -480,23 +484,29 @@ fn test_request_scoped_time_bar_aggregation_handles_trade_response(
         )
     };
 
-    data_engine.response(DataResponse::Trades(TradesResponse::new(
-        request_id,
-        client_id,
-        instrument_id,
-        vec![
-            make_trade(0, "historical-1"),
-            make_trade(1_000_000_000, "historical-2"),
-        ],
+    // A completed envelope certifies that the answer holds every record of its window
+    data_engine.response_envelope(DataResponseEnvelope::new(
+        DataResponse::Trades(TradesResponse::new(
+            request_id,
+            client_id,
+            instrument_id,
+            vec![
+                make_trade(0, "historical-1"),
+                make_trade(1_000_000_000, "historical-2"),
+            ],
+            None,
+            None,
+            UnixNanos::from(1_000_000_000),
+            Some(params),
+        )),
+        true,
         None,
-        None,
-        UnixNanos::from(1_000_000_000),
-        Some(params),
-    )));
+    ));
 
+    // The close at the last trade's stamp stays armed until the end, the dispatch time (1 s)
     assert_eq!(
         cache.borrow().bar(&bar_type).map(|bar| bar.ts_event),
-        Some(UnixNanos::from(1_000_000_000)),
+        Some(UnixNanos::from(1_000_000_000))
     );
     assert!(saver.get_messages().is_empty());
 }
@@ -739,7 +749,8 @@ fn test_request_scoped_composite_bar_aggregator_handles_bar_response(
     #[case] volume: &str,
 ) {
     let _ = stub_msgbus;
-    let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+    // The engine clock reads the time the answer carries, so its end covers the source bar
+    let clock = data_engine_clock_at(ts);
     let cache: Rc<RefCell<Cache>> = Rc::new(RefCell::new(Cache::default()));
 
     let instrument_id = audusd_sim.id;
@@ -792,16 +803,21 @@ fn test_request_scoped_composite_bar_aggregator_handles_bar_response(
         UnixNanos::from(ts),
         UnixNanos::from(ts),
     );
-    data_engine.response(DataResponse::Bars(BarsResponse::new(
-        request_id,
-        client_id,
-        source,
-        vec![bar],
+    // A completed envelope certifies that the answer holds every record of its window
+    data_engine.response_envelope(DataResponseEnvelope::new(
+        DataResponse::Bars(BarsResponse::new(
+            request_id,
+            client_id,
+            source,
+            vec![bar],
+            None,
+            None,
+            UnixNanos::from(ts),
+            Some(params),
+        )),
+        true,
         None,
-        None,
-        UnixNanos::from(ts),
-        Some(params),
-    )));
+    ));
 
     let expected = Bar {
         bar_type: composite.standard(),
@@ -988,6 +1004,108 @@ fn test_update_subscriptions_request_aggregator_can_be_started_live_after_respon
 }
 
 #[rstest]
+#[case::disabled(None, 0)]
+#[case::enabled(Some(100), 1)]
+fn test_subscription_publishes_the_open_bar_it_takes_over_once(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+    #[case] forming_bar_interval_ms: Option<u64>,
+    #[case] published: usize,
+    #[values(false, true)] deferred: bool,
+) {
+    let _ = stub_msgbus;
+    let instrument_id = audusd_sim.id;
+    let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+    let cache: Rc<RefCell<Cache>> = Rc::new(RefCell::new(Cache::default()));
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
+        .unwrap();
+    let config = DataEngineConfig::builder()
+        .maybe_forming_bar_interval_ms(forming_bar_interval_ms)
+        .build();
+    let mut data_engine = DataEngine::new(clock, Rc::clone(&cache), Some(config));
+    let recorder: Rc<RefCell<Vec<DataCommand>>> = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        Rc::new(RefCell::new(VirtualClock::new())),
+        cache,
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut data_engine,
+    );
+
+    let bar_type = BarType::from(format!("{instrument_id}-5000-VOLUME-LAST-INTERNAL").as_str());
+    let (handler, forming) = get_typed_message_saving_handler::<Bar>(None);
+    let topic = switchboard::get_bars_forming_topic(bar_type);
+    msgbus::subscribe_bars(topic.into(), handler, None);
+
+    let request_id = UUID4::new();
+    let params: Params = serde_json::from_value(json!({
+        "bar_types": [bar_type.to_string()],
+        "update_subscriptions": true,
+    }))
+    .unwrap();
+    data_engine.execute(DataCommand::Request(RequestCommand::Trades(
+        RequestTrades::new(
+            instrument_id,
+            None,
+            None,
+            None,
+            Some(client_id),
+            request_id,
+            UnixNanos::default(),
+            Some(params.clone()),
+        ),
+    )));
+    let subscribe = || {
+        DataCommand::Subscribe(SubscribeCommand::Bars(SubscribeBars::new(
+            bar_type,
+            Some(client_id),
+            Some(venue),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        )))
+    };
+    if deferred {
+        data_engine.execute(subscribe());
+    }
+    let trade = TradeTick::new(
+        instrument_id,
+        Price::from("0.65000"),
+        Quantity::from("1000"),
+        AggressorSide::Buy,
+        TradeId::new("historical-1"),
+        UnixNanos::from(1_000),
+        UnixNanos::from(1_000),
+    );
+    data_engine.response(DataResponse::Trades(TradesResponse::new(
+        request_id,
+        client_id,
+        instrument_id,
+        vec![trade],
+        None,
+        None,
+        UnixNanos::from(1_000),
+        Some(params),
+    )));
+    if !deferred {
+        assert!(forming.get_messages().is_empty());
+        data_engine.execute(subscribe());
+    }
+    data_engine.execute(subscribe());
+
+    let forming = forming.get_messages();
+    assert_eq!(forming.len(), published);
+    assert!(forming.iter().all(|bar| bar.volume == Quantity::from(1000)));
+}
+
+#[rstest]
 fn test_update_subscriptions_request_aggregator_can_subscribe_before_response(
     audusd_sim: CurrencyPair,
     stub_msgbus: Rc<RefCell<MessageBus>>,
@@ -1094,17 +1212,23 @@ fn test_update_subscriptions_request_aggregator_can_subscribe_before_response(
 }
 
 #[rstest]
-#[case::request_failed(true)]
-#[case::late_response(false)]
+#[case::request_failed("1-MINUTE", None, None)]
+#[case::late_response("1-MINUTE", None, Some("2026-04-01T00:01:00Z"))]
+#[case::split_response("1-MINUTE", Some("2026-03-31T23:59:00Z"), Some("2026-04-01T00:01:00Z"))]
+#[case::late_calendar_response("1-MONTH", None, Some("2026-05-01T00:00:00Z"))]
 fn test_update_subscriptions_request_after_stop_keeps_time_bar_timer_stopped(
-    #[case] fail_request: bool,
+    #[case] spec: &str,
+    #[case] previous: Option<&str>,
+    #[case] following: Option<&str>,
     audusd_sim: CurrencyPair,
     stub_msgbus: Rc<RefCell<MessageBus>>,
     client_id: ClientId,
     venue: Venue,
 ) {
     let _ = stub_msgbus;
-    let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    let close = utc_ns("2026-04-01T00:00:00Z");
+    clock.borrow_mut().set_time(UnixNanos::from(close - 1));
     let cache: Rc<RefCell<Cache>> = Rc::new(RefCell::new(Cache::default()));
 
     let instrument_id = audusd_sim.id;
@@ -1113,7 +1237,8 @@ fn test_update_subscriptions_request_after_stop_keeps_time_bar_timer_stopped(
         .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
         .unwrap();
 
-    let mut data_engine = DataEngine::new(Rc::clone(&clock), Rc::clone(&cache), None);
+    let engine_clock = Rc::clone(&clock) as Rc<RefCell<dyn Clock>>;
+    let mut data_engine = DataEngine::new(engine_clock, Rc::clone(&cache), None);
     let recorder: Rc<RefCell<Vec<DataCommand>>> = Rc::new(RefCell::new(Vec::new()));
     register_mock_client(
         Rc::new(RefCell::new(VirtualClock::new())),
@@ -1125,7 +1250,9 @@ fn test_update_subscriptions_request_after_stop_keeps_time_bar_timer_stopped(
         &mut data_engine,
     );
 
-    let bar_type = BarType::from(format!("{instrument_id}-1-MINUTE-LAST-INTERNAL").as_str());
+    let bar_type = bar_type_of(instrument_id, spec);
+    let (handler, bars) = get_typed_message_saving_handler::<Bar>(None);
+    msgbus::subscribe_bars(switchboard::get_bars_topic(bar_type).into(), handler, None);
     let request_id = UUID4::new();
     let params: Params = serde_json::from_value(json!({
         "bar_types": [bar_type.to_string()],
@@ -1160,44 +1287,74 @@ fn test_update_subscriptions_request_after_stop_keeps_time_bar_timer_stopped(
         ),
     )));
 
+    let history = |id, ts| {
+        DataResponse::Trades(TradesResponse::new(
+            request_id,
+            client_id,
+            instrument_id,
+            vec![make_trade(instrument_id, "0.65000", 1_000, id, ts)],
+            None,
+            None,
+            UnixNanos::from(close - 1),
+            Some(params.clone()),
+        ))
+    };
+    if let Some(previous) = previous {
+        let part = history("historical-0", utc_ns(previous) - 1);
+        data_engine.response_envelope(DataResponseEnvelope::new(part, false, None));
+    }
+
     data_engine.stop();
 
-    if fail_request {
+    if following.is_none() {
         data_engine.request_failed(DataRequestFailed {
             request_id,
             reason: "cancelled at shutdown".to_string(),
             response: None,
         });
     } else {
-        data_engine.response(DataResponse::Trades(TradesResponse::new(
-            request_id,
-            client_id,
-            instrument_id,
-            vec![TradeTick::new(
-                instrument_id,
-                Price::from("0.65000"),
-                Quantity::from("1000"),
-                AggressorSide::Buy,
-                TradeId::new("historical-1"),
-                UnixNanos::from(1_000),
-                UnixNanos::from(1_000),
-            )],
-            None,
-            None,
-            UnixNanos::from(1_000),
-            Some(params),
-        )));
+        data_engine.response(history("historical-1", close - 2));
     }
 
     let responses = response_saver.get_messages();
-    assert_eq!(responses.len(), 1);
-    assert!(responses[0].completed());
-    assert_eq!(responses[0].failure_reason().is_some(), fail_request);
+    assert_eq!(responses.len(), 1 + usize::from(previous.is_some()));
+    if let Some(previous) = previous {
+        let cached = cache.borrow();
+        let history = cached.bar(&bar_type).unwrap();
+        assert_eq!(history.ts_init, UnixNanos::from(utc_ns(previous)));
+        assert_eq!(history.volume, Quantity::from(1_000));
+    }
+    let terminal = responses.last().unwrap();
+    assert!(terminal.completed());
+    assert_eq!(terminal.failure_reason().is_some(), following.is_none());
     assert_eq!(clock.borrow().timer_count(), 0);
+
+    if following.is_some() {
+        advance_clock_and_dispatch(&clock, 2);
+        let trade = make_trade(instrument_id, "0.65000", 2_000, "live-1", close + 1);
+        data_engine.process_data(Data::Trade(trade));
+        assert_eq!(clock.borrow().timer_count(), 0);
+    }
 
     data_engine.start();
 
     assert_eq!(clock.borrow().timer_count(), 1);
+    if let Some(following) = following {
+        let next = utc_ns(following);
+        advance_clock_and_dispatch(&clock, next - (close + 1));
+        let closed: Vec<_> = bars
+            .get_messages()
+            .iter()
+            .map(|bar| (bar.ts_init.as_u64(), bar.volume))
+            .collect();
+        assert_eq!(
+            closed,
+            [
+                (close, Quantity::from(1_000)),
+                (next, Quantity::from(2_000))
+            ]
+        );
+    }
 }
 
 const SEC: u64 = 1_000_000_000;
@@ -4310,6 +4467,316 @@ fn test_request_bar_aggregation_after_unsubscribe(
     );
 }
 
+/// The fork's twin of `test_request_bar_aggregation_after_unsubscribe`: a kept request builds
+/// 5-MINUTE bars from five trades while their subscription is retained or released before its
+/// answer. Its answer builds the one bar either way; a retained subscription takes the builder
+/// over at the end, with nothing to publish; a released one leaves it to the request.
+#[rstest]
+#[case::live_subscription_retained(false)]
+#[case::live_subscription_released(true)]
+fn test_kept_five_minute_bars_after_unsubscribe_build_from_trades(
+    #[case] unsubscribe_before_response: bool,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+) {
+    const SECOND: u64 = 1_000_000_000;
+
+    // Zero timer starts mean now, so use a nonzero five-minute boundary; the engine clock reads
+    // the window's end
+    let open_ns = 1_700_000_100 * SECOND;
+    let end_ns = open_ns + 300 * SECOND;
+    let clock = data_engine_clock_at(end_ns);
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let instrument = equity_aapl();
+    let instrument_id = instrument.id();
+    let venue = instrument_id.venue;
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::Equity(instrument))
+        .unwrap();
+    let mut data_engine = DataEngine::new(clock, Rc::clone(&cache), None);
+    let recorder = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        Rc::new(RefCell::new(VirtualClock::new())),
+        Rc::clone(&cache),
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut data_engine,
+    );
+
+    let five_minute = BarType::from("AAPL.XNAS-5-MINUTE-LAST-INTERNAL");
+    let request_id = UUID4::new();
+    let params: Params = serde_json::from_value(json!({
+        "bar_types": [five_minute.to_string()],
+        "update_subscriptions": true,
+    }))
+    .unwrap();
+    let (response_handler, response_saver) =
+        get_typed_message_saving_handler::<DataResponseEnvelope>(None);
+    msgbus::register_response_handler(&request_id, response_handler);
+    data_engine
+        .execute_request(RequestCommand::Trades(RequestTrades::new(
+            instrument_id,
+            Some(UnixNanos::from(open_ns).to_datetime_utc()),
+            Some(UnixNanos::from(end_ns).to_datetime_utc()),
+            None,
+            Some(client_id),
+            request_id,
+            UnixNanos::default(),
+            Some(params.clone()),
+        )))
+        .unwrap();
+
+    let (handler, live_saver) = get_typed_message_saving_handler::<Bar>(None);
+    let topic = switchboard::get_bars_topic(five_minute);
+    msgbus::subscribe_bars(topic.into(), handler.clone(), None);
+    data_engine
+        .execute_subscribe(SubscribeCommand::Bars(SubscribeBars::new(
+            five_minute,
+            Some(client_id),
+            Some(venue),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        )))
+        .unwrap();
+
+    let unsubscribe = UnsubscribeCommand::Bars(UnsubscribeBars::new(
+        five_minute,
+        Some(client_id),
+        Some(venue),
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    ));
+
+    if unsubscribe_before_response {
+        // Release the exact-topic handler before the command, as DataActorCore does
+        msgbus::unsubscribe_bars(topic.into(), &handler);
+        data_engine.execute_unsubscribe(&unsubscribe).unwrap();
+    }
+
+    let subscriptions_before_response = data_engine.subscribed_bars();
+    let source_unsubscribed = recorder.borrow().iter().any(|command| {
+        matches!(
+            command,
+            DataCommand::Unsubscribe(UnsubscribeCommand::Trades(_))
+        )
+    });
+    let trades: Vec<_> = (0..5)
+        .map(|minute| {
+            make_trade(
+                instrument_id,
+                &format!("{}.00", 100 + minute),
+                10,
+                &format!("history-{minute}"),
+                open_ns + (minute + 1) * 60 * SECOND,
+            )
+        })
+        .collect();
+    data_engine.response_envelope(DataResponseEnvelope::new(
+        DataResponse::Trades(TradesResponse::new(
+            request_id,
+            client_id,
+            instrument_id,
+            trades.clone(),
+            None,
+            None,
+            UnixNanos::from(end_ns),
+            Some(params),
+        )),
+        true,
+        None,
+    ));
+
+    // Capture the results before normal teardown can affect their observability
+    let cached_trades = cache.borrow().trades(&instrument_id).unwrap_or_default();
+    let aggregated = cache.borrow().bars(&five_minute).unwrap_or_default();
+    let responses = response_saver.get_messages();
+    let handler_consumed = stub_msgbus
+        .borrow()
+        .get_response_handler(&request_id)
+        .is_none();
+    let subscriptions_after_response = data_engine.subscribed_bars();
+
+    if !unsubscribe_before_response {
+        msgbus::unsubscribe_bars(topic.into(), &handler);
+        data_engine.execute_unsubscribe(&unsubscribe).unwrap();
+    }
+    data_engine.stop();
+    data_engine.dispose();
+
+    assert_eq!(source_unsubscribed, unsubscribe_before_response);
+    assert_eq!(cached_trades.len(), trades.len());
+    assert!(trades.iter().all(|trade| cached_trades.contains(trade)));
+    assert_eq!(responses.len(), 1);
+    assert!(responses[0].completed());
+    assert!(responses[0].failure_reason().is_none());
+    let Some(DataResponse::Trades(response)) = responses[0].response() else {
+        panic!("Expected the original historical trades response");
+    };
+    assert_eq!(response.data.as_ref(), trades.as_slice());
+    assert!(handler_consumed);
+    assert!(live_saver.get_messages().is_empty());
+
+    if unsubscribe_before_response {
+        assert!(subscriptions_before_response.is_empty());
+        assert!(subscriptions_after_response.is_empty());
+    } else {
+        assert!(subscriptions_before_response.contains(&five_minute));
+        assert!(subscriptions_after_response.contains(&five_minute));
+    }
+
+    assert_eq!(
+        aggregated,
+        vec![Bar::new(
+            five_minute,
+            Price::from("100.00"),
+            Price::from("104.00"),
+            Price::from("100.00"),
+            Price::from("104.00"),
+            Quantity::from("50"),
+            UnixNanos::from(end_ns),
+            UnixNanos::from(end_ns),
+        )],
+    );
+}
+
+/// A kept request's trades answer whose source had data only up to `E` (it carries
+/// `available_end` and ends the instant before it) drains the kept builder through `E`, not
+/// through the request's end: no bar that would close between them is built. The requester gets
+/// that end and the last trade's exchange time. An answer without `available_end` drains
+/// through the request's end, as before.
+#[rstest]
+#[case::clamped(true)]
+#[case::not_clamped(false)]
+fn test_kept_builders_drain_through_a_trades_answers_real_end(
+    #[case] clamped: bool,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+) {
+    use nautilus_common::messages::data::{PARAMS_AVAILABLE_END, PARAMS_LAST_TRADE_EXCHANGE_TS};
+
+    const SECOND: u64 = 1_000_000_000;
+
+    let _ = stub_msgbus;
+    let open_ns = 1_700_000_100 * SECOND;
+    let end_ns = open_ns + 300 * SECOND;
+    let available_end = open_ns + 150 * SECOND;
+    let last_trade_exchange_ts = open_ns + 90 * SECOND - 5_000_000;
+    let clock = data_engine_clock_at(end_ns);
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let instrument = equity_aapl();
+    let instrument_id = instrument.id();
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::Equity(instrument))
+        .unwrap();
+    let mut data_engine = DataEngine::new(clock, Rc::clone(&cache), None);
+    let recorder = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        Rc::new(RefCell::new(VirtualClock::new())),
+        Rc::clone(&cache),
+        client_id,
+        instrument_id.venue,
+        None,
+        &recorder,
+        &mut data_engine,
+    );
+
+    let one_minute = BarType::from("AAPL.XNAS-1-MINUTE-LAST-INTERNAL");
+    let request_id = UUID4::new();
+    let request_params = json!({
+        "bar_types": [one_minute.to_string()],
+        "update_subscriptions": true,
+    });
+    let (response_handler, response_saver) =
+        get_typed_message_saving_handler::<DataResponseEnvelope>(None);
+    msgbus::register_response_handler(&request_id, response_handler);
+    data_engine
+        .execute_request(RequestCommand::Trades(RequestTrades::new(
+            instrument_id,
+            Some(UnixNanos::from(open_ns).to_datetime_utc()),
+            Some(UnixNanos::from(end_ns).to_datetime_utc()),
+            None,
+            Some(client_id),
+            request_id,
+            UnixNanos::default(),
+            Some(serde_json::from_value(request_params.clone()).unwrap()),
+        )))
+        .unwrap();
+
+    let trades = vec![
+        make_trade(
+            instrument_id,
+            "100.00",
+            10,
+            "history-0",
+            open_ns + 30 * SECOND,
+        ),
+        make_trade(
+            instrument_id,
+            "101.00",
+            10,
+            "history-1",
+            open_ns + 90 * SECOND,
+        ),
+    ];
+    let mut answer_params = request_params;
+    answer_params[PARAMS_LAST_TRADE_EXCHANGE_TS] = json!(last_trade_exchange_ts);
+    let answer_end = if clamped {
+        answer_params[PARAMS_AVAILABLE_END] = json!(available_end);
+        available_end - 1
+    } else {
+        end_ns
+    };
+    let answer_params: Params = serde_json::from_value(answer_params).unwrap();
+    data_engine.response_envelope(DataResponseEnvelope::new(
+        DataResponse::Trades(TradesResponse::new(
+            request_id,
+            client_id,
+            instrument_id,
+            trades.clone(),
+            Some(UnixNanos::from(open_ns)),
+            Some(UnixNanos::from(answer_end)),
+            UnixNanos::from(end_ns),
+            Some(answer_params.clone()),
+        )),
+        true,
+        None,
+    ));
+
+    let closes: Vec<u64> = cache
+        .borrow()
+        .bars(&one_minute)
+        .unwrap_or_default()
+        .iter()
+        .rev()
+        .map(|bar| (bar.ts_init.as_u64() - open_ns) / SECOND)
+        .collect();
+    let responses = response_saver.get_messages();
+    data_engine.stop();
+    data_engine.dispose();
+
+    if clamped {
+        assert_eq!(closes, [60, 120]);
+    } else {
+        assert_eq!(closes, [60, 120, 180, 240, 300]);
+    }
+    assert_eq!(responses.len(), 1);
+    assert!(responses[0].completed());
+    let Some(DataResponse::Trades(response)) = responses[0].response() else {
+        panic!("Expected the historical trades response");
+    };
+    assert_eq!(response.data.as_ref(), trades.as_slice());
+    assert_eq!(response.end, Some(UnixNanos::from(answer_end)));
+    assert_eq!(response.params.as_ref(), Some(&answer_params));
+}
+
 #[rstest]
 fn test_request_bar_aggregation_after_resubscribe(
     audusd_sim: CurrencyPair,
@@ -6423,6 +6890,5956 @@ fn test_request_trades_with_bar_types_param_sets_up_aggregation_through_streamin
     assert_eq!(data_engine.request_pipeline_count(), 0);
 }
 
+#[derive(Debug, PartialEq)]
+enum ResponsePart {
+    Trades(UUID4, Vec<TradeId>),
+    Bars(UUID4, BarType, Vec<UnixNanos>),
+}
+
+/// Registers a response handler for `request_id` that records every trades and bars part.
+fn record_response_parts(request_id: UUID4) -> Rc<RefCell<Vec<ResponsePart>>> {
+    let parts = Rc::new(RefCell::new(Vec::new()));
+    let recorded = Rc::clone(&parts);
+    let handler = TypedHandler::from(move |envelope: &DataResponseEnvelope| {
+        if let Some(DataResponse::Trades(resp)) = envelope.response() {
+            let trade_ids = resp.data.iter().map(|trade| trade.trade_id).collect();
+            recorded
+                .borrow_mut()
+                .push(ResponsePart::Trades(resp.correlation_id, trade_ids));
+        } else if let Some(DataResponse::Bars(resp)) = envelope.response() {
+            let bar_ts = resp.data.iter().map(|bar| bar.ts_event).collect();
+            recorded.borrow_mut().push(ResponsePart::Bars(
+                resp.correlation_id,
+                resp.bar_type,
+                bar_ts,
+            ));
+        }
+    });
+    msgbus::register_response_handler(&request_id, handler);
+    parts
+}
+
+/// Requests trades aggregated into a `RANGE_INCLUSIVE` and a `RANGE` bar type, answers with four
+/// trades (the third completes a bar of each type) and returns the recorded response parts.
+fn respond_to_range_aggregation_request(
+    audusd_sim: CurrencyPair,
+    client_id: ClientId,
+    venue: Venue,
+    interleave: Option<bool>,
+) -> (Vec<ResponsePart>, UUID4, [BarType; 2], Rc<RefCell<Cache>>) {
+    let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+    let cache: Rc<RefCell<Cache>> = Rc::new(RefCell::new(Cache::default()));
+
+    let instrument_id = audusd_sim.id;
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
+        .unwrap();
+
+    let mut data_engine = DataEngine::new(clock, Rc::clone(&cache), None);
+    let test_clock: Rc<RefCell<VirtualClock>> = Rc::new(RefCell::new(VirtualClock::new()));
+    let recorder: Rc<RefCell<Vec<DataCommand>>> = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        test_clock,
+        Rc::clone(&cache),
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut data_engine,
+    );
+
+    let range_inclusive =
+        BarType::from(format!("{instrument_id}-10-RANGE_INCLUSIVE-LAST-INTERNAL").as_str());
+    let range = BarType::from(format!("{instrument_id}-10-RANGE-LAST-INTERNAL").as_str());
+    let mut params = json!({
+        "bar_types": [range_inclusive.to_string(), range.to_string()],
+        "update_subscriptions": false,
+    });
+    if let Some(interleave) = interleave {
+        params["interleave"] = json!(interleave);
+    }
+    let params: Params = serde_json::from_value(params).unwrap();
+
+    let request_id = UUID4::new();
+    let parts = record_response_parts(request_id);
+    data_engine.execute(DataCommand::Request(RequestCommand::Trades(
+        RequestTrades::new(
+            instrument_id,
+            None,
+            None,
+            None,
+            Some(client_id),
+            request_id,
+            UnixNanos::default(),
+            Some(params.clone()),
+        ),
+    )));
+
+    let make_trade = |price: &str, ts: u64, trade_id: &str| {
+        TradeTick::new(
+            instrument_id,
+            Price::from(price),
+            Quantity::from("1000"),
+            AggressorSide::Buy,
+            TradeId::new(trade_id),
+            UnixNanos::from(ts),
+            UnixNanos::from(ts),
+        )
+    };
+    data_engine.response(DataResponse::Trades(TradesResponse::new(
+        request_id,
+        client_id,
+        instrument_id,
+        vec![
+            make_trade("0.65000", 1_000, "t1"),
+            make_trade("0.65009", 2_000, "t2"),
+            make_trade("0.65011", 3_000, "t3"),
+            make_trade("0.65012", 4_000, "t4"),
+        ],
+        None,
+        None,
+        UnixNanos::from(4_000),
+        Some(params),
+    )));
+
+    let parts = parts.take();
+    (parts, request_id, [range_inclusive, range], cache)
+}
+
+fn trade_ids(ids: &[&str]) -> Vec<TradeId> {
+    ids.iter().map(|id| TradeId::new(*id)).collect()
+}
+
+#[rstest]
+fn test_interleaved_trades_request_orders_parts_by_bar_convention(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+
+    let (parts, request_id, [range_inclusive, range], cache) =
+        respond_to_range_aggregation_request(audusd_sim, client_id, venue, Some(true));
+
+    let completed = vec![UnixNanos::from(3_000)];
+    assert_eq!(
+        parts,
+        vec![
+            ResponsePart::Trades(request_id, trade_ids(&["t1", "t2"])),
+            ResponsePart::Bars(request_id, range, completed.clone()),
+            ResponsePart::Trades(request_id, trade_ids(&["t3"])),
+            ResponsePart::Bars(request_id, range_inclusive, completed),
+            ResponsePart::Trades(request_id, trade_ids(&["t4"])),
+        ]
+    );
+    assert_eq!(
+        cache.borrow().bar(&range_inclusive).map(|bar| bar.ts_event),
+        Some(UnixNanos::from(3_000))
+    );
+    assert_eq!(
+        cache.borrow().bar(&range).map(|bar| bar.ts_event),
+        Some(UnixNanos::from(3_000))
+    );
+}
+
+#[rstest]
+#[case::absent(None)]
+#[case::disabled(Some(false))]
+fn test_trades_request_without_interleave_sends_one_response(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+    #[case] interleave: Option<bool>,
+) {
+    let _ = stub_msgbus;
+
+    let (parts, request_id, _, _) =
+        respond_to_range_aggregation_request(audusd_sim, client_id, venue, interleave);
+
+    assert_eq!(
+        parts,
+        vec![ResponsePart::Trades(
+            request_id,
+            trade_ids(&["t1", "t2", "t3", "t4"])
+        )]
+    );
+}
+
+/// What a subscriber is given, in order: a trade or a bar, each with the number of bars of every
+/// watched bar type the cache holds at its callback.
+#[derive(Clone, Debug, PartialEq)]
+enum OrderedDelivery {
+    Trade(TradeId, Vec<usize>),
+    Bar(BarType, UnixNanos, Vec<usize>),
+}
+
+fn cached_bars(cache: &Rc<RefCell<Cache>>, watched: &[BarType]) -> Vec<usize> {
+    watched
+        .iter()
+        .map(|bar_type| cache.borrow().bar_count(bar_type))
+        .collect()
+}
+
+fn order_engine(
+    audusd_sim: CurrencyPair,
+    client_id: ClientId,
+    venue: Venue,
+) -> (DataEngine, Rc<RefCell<Cache>>) {
+    let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+    let cache: Rc<RefCell<Cache>> = Rc::new(RefCell::new(Cache::default()));
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
+        .unwrap();
+
+    let mut data_engine = DataEngine::new(clock, Rc::clone(&cache), None);
+    let test_clock: Rc<RefCell<VirtualClock>> = Rc::new(RefCell::new(VirtualClock::new()));
+    let recorder: Rc<RefCell<Vec<DataCommand>>> = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        test_clock,
+        Rc::clone(&cache),
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut data_engine,
+    );
+    (data_engine, cache)
+}
+
+/// The order tests' trades: (price, `ts_init`, size, trade ID), a second after the epoch (a
+/// timer started at the epoch itself takes the clock's time as its start). With a 10-increment
+/// range, the third and the fifth each complete a `RANGE_INCLUSIVE` bar; the third, of 3,000,
+/// completes two 1,500-`VOLUME` bars; 1-ms time bars close before the third, the fifth and the
+/// sixth.
+const ORDER_TAPE: [(&str, u64, u64, &str); 6] = [
+    ("0.65000", 1_000_450_000, 1_000, "t1"),
+    ("0.65009", 1_000_900_000, 1_000, "t2"),
+    ("0.65011", 1_001_350_000, 3_000, "t3"),
+    ("0.65011", 1_001_800_000, 1_000, "t4"),
+    ("0.65021", 1_002_250_000, 1_000, "t5"),
+    ("0.65022", 1_004_700_000, 1_000, "t6"),
+];
+
+fn order_tape(instrument_id: InstrumentId) -> Vec<TradeTick> {
+    ORDER_TAPE
+        .into_iter()
+        .map(|(price, ts, size, trade_id)| make_trade(instrument_id, price, size, trade_id, ts))
+        .collect()
+}
+
+/// Subscribes `bar_types` live, then processes the order tape live, each trade after the engine
+/// clock's timers due by its `ts_init` (as a node's event loop runs them), and returns what a
+/// subscriber to its trades and to every bar type, at the default priority as an actor, is given.
+fn live_deliveries(
+    audusd_sim: CurrencyPair,
+    client_id: ClientId,
+    venue: Venue,
+    bar_types: &[BarType],
+) -> Vec<OrderedDelivery> {
+    let instrument_id = audusd_sim.id;
+    let (mut data_engine, cache) = order_engine(audusd_sim, client_id, venue);
+    for bar_type in bar_types {
+        data_engine.execute(DataCommand::Subscribe(SubscribeCommand::Bars(
+            SubscribeBars::new(
+                *bar_type,
+                Some(client_id),
+                Some(venue),
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ),
+        )));
+    }
+
+    let delivered = Rc::new(RefCell::new(Vec::new()));
+    let trade_delivered = Rc::clone(&delivered);
+    let trade_cache = Rc::clone(&cache);
+    let watched = bar_types.to_vec();
+    let trade_watched = watched.clone();
+    let trade_handler = TypedHandler::from(move |trade: &TradeTick| {
+        let cached = cached_bars(&trade_cache, &trade_watched);
+        trade_delivered
+            .borrow_mut()
+            .push(OrderedDelivery::Trade(trade.trade_id, cached));
+    });
+    let trades_topic = switchboard::get_trades_topic(instrument_id);
+    msgbus::subscribe_trades(trades_topic.into(), trade_handler, None);
+
+    for bar_type in bar_types {
+        let bar_delivered = Rc::clone(&delivered);
+        let bar_cache = Rc::clone(&cache);
+        let bar_watched = watched.clone();
+        let bar_handler = TypedHandler::from(move |bar: &Bar| {
+            let cached = cached_bars(&bar_cache, &bar_watched);
+            bar_delivered.borrow_mut().push(OrderedDelivery::Bar(
+                bar.bar_type,
+                bar.ts_event,
+                cached,
+            ));
+        });
+        let bars_topic = switchboard::get_bars_topic(bar_type.standard());
+        msgbus::subscribe_bars(bars_topic.into(), bar_handler, None);
+    }
+
+    for trade in order_tape(instrument_id) {
+        let clock = Rc::clone(data_engine.clock());
+        let handlers = {
+            let mut clock = clock.borrow_mut();
+            let clock = clock.as_any_mut().downcast_mut::<VirtualClock>().unwrap();
+            let events = clock.advance_time(trade.ts_init, true);
+            clock.match_handlers(events)
+        };
+        for handler in handlers {
+            handler.callback.call(handler.event);
+        }
+        data_engine.process_data(Data::Trade(trade));
+    }
+
+    delivered.take()
+}
+
+/// How the history engine answers an interleaving request with the order tape.
+#[derive(Clone, Copy, Debug)]
+enum HistoryAnswer {
+    /// The client answers it directly, in one envelope.
+    Client,
+    /// A catalog holding the tape answers it, as the one leg of its date-range plan.
+    #[cfg(feature = "streaming")]
+    Catalog,
+}
+
+/// Every way of [`HistoryAnswer`] this build serves.
+fn history_answers() -> Vec<HistoryAnswer> {
+    #[cfg(feature = "streaming")]
+    let answers = vec![HistoryAnswer::Client, HistoryAnswer::Catalog];
+    #[cfg(not(feature = "streaming"))]
+    let answers = vec![HistoryAnswer::Client];
+    answers
+}
+
+/// Answers an interleaving trades request for `bar_types` with the order tape, the way `answer`
+/// says, and returns what its requester is given, part by part.
+fn interleaved_deliveries(
+    audusd_sim: CurrencyPair,
+    client_id: ClientId,
+    venue: Venue,
+    bar_types: &[BarType],
+    answer: HistoryAnswer,
+) -> Vec<OrderedDelivery> {
+    let instrument_id = audusd_sim.id;
+    let (mut data_engine, cache) = order_engine(audusd_sim, client_id, venue);
+    let params: Params = serde_json::from_value(json!({
+        "bar_types": bar_types.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "update_subscriptions": false,
+        "interleave": true,
+    }))
+    .unwrap();
+
+    let request_id = UUID4::new();
+    let delivered = Rc::new(RefCell::new(Vec::new()));
+    let recorded = Rc::clone(&delivered);
+    let watched = bar_types.to_vec();
+    let handler = TypedHandler::from(move |envelope: &DataResponseEnvelope| {
+        if let Some(DataResponse::Trades(resp)) = envelope.response() {
+            for trade in resp.data.iter() {
+                let cached = cached_bars(&cache, &watched);
+                recorded
+                    .borrow_mut()
+                    .push(OrderedDelivery::Trade(trade.trade_id, cached));
+            }
+        } else if let Some(DataResponse::Bars(resp)) = envelope.response() {
+            for bar in resp.data.iter() {
+                let cached = cached_bars(&cache, &watched);
+                recorded.borrow_mut().push(OrderedDelivery::Bar(
+                    bar.bar_type,
+                    bar.ts_event,
+                    cached,
+                ));
+            }
+        }
+    });
+    msgbus::register_response_handler(&request_id, handler);
+
+    let tape = order_tape(instrument_id);
+    let (first, last) = (tape[0].ts_init, tape[tape.len() - 1].ts_init);
+    #[cfg(not(feature = "streaming"))]
+    let _ = first;
+    let request = |start: Option<UnixNanos>, end: Option<UnixNanos>| {
+        DataCommand::Request(RequestCommand::Trades(RequestTrades::new(
+            instrument_id,
+            start.as_ref().map(UnixNanos::to_datetime_utc),
+            end.as_ref().map(UnixNanos::to_datetime_utc),
+            None,
+            Some(client_id),
+            request_id,
+            UnixNanos::default(),
+            Some(params.clone()),
+        )))
+    };
+
+    match answer {
+        HistoryAnswer::Client => {
+            data_engine.execute(request(None, None));
+            data_engine.response(DataResponse::Trades(TradesResponse::new(
+                request_id,
+                client_id,
+                instrument_id,
+                tape,
+                None,
+                None,
+                last,
+                Some(params.clone()),
+            )));
+        }
+        #[cfg(feature = "streaming")]
+        HistoryAnswer::Catalog => {
+            advance_clock_to(data_engine.clock(), 2 * NANOSECONDS_IN_SECOND);
+            let _catalog_dir = register_trade_catalog_with_trades(
+                &mut data_engine,
+                "interleave-order",
+                &tape,
+                Some((first.as_u64(), last.as_u64())),
+            );
+            data_engine.execute(request(Some(first), Some(last)));
+            assert_eq!(data_engine.request_pipeline_count(), 0);
+        }
+    }
+
+    delivered.take()
+}
+
+fn delivered_trade(trade_id: &str, cached: &[usize]) -> OrderedDelivery {
+    OrderedDelivery::Trade(TradeId::new(trade_id), cached.to_vec())
+}
+
+fn delivered_bar(bar_type: BarType, ts: u64, cached: &[usize]) -> OrderedDelivery {
+    OrderedDelivery::Bar(bar_type.standard(), UnixNanos::from(ts), cached.to_vec())
+}
+
+#[rstest]
+#[case::tick("2-TICK")]
+#[case::volume("1500-VOLUME")]
+#[case::value("1000-VALUE")]
+#[case::tick_imbalance("2-TICK_IMBALANCE")]
+#[case::tick_runs("2-TICK_RUNS")]
+#[case::volume_imbalance("2000-VOLUME_IMBALANCE")]
+#[case::volume_runs("2000-VOLUME_RUNS")]
+#[case::value_imbalance("1000-VALUE_IMBALANCE")]
+#[case::value_runs("1000-VALUE_RUNS")]
+#[case::renko("5-RENKO")]
+#[case::range("10-RANGE")]
+#[case::range_inclusive("10-RANGE_INCLUSIVE")]
+#[case::time("1-MILLISECOND")]
+fn test_interleaved_bars_of_each_trade_fed_aggregation_reach_handlers_and_cache_as_live(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+    #[case] spec: &str,
+) {
+    let _ = stub_msgbus;
+    let bar_type = BarType::from(format!("{}-{spec}-LAST-INTERNAL", audusd_sim.id).as_str());
+
+    let live = live_deliveries(audusd_sim.clone(), client_id, venue, &[bar_type]);
+
+    assert!(
+        live.iter()
+            .any(|delivered| matches!(delivered, OrderedDelivery::Bar(..))),
+        "the tape completes a {bar_type} bar: {live:?}"
+    );
+    for answer in history_answers() {
+        let history =
+            interleaved_deliveries(audusd_sim.clone(), client_id, venue, &[bar_type], answer);
+        assert_eq!(history, live, "{answer:?}");
+    }
+}
+
+#[rstest]
+fn test_interleaved_trade_completing_two_bars_of_one_type_delivers_them_one_at_a_time_as_live(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let volume = BarType::from(format!("{}-1500-VOLUME-LAST-INTERNAL", audusd_sim.id).as_str());
+    // t3, of 3,000, completes two bars: the first one's handler does not find the second cached
+    let expected = vec![
+        delivered_trade("t1", &[0]),
+        delivered_bar(volume, 1_000_900_000, &[1]),
+        delivered_trade("t2", &[1]),
+        delivered_bar(volume, 1_001_350_000, &[2]),
+        delivered_bar(volume, 1_001_350_000, &[3]),
+        delivered_trade("t3", &[3]),
+        delivered_bar(volume, 1_001_800_000, &[4]),
+        delivered_trade("t4", &[4]),
+        delivered_trade("t5", &[4]),
+        delivered_bar(volume, 1_004_700_000, &[5]),
+        delivered_trade("t6", &[5]),
+    ];
+
+    let live = live_deliveries(audusd_sim.clone(), client_id, venue, &[volume]);
+
+    assert_eq!(live, expected);
+    for answer in history_answers() {
+        let history =
+            interleaved_deliveries(audusd_sim.clone(), client_id, venue, &[volume], answer);
+        assert_eq!(history, live, "{answer:?}");
+    }
+}
+
+#[rstest]
+fn test_interleaved_trade_handler_finds_in_the_cache_only_the_bars_live_has_cached(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let id = audusd_sim.id;
+    let range_inclusive = BarType::from(format!("{id}-10-RANGE_INCLUSIVE-LAST-INTERNAL").as_str());
+    let range = BarType::from(format!("{id}-10-RANGE-LAST-INTERNAL").as_str());
+    let bar_types = [range_inclusive, range];
+    // t3 completes a bar of each type: neither is in the cache for t1 and t2, and the
+    // `RANGE_INCLUSIVE` one, which contains t3, follows it
+    let expected = vec![
+        delivered_trade("t1", &[0, 0]),
+        delivered_trade("t2", &[0, 0]),
+        delivered_bar(range, 1_001_350_000, &[0, 1]),
+        delivered_trade("t3", &[0, 1]),
+        delivered_bar(range_inclusive, 1_001_350_000, &[1, 1]),
+        delivered_trade("t4", &[1, 1]),
+        delivered_trade("t5", &[1, 1]),
+        delivered_bar(range_inclusive, 1_002_250_000, &[2, 1]),
+        delivered_bar(range, 1_004_700_000, &[2, 2]),
+        delivered_trade("t6", &[2, 2]),
+    ];
+
+    let live = live_deliveries(audusd_sim.clone(), client_id, venue, &bar_types);
+
+    assert_eq!(live, expected);
+    for answer in history_answers() {
+        let history =
+            interleaved_deliveries(audusd_sim.clone(), client_id, venue, &bar_types, answer);
+        assert_eq!(history, live, "{answer:?}");
+    }
+}
+
+struct JoinFixture {
+    engine: Rc<RefCell<DataEngine>>,
+    recorder: Rc<RefCell<Vec<DataCommand>>>,
+    instrument_id: InstrumentId,
+    bar_type: BarType,
+    client_id: ClientId,
+}
+
+/// An engine whose clock reads `now_ns`, with a recording mock client.
+fn join_fixture(
+    audusd_sim: CurrencyPair,
+    client_id: ClientId,
+    venue: Venue,
+    now_ns: u64,
+) -> JoinFixture {
+    join_fixture_with_config(audusd_sim, client_id, venue, now_ns, None)
+}
+
+/// An engine with `config` whose clock reads `now_ns`, with a recording mock client.
+fn join_fixture_with_config(
+    audusd_sim: CurrencyPair,
+    client_id: ClientId,
+    venue: Venue,
+    now_ns: u64,
+    config: Option<DataEngineConfig>,
+) -> JoinFixture {
+    let mut virtual_clock = VirtualClock::new();
+    let _ = virtual_clock.advance_time(UnixNanos::from(now_ns), true);
+    let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(virtual_clock));
+    join_fixture_on(audusd_sim, client_id, venue, clock, config)
+}
+
+/// An engine with `config` on `clock`, with a recording mock client.
+fn join_fixture_on(
+    audusd_sim: CurrencyPair,
+    client_id: ClientId,
+    venue: Venue,
+    clock: Rc<RefCell<dyn Clock>>,
+    config: Option<DataEngineConfig>,
+) -> JoinFixture {
+    let cache: Rc<RefCell<Cache>> = Rc::new(RefCell::new(Cache::default()));
+
+    let instrument_id = audusd_sim.id;
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
+        .unwrap();
+
+    let engine = Rc::new(RefCell::new(DataEngine::new(
+        clock,
+        Rc::clone(&cache),
+        config,
+    )));
+    DataEngine::register_msgbus_handlers(&engine);
+    let recorder: Rc<RefCell<Vec<DataCommand>>> = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        Rc::new(RefCell::new(VirtualClock::new())),
+        cache,
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut engine.borrow_mut(),
+    );
+
+    JoinFixture {
+        engine,
+        recorder,
+        instrument_id,
+        bar_type: BarType::from(format!("{instrument_id}-1-TICK-LAST-INTERNAL").as_str()),
+        client_id,
+    }
+}
+
+/// A trades request with `params`. A joined request (`session_opens`) starts at its first session
+/// open: its builders are kept by request, which needs a `start`.
+fn trades_request(
+    instrument_ids: Vec<InstrumentId>,
+    end: Option<u64>,
+    client_id: ClientId,
+    params: Value,
+) -> RequestCommand {
+    let start = params["session_opens"][0]
+        .as_u64()
+        .map(|start| UnixNanos::from(start).to_datetime_utc());
+    RequestCommand::Trades(RequestTrades::new(
+        instrument_ids,
+        start,
+        end.map(|end| UnixNanos::from(end).to_datetime_utc()),
+        None,
+        Some(client_id),
+        UUID4::new(),
+        UnixNanos::default(),
+        Some(serde_json::from_value(params).unwrap()),
+    ))
+}
+
+// More made-up trading-day opens and times for the join's plan
+const NY_2026_11_12_2000: u64 = 1_794_531_600_000_000_000;
+
+/// One envelope the bus delivered for a request: its payload, as the parts recorder sees it,
+/// and its completion and reason.
+#[derive(Debug, PartialEq)]
+struct Delivered {
+    part: Option<ResponsePart>,
+    completed: bool,
+    failure: Option<String>,
+}
+
+fn part(part: ResponsePart) -> Delivered {
+    Delivered {
+        part: Some(part),
+        completed: false,
+        failure: None,
+    }
+}
+
+fn terminal(part: Option<ResponsePart>, failure: Option<&str>) -> Delivered {
+    Delivered {
+        part,
+        completed: true,
+        failure: failure.map(str::to_owned),
+    }
+}
+
+/// Records every response envelope the bus delivers, terminals included: the bus drops a
+/// request's handler at its first terminal, so only a tap sees a second one.
+#[derive(Default)]
+struct ResponseTap(RefCell<Vec<(UUID4, Delivered)>>);
+
+impl BusTap for ResponseTap {
+    fn on_publish(&self, _topic: MStr<Topic>, _message: &dyn Any) {}
+
+    fn on_send(&self, _endpoint: MStr<Endpoint>, _message: &dyn Any) {}
+
+    fn on_response(&self, correlation_id: &UUID4, message: &dyn Any) {
+        let Some(envelope) = message.downcast_ref::<DataResponseEnvelope>() else {
+            return;
+        };
+        let id = *correlation_id;
+        let part = match envelope.response() {
+            Some(DataResponse::Trades(resp)) => Some(ResponsePart::Trades(
+                id,
+                resp.data.iter().map(|trade| trade.trade_id).collect(),
+            )),
+            Some(DataResponse::Bars(resp)) => Some(ResponsePart::Bars(
+                id,
+                resp.bar_type,
+                resp.data.iter().map(|bar| bar.ts_event).collect(),
+            )),
+            _ => None,
+        };
+        self.0.borrow_mut().push((
+            id,
+            Delivered {
+                part,
+                completed: envelope.completed(),
+                failure: envelope.failure_reason().map(str::to_owned),
+            },
+        ));
+    }
+}
+
+/// A [`ResponseTap`] installed on this thread's bus until dropped.
+struct TappedResponses(Rc<ResponseTap>);
+
+impl TappedResponses {
+    fn install() -> Self {
+        let tap = Rc::new(ResponseTap::default());
+        msgbus::set_bus_tap(Rc::clone(&tap) as Rc<dyn BusTap>);
+        Self(tap)
+    }
+
+    /// Takes what was delivered for `request_id` so far, in order.
+    fn take(&self, request_id: UUID4) -> Vec<Delivered> {
+        let all = std::mem::take(&mut *self.0.0.borrow_mut());
+        let (taken, kept): (Vec<_>, Vec<_>) =
+            all.into_iter().partition(|(id, _)| *id == request_id);
+        *self.0.0.borrow_mut() = kept;
+        taken.into_iter().map(|(_, delivered)| delivered).collect()
+    }
+}
+
+impl Drop for TappedResponses {
+    fn drop(&mut self) {
+        msgbus::clear_bus_tap();
+    }
+}
+
+const SECOND_NS: u64 = NANOSECONDS_IN_SECOND;
+
+fn second_bars(instrument_id: InstrumentId) -> BarType {
+    BarType::from(format!("{instrument_id}-1-SECOND-LAST-INTERNAL").as_str())
+}
+
+/// Executes an interleaved trades request for `instrument_id` aggregated into `bar_types`.
+fn execute_interleaved(
+    fixture: &JoinFixture,
+    instrument_id: InstrumentId,
+    bar_types: &[BarType],
+) -> UUID4 {
+    let params = json!({
+        "bar_types": bar_types.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "update_subscriptions": false,
+        "interleave": true,
+    });
+    let request = trades_request(vec![instrument_id], None, fixture.client_id, params);
+    let request_id = *request.request_id();
+    fixture
+        .engine
+        .borrow_mut()
+        .execute_request(request)
+        .unwrap();
+    request_id
+}
+
+/// Executes an interleaved trades request like [`execute_interleaved`], without
+/// `update_subscriptions` and with an `end`: at a completed answer its replay fires the closes up
+/// to `end`, not up to the fixture's engine clock, years later.
+fn execute_interleaved_until(
+    fixture: &JoinFixture,
+    instrument_id: InstrumentId,
+    bar_types: &[BarType],
+    end: u64,
+) -> UUID4 {
+    let params = json!({
+        "bar_types": bar_types.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "update_subscriptions": false,
+        "interleave": true,
+    });
+    let request = trades_request(vec![instrument_id], Some(end), fixture.client_id, params);
+    let request_id = *request.request_id();
+    fixture
+        .engine
+        .borrow_mut()
+        .execute_request(request)
+        .unwrap();
+    request_id
+}
+
+/// Answers `request_id` with trades (`ts`, trade ID) of `instrument_id` in one envelope.
+fn answer_trades(
+    fixture: &JoinFixture,
+    request_id: UUID4,
+    instrument_id: InstrumentId,
+    trades: &[(u64, &str)],
+    completed: bool,
+) -> DataResponseEnvelope {
+    let trades: Vec<_> = trades
+        .iter()
+        .map(|(ts, id)| make_trade(instrument_id, "1.0000", 1, id, *ts))
+        .collect();
+    DataResponseEnvelope::new(
+        DataResponse::Trades(TradesResponse::new(
+            request_id,
+            fixture.client_id,
+            instrument_id,
+            trades,
+            None,
+            None,
+            UnixNanos::default(),
+            None,
+        )),
+        completed,
+        None,
+    )
+}
+
+fn at_ns(ts: &[u64]) -> Vec<UnixNanos> {
+    ts.iter().copied().map(UnixNanos::from).collect()
+}
+
+#[rstest]
+fn test_interleaved_answer_keeps_its_failure_reason_on_its_one_terminal(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let fixture = join_fixture(audusd_sim, client_id, venue, NY_2026_11_12_2000);
+    let id = fixture.instrument_id;
+    let tick = fixture.bar_type;
+    let tap = TappedResponses::install();
+
+    let request_id = execute_interleaved(&fixture, id, &[tick]);
+    let failed = answer_trades(&fixture, request_id, id, &[(1, "t1"), (2, "t2")], true)
+        .with_failure("the source stopped".to_owned());
+    fixture.engine.borrow_mut().response_envelope(failed);
+
+    assert_eq!(
+        tap.take(request_id),
+        vec![
+            part(ResponsePart::Bars(request_id, tick, at_ns(&[1]))),
+            part(ResponsePart::Trades(request_id, trade_ids(&["t1"]))),
+            part(ResponsePart::Bars(request_id, tick, at_ns(&[2]))),
+            terminal(
+                Some(ResponsePart::Trades(request_id, trade_ids(&["t2"]))),
+                Some("the source stopped"),
+            ),
+        ]
+    );
+}
+
+#[rstest]
+fn test_interleaved_completion_delivers_its_clean_up_bars_then_one_terminal(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let fixture = join_fixture(audusd_sim, client_id, venue, NY_2026_11_12_2000);
+    let id = fixture.instrument_id;
+    let seconds = second_bars(id);
+    let tap = TappedResponses::install();
+
+    let request_id = execute_interleaved_until(&fixture, id, &[seconds], 2 * SECOND_NS);
+    let answer = answer_trades(
+        &fixture,
+        request_id,
+        id,
+        &[(SECOND_NS / 5, "a1"), (SECOND_NS + SECOND_NS / 5, "a2")],
+        true,
+    );
+    fixture.engine.borrow_mut().response_envelope(answer);
+
+    // The bar closing at a2's instant fires after a2, at the end of the answer's coverage
+    assert_eq!(
+        tap.take(request_id),
+        vec![
+            part(ResponsePart::Trades(request_id, trade_ids(&["a1", "a2"]))),
+            part(ResponsePart::Bars(
+                request_id,
+                seconds,
+                at_ns(&[SECOND_NS + SECOND_NS / 5])
+            )),
+            terminal(Some(ResponsePart::Trades(request_id, Vec::new())), None),
+        ]
+    );
+}
+
+#[rstest]
+fn test_two_interleaved_requests_one_after_the_other_each_get_their_own_bars(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let fixture = join_fixture(audusd_sim, client_id, venue, NY_2026_11_12_2000);
+    let id = fixture.instrument_id;
+    let seconds = second_bars(id);
+    let tap = TappedResponses::install();
+
+    let first = execute_interleaved_until(&fixture, id, &[seconds], 2 * SECOND_NS);
+    let answer = answer_trades(
+        &fixture,
+        first,
+        id,
+        &[(SECOND_NS / 5, "a1"), (SECOND_NS + SECOND_NS / 5, "a2")],
+        true,
+    );
+    fixture.engine.borrow_mut().response_envelope(answer);
+    // The same trades again: each request's aggregators are its own
+    let second = execute_interleaved_until(&fixture, id, &[seconds], 2 * SECOND_NS);
+    let answer = answer_trades(
+        &fixture,
+        second,
+        id,
+        &[(SECOND_NS / 5, "b1"), (SECOND_NS + SECOND_NS / 5, "b2")],
+        true,
+    );
+    fixture.engine.borrow_mut().response_envelope(answer);
+
+    assert_eq!(
+        tap.take(first),
+        vec![
+            part(ResponsePart::Trades(first, trade_ids(&["a1", "a2"]))),
+            part(ResponsePart::Bars(
+                first,
+                seconds,
+                at_ns(&[SECOND_NS + SECOND_NS / 5])
+            )),
+            terminal(Some(ResponsePart::Trades(first, Vec::new())), None),
+        ]
+    );
+    assert_eq!(
+        tap.take(second),
+        vec![
+            part(ResponsePart::Trades(second, trade_ids(&["b1", "b2"]))),
+            part(ResponsePart::Bars(
+                second,
+                seconds,
+                at_ns(&[SECOND_NS + SECOND_NS / 5])
+            )),
+            terminal(Some(ResponsePart::Trades(second, Vec::new())), None),
+        ]
+    );
+}
+
+#[rstest]
+fn test_two_interleaved_requests_at_the_same_time_for_different_instruments_each_get_their_own_bars(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let fixture = join_fixture(audusd_sim, client_id, venue, NY_2026_11_12_2000);
+    let gbpusd = gbpusd_sim();
+    let (aud, gbp) = (fixture.instrument_id, gbpusd.id);
+    fixture
+        .engine
+        .borrow()
+        .cache()
+        .borrow_mut()
+        .add_instrument(InstrumentAny::CurrencyPair(gbpusd))
+        .unwrap();
+    let (aud_seconds, gbp_seconds) = (second_bars(aud), second_bars(gbp));
+    let tap = TappedResponses::install();
+
+    let first = execute_interleaved(&fixture, aud, &[aud_seconds]);
+    let second = execute_interleaved_until(&fixture, gbp, &[gbp_seconds], 3 * SECOND_NS);
+    let (a1, a2) = (SECOND_NS / 5, SECOND_NS + SECOND_NS / 5);
+    let (b1, b2, b3) = (
+        SECOND_NS / 4,
+        SECOND_NS + SECOND_NS / 4,
+        2 * SECOND_NS + SECOND_NS / 4,
+    );
+    let answer = answer_trades(&fixture, first, aud, &[(a1, "a1"), (a2, "a2")], false);
+    fixture.engine.borrow_mut().response_envelope(answer);
+    let answer = answer_trades(&fixture, second, gbp, &[(b1, "b1"), (b2, "b2")], false);
+    fixture.engine.borrow_mut().response_envelope(answer);
+    fixture
+        .engine
+        .borrow_mut()
+        .response_envelope(DataResponseEnvelope::terminal(
+            first,
+            Some("the source stopped".to_owned()),
+        ));
+    let answer = answer_trades(&fixture, second, gbp, &[(b3, "b3")], true);
+    fixture.engine.borrow_mut().response_envelope(answer);
+
+    // A bar closing at a trade's instant fires before the next trade, or at the end of coverage
+    assert_eq!(
+        tap.take(second),
+        vec![
+            part(ResponsePart::Trades(second, trade_ids(&["b1", "b2"]))),
+            part(ResponsePart::Bars(second, gbp_seconds, at_ns(&[b2]))),
+            part(ResponsePart::Trades(second, trade_ids(&["b3"]))),
+            part(ResponsePart::Bars(second, gbp_seconds, at_ns(&[b3]))),
+            terminal(Some(ResponsePart::Trades(second, Vec::new())), None),
+        ]
+    );
+    // A failure fires no close after the last trade
+    assert_eq!(
+        tap.take(first),
+        vec![
+            part(ResponsePart::Trades(first, trade_ids(&["a1", "a2"]))),
+            terminal(None, Some("the source stopped")),
+        ]
+    );
+}
+
+#[rstest]
+fn test_interleaved_request_routes_three_partial_envelopes_to_its_entry_until_the_completed_one(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let fixture = join_fixture(audusd_sim, client_id, venue, NY_2026_11_12_2000);
+    let id = fixture.instrument_id;
+    let seconds = second_bars(id);
+    let tap = TappedResponses::install();
+
+    let request_id =
+        execute_interleaved_until(&fixture, id, &[seconds], 2 * SECOND_NS + SECOND_NS / 2);
+    for (index, trade_id) in ["a1", "a2", "a3"].into_iter().enumerate() {
+        let ts = index as u64 * SECOND_NS + SECOND_NS / 5;
+        let answer = answer_trades(&fixture, request_id, id, &[(ts, trade_id)], false);
+        fixture.engine.borrow_mut().response_envelope(answer);
+    }
+    let answer = answer_trades(&fixture, request_id, id, &[], true);
+    fixture.engine.borrow_mut().response_envelope(answer);
+
+    // A bar closing at a trade's instant fires before the next trade, or at the end of coverage
+    let bars = |ts: u64| part(ResponsePart::Bars(request_id, seconds, at_ns(&[ts])));
+    let trades = |id: &str| part(ResponsePart::Trades(request_id, trade_ids(&[id])));
+    assert_eq!(
+        tap.take(request_id),
+        vec![
+            trades("a1"),
+            trades("a2"),
+            bars(SECOND_NS + SECOND_NS / 5),
+            trades("a3"),
+            bars(2 * SECOND_NS + SECOND_NS / 5),
+            terminal(Some(ResponsePart::Trades(request_id, Vec::new())), None),
+        ]
+    );
+}
+
+/// What one envelope of a `quotes` request carried: its quotes (by `ts_init`), its trades (by
+/// trade ID) or its bars (by `ts_event`), with its completion and reason.
+#[cfg(feature = "streaming")]
+#[derive(Debug, PartialEq)]
+enum QuotedPart {
+    Quotes(Vec<u64>),
+    Trades(Vec<TradeId>),
+    Bars(Vec<UnixNanos>),
+    Nothing,
+}
+
+#[cfg(feature = "streaming")]
+#[derive(Debug, PartialEq)]
+struct QuotedDelivery {
+    part: QuotedPart,
+    completed: bool,
+    failure: Option<String>,
+}
+
+#[cfg(feature = "streaming")]
+fn quoted(part: QuotedPart) -> QuotedDelivery {
+    QuotedDelivery {
+        part,
+        completed: false,
+        failure: None,
+    }
+}
+
+#[cfg(feature = "streaming")]
+fn quoted_end(part: QuotedPart, failure: Option<&str>) -> QuotedDelivery {
+    QuotedDelivery {
+        part,
+        completed: true,
+        failure: failure.map(str::to_owned),
+    }
+}
+
+/// Records every response envelope the bus delivers for one request, terminals included: what
+/// each carried, and each whole envelope serialized.
+#[cfg(feature = "streaming")]
+struct QuotedTap {
+    request_id: UUID4,
+    delivered: RefCell<Vec<QuotedDelivery>>,
+    envelopes: RefCell<Vec<Value>>,
+}
+
+#[cfg(feature = "streaming")]
+impl BusTap for QuotedTap {
+    fn on_publish(&self, _topic: MStr<Topic>, _message: &dyn Any) {}
+
+    fn on_send(&self, _endpoint: MStr<Endpoint>, _message: &dyn Any) {}
+
+    fn on_response(&self, correlation_id: &UUID4, message: &dyn Any) {
+        let Some(envelope) = message.downcast_ref::<DataResponseEnvelope>() else {
+            return;
+        };
+
+        if *correlation_id != self.request_id {
+            return;
+        }
+        let part = match envelope.response() {
+            Some(DataResponse::Quotes(resp)) => QuotedPart::Quotes(
+                resp.data
+                    .iter()
+                    .map(|quote| quote.ts_init.as_u64())
+                    .collect(),
+            ),
+            Some(DataResponse::Trades(resp)) => {
+                QuotedPart::Trades(resp.data.iter().map(|trade| trade.trade_id).collect())
+            }
+            Some(DataResponse::Bars(resp)) => {
+                QuotedPart::Bars(resp.data.iter().map(|bar| bar.ts_event).collect())
+            }
+            _ => QuotedPart::Nothing,
+        };
+        self.delivered.borrow_mut().push(QuotedDelivery {
+            part,
+            completed: envelope.completed(),
+            failure: envelope.failure_reason().map(str::to_owned),
+        });
+        self.envelopes
+            .borrow_mut()
+            .push(serde_json::to_value(envelope).unwrap());
+    }
+}
+
+/// A [`QuotedTap`] for `request_id` installed on this thread's bus until dropped.
+#[cfg(feature = "streaming")]
+struct QuotedResponses(Rc<QuotedTap>);
+
+#[cfg(feature = "streaming")]
+impl QuotedResponses {
+    fn install(request_id: UUID4) -> Self {
+        let tap = Rc::new(QuotedTap {
+            request_id,
+            delivered: RefCell::new(Vec::new()),
+            envelopes: RefCell::new(Vec::new()),
+        });
+        msgbus::set_bus_tap(Rc::clone(&tap) as Rc<dyn BusTap>);
+        Self(tap)
+    }
+
+    fn take(&self) -> Vec<QuotedDelivery> {
+        self.0.delivered.take()
+    }
+}
+
+#[cfg(feature = "streaming")]
+impl Drop for QuotedResponses {
+    fn drop(&mut self) {
+        msgbus::clear_bus_tap();
+    }
+}
+
+/// A print without an aggressor (the side the quote in force decides).
+#[cfg(feature = "streaming")]
+fn unsided_trade(instrument_id: InstrumentId, ts: u64, price: &str, trade_id: &str) -> TradeTick {
+    TradeTick::new(
+        instrument_id,
+        Price::from(price),
+        Quantity::from(1),
+        AggressorSide::NoAggressor,
+        TradeId::new(trade_id),
+        UnixNanos::from(ts),
+        UnixNanos::from(ts),
+    )
+}
+
+/// One catalog run of a quoted catalog: its file interval, its quotes (`ts`, bid, ask) and its
+/// trades (`ts`, trade ID).
+#[cfg(feature = "streaming")]
+struct QuotedRun<'a> {
+    interval: (u64, u64),
+    quotes: &'a [(u64, &'a str, &'a str)],
+    trades: &'a [(u64, &'a str)],
+}
+
+/// Registers a made-up catalog holding quotes and trades, one file of each per run (a run with
+/// no rows of a kind writes no file of it).
+#[cfg(feature = "streaming")]
+fn register_quoted_catalog(
+    fixture: &JoinFixture,
+    label: &str,
+    runs: &[QuotedRun],
+) -> CatalogTempDir {
+    let catalog_dir = CatalogTempDir::new(label);
+    let catalog = ParquetDataCatalog::new(catalog_dir.path(), None, None, None, None);
+
+    for run in runs {
+        let (start, end) = (
+            Some(UnixNanos::from(run.interval.0)),
+            Some(UnixNanos::from(run.interval.1)),
+        );
+        let quotes: Vec<_> = run
+            .quotes
+            .iter()
+            .map(|(ts, bid, ask)| make_quote(fixture.instrument_id, bid, ask, *ts))
+            .collect();
+
+        if !quotes.is_empty() {
+            catalog.write_to_parquet(&quotes, start, end, None).unwrap();
+        }
+
+        // Each print is at the ask of the quote in force before it
+        let trades: Vec<_> = run
+            .trades
+            .iter()
+            .map(|(ts, id)| unsided_trade(fixture.instrument_id, *ts, "1.0002", id))
+            .collect();
+
+        if !trades.is_empty() {
+            catalog.write_to_parquet(&trades, start, end, None).unwrap();
+        }
+    }
+    fixture
+        .engine
+        .borrow_mut()
+        .register_catalog(Box::new(catalog), None);
+    catalog_dir
+}
+
+/// The quote counterexample's catalog: changing quotes, prints without an aggressor, a quote
+/// and a trade at equal stamps, over two runs spliced at 2 000 ns (a quote and a trade at the
+/// splice).
+#[cfg(feature = "streaming")]
+const COUNTEREXAMPLE: [QuotedRun<'static>; 2] = [
+    QuotedRun {
+        interval: (1_000, 1_999),
+        quotes: &[(1_000, "1.0000", "1.0002"), (1_500, "1.0002", "1.0004")],
+        trades: &[(1_000, "t1"), (1_200, "t2"), (1_500, "t3")],
+    },
+    QuotedRun {
+        interval: (2_000, 2_999),
+        quotes: &[(2_000, "1.0001", "1.0002"), (2_500, "1.0002", "1.0003")],
+        trades: &[(2_000, "t4"), (2_700, "t5")],
+    },
+];
+
+/// An ordinary trades request for the window `[start, end]` with `params`.
+#[cfg(feature = "streaming")]
+fn windowed_trades_request(
+    fixture: &JoinFixture,
+    (start, end): (u64, u64),
+    params: Value,
+) -> RequestCommand {
+    RequestCommand::Trades(RequestTrades::new(
+        vec![fixture.instrument_id],
+        Some(UnixNanos::from(start).to_datetime_utc()),
+        Some(UnixNanos::from(end).to_datetime_utc()),
+        None,
+        Some(fixture.client_id),
+        UUID4::new(),
+        UnixNanos::default(),
+        Some(serde_json::from_value(params).unwrap()),
+    ))
+}
+
+/// `request`, a trades request, routed to a client no engine registers.
+#[cfg(feature = "streaming")]
+fn without_a_client(request: RequestCommand) -> RequestCommand {
+    let RequestCommand::Trades(mut cmd) = request else {
+        panic!("a trades request: {request:?}");
+    };
+    cmd.client_id = Some(ClientId::new("ABSENT"));
+    RequestCommand::Trades(cmd)
+}
+
+/// The failure reason of a `quotes` request whose window's part from `start` to `end` no
+/// catalog file holds for `feeds` and no client resolves.
+#[cfg(feature = "streaming")]
+fn uncovered_part(start: u64, end: u64, feeds: &str) -> String {
+    format!(
+        "No source covers {} to {} of the request's window: no catalog file holds its {feeds} \
+         and no client resolves",
+        UnixNanos::from(start).to_datetime_utc(),
+        UnixNanos::from(end).to_datetime_utc(),
+    )
+}
+
+/// Executes `request` and returns every envelope its requester was sent.
+#[cfg(feature = "streaming")]
+fn run_quoted(fixture: &JoinFixture, request: RequestCommand) -> Vec<QuotedDelivery> {
+    let tap = QuotedResponses::install(*request.request_id());
+    fixture
+        .engine
+        .borrow_mut()
+        .execute_request(request)
+        .unwrap();
+    tap.take()
+}
+
+/// How a request of the quote tests builds bars.
+#[cfg(feature = "streaming")]
+#[derive(Clone, Copy, Debug)]
+enum QuotedBars {
+    None,
+    Ticks,
+    InterleavedTicks,
+}
+
+#[cfg(feature = "streaming")]
+fn quoted_params(fixture: &JoinFixture, bars: QuotedBars, quotes: Option<bool>) -> Value {
+    let mut params = match bars {
+        QuotedBars::None => json!({}),
+        QuotedBars::Ticks => json!({
+            "bar_types": [fixture.bar_type.to_string()],
+            "update_subscriptions": false,
+        }),
+        QuotedBars::InterleavedTicks => json!({
+            "bar_types": [fixture.bar_type.to_string()],
+            "update_subscriptions": false,
+            "interleave": true,
+        }),
+    };
+
+    if let Some(quotes) = quotes {
+        params["quotes"] = json!(quotes);
+    }
+    params
+}
+
+#[cfg(feature = "streaming")]
+fn quotes_at(ts: &[u64]) -> QuotedPart {
+    QuotedPart::Quotes(ts.to_vec())
+}
+
+#[cfg(feature = "streaming")]
+fn trades_of(ids: &[&str]) -> QuotedPart {
+    QuotedPart::Trades(trade_ids(ids))
+}
+
+#[cfg(feature = "streaming")]
+fn bars_at(ts: &[u64]) -> QuotedPart {
+    QuotedPart::Bars(at_ns(ts))
+}
+
+#[cfg(feature = "streaming")]
+#[rstest]
+#[case::builds_no_bars(QuotedBars::None)]
+#[case::builds_tick_bars(QuotedBars::Ticks)]
+#[case::interleaves_tick_bars(QuotedBars::InterleavedTicks)]
+fn test_quotes_request_answers_quotes_and_trades_in_one_time_order_quote_first_on_a_tie(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+    #[case] bars: QuotedBars,
+) {
+    let _ = stub_msgbus;
+    let fixture = join_fixture(audusd_sim, client_id, venue, NY_2026_11_12_2000);
+    let _catalog_dir = register_quoted_catalog(&fixture, "quotes-counterexample", &COUNTEREXAMPLE);
+    let params = quoted_params(&fixture, bars, Some(true));
+    let request = windowed_trades_request(&fixture, (1_000, 2_999), params);
+
+    let delivered = run_quoted(&fixture, request);
+
+    let expected = match bars {
+        QuotedBars::None | QuotedBars::Ticks => vec![
+            quoted(quotes_at(&[1_000])),
+            quoted(trades_of(&["t1", "t2"])),
+            quoted(quotes_at(&[1_500])),
+            quoted(trades_of(&["t3"])),
+            quoted(quotes_at(&[2_000])),
+            quoted(trades_of(&["t4"])),
+            quoted(quotes_at(&[2_500])),
+            quoted_end(trades_of(&["t5"]), None),
+        ],
+        // A tick bar goes out before the trade that completes it; quotes build no LAST bar
+        QuotedBars::InterleavedTicks => vec![
+            quoted(quotes_at(&[1_000])),
+            quoted(bars_at(&[1_000])),
+            quoted(trades_of(&["t1"])),
+            quoted(bars_at(&[1_200])),
+            quoted(trades_of(&["t2"])),
+            quoted(quotes_at(&[1_500])),
+            quoted(bars_at(&[1_500])),
+            quoted(trades_of(&["t3"])),
+            quoted(quotes_at(&[2_000])),
+            quoted(bars_at(&[2_000])),
+            quoted(trades_of(&["t4"])),
+            quoted(quotes_at(&[2_500])),
+            quoted(bars_at(&[2_700])),
+            quoted_end(trades_of(&["t5"]), None),
+        ],
+    };
+    assert_eq!(delivered, expected);
+    assert_eq!(fixture.engine.borrow().request_pipeline_count(), 0);
+}
+
+/// Every print of the counterexample is unsided and comes after a quote, so a request that keeps
+/// only the quotes its unsided trades read is given every part the whole answer has.
+#[cfg(feature = "streaming")]
+#[rstest]
+#[case::builds_no_bars(QuotedBars::None)]
+#[case::interleaves_tick_bars(QuotedBars::InterleavedTicks)]
+fn test_quotes_at_unsided_trades_keeps_every_quote_an_unsided_print_reads(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+    #[case] bars: QuotedBars,
+) {
+    let _ = stub_msgbus;
+    let fixture = join_fixture(audusd_sim, client_id, venue, NY_2026_11_12_2000);
+    let _catalog_dir = register_quoted_catalog(&fixture, "quotes-at-unsided", &COUNTEREXAMPLE);
+    let mut params = quoted_params(&fixture, bars, Some(true));
+    params["quotes_at"] = json!("unsided_trades");
+    let request = windowed_trades_request(&fixture, (1_000, 2_999), params);
+
+    let delivered = run_quoted(&fixture, request);
+
+    let expected = match bars {
+        QuotedBars::None | QuotedBars::Ticks => vec![
+            quoted(quotes_at(&[1_000])),
+            quoted(trades_of(&["t1", "t2"])),
+            quoted(quotes_at(&[1_500])),
+            quoted(trades_of(&["t3"])),
+            quoted(quotes_at(&[2_000])),
+            quoted(trades_of(&["t4"])),
+            quoted(quotes_at(&[2_500])),
+            quoted_end(trades_of(&["t5"]), None),
+        ],
+        QuotedBars::InterleavedTicks => vec![
+            quoted(quotes_at(&[1_000])),
+            quoted(bars_at(&[1_000])),
+            quoted(trades_of(&["t1"])),
+            quoted(bars_at(&[1_200])),
+            quoted(trades_of(&["t2"])),
+            quoted(quotes_at(&[1_500])),
+            quoted(bars_at(&[1_500])),
+            quoted(trades_of(&["t3"])),
+            quoted(quotes_at(&[2_000])),
+            quoted(bars_at(&[2_000])),
+            quoted(trades_of(&["t4"])),
+            quoted(quotes_at(&[2_500])),
+            quoted(bars_at(&[2_700])),
+            quoted_end(trades_of(&["t5"]), None),
+        ],
+    };
+    assert_eq!(delivered, expected);
+    assert_eq!(fixture.engine.borrow().request_pipeline_count(), 0);
+}
+
+#[cfg(feature = "streaming")]
+const QUOTES_AT_REFUSED: &str = "Cannot keep only the quotes a `quotes_at` request reads";
+
+/// A request that sets `quotes_at` is refused before anything of it is dispatched, with one
+/// terminal naming the reason: a value it does not know, a request that does not set `quotes`,
+/// or a bar type its builder prices from quotes.
+#[cfg(feature = "streaming")]
+#[rstest]
+#[case::unknown_value(json!({"quotes": true, "quotes_at": "every_trade"}), "`quotes_at` must be \"unsided_trades\", received \"every_trade\"")]
+#[case::not_a_string(json!({"quotes": true, "quotes_at": true}), "`quotes_at` must be \"unsided_trades\", received true")]
+#[case::without_quotes(json!({"quotes_at": "unsided_trades"}), "only a trades request that sets `quotes` can set `quotes_at`")]
+#[case::quotes_false(json!({"quotes": false, "quotes_at": "unsided_trades"}), "only a trades request that sets `quotes` can set `quotes_at`")]
+#[case::bid_bar_type(json!({"quotes": true, "quotes_at": "unsided_trades", "bar_types": ["AUD/USD.SIM-1-TICK-LAST-INTERNAL", "AUD/USD.SIM-1-MINUTE-BID-INTERNAL"], "update_subscriptions": false}), "its bar type AUD/USD.SIM-1-MINUTE-BID-INTERNAL is not priced from `LAST`, so its builder reads every quote")]
+fn test_quotes_at_request_is_refused_before_dispatch(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+    #[case] params: Value,
+    #[case] reason: &str,
+) {
+    let _ = stub_msgbus;
+    let fixture = join_fixture(audusd_sim, client_id, venue, NY_2026_11_12_2000);
+    let _catalog_dir = register_quoted_catalog(&fixture, "quotes-at-refused", &COUNTEREXAMPLE);
+    let request = windowed_trades_request(&fixture, (1_000, 2_999), params);
+    let tap = QuotedResponses::install(*request.request_id());
+
+    let result = fixture.engine.borrow_mut().execute_request(request);
+
+    let reason = format!("{QUOTES_AT_REFUSED}: {reason}");
+    assert_eq!(result.map_err(|e| e.to_string()), Err(reason.clone()));
+    assert_eq!(
+        tap.take(),
+        vec![quoted_end(QuotedPart::Nothing, Some(&reason))]
+    );
+    assert!(fixture.recorder.borrow().is_empty());
+    assert_eq!(fixture.engine.borrow().request_pipeline_count(), 0);
+}
+
+/// A request that sets `quotes_at` with no `start` is refused the same way: its bar clock would
+/// start at the answer's first record, which may be a quote it leaves out.
+#[cfg(feature = "streaming")]
+#[rstest]
+fn test_quotes_at_without_a_start_is_refused_before_dispatch(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let fixture = join_fixture(audusd_sim, client_id, venue, NY_2026_11_12_2000);
+    let _catalog_dir = register_quoted_catalog(&fixture, "quotes-at-no-start", &COUNTEREXAMPLE);
+    let mut params = quoted_params(&fixture, QuotedBars::InterleavedTicks, Some(true));
+    params["quotes_at"] = json!("unsided_trades");
+    let RequestCommand::Trades(mut cmd) = windowed_trades_request(&fixture, (1_000, 2_999), params)
+    else {
+        unreachable!("a trades request");
+    };
+    cmd.start = None;
+    let request_id = cmd.request_id;
+    let tap = QuotedResponses::install(request_id);
+
+    let result = fixture
+        .engine
+        .borrow_mut()
+        .execute_request(RequestCommand::Trades(cmd));
+
+    let reason = format!(
+        "{QUOTES_AT_REFUSED}: it has no `start`, so its bar clock would start at the answer's \
+         first record, which may be a quote it leaves out"
+    );
+    assert_eq!(result.map_err(|e| e.to_string()), Err(reason.clone()));
+    assert_eq!(
+        tap.take(),
+        vec![quoted_end(QuotedPart::Nothing, Some(&reason))]
+    );
+    assert!(fixture.recorder.borrow().is_empty());
+    assert_eq!(fixture.engine.borrow().request_pipeline_count(), 0);
+}
+
+/// A quotes request that sets `quotes_at` is refused the same way.
+#[cfg(feature = "streaming")]
+#[rstest]
+fn test_quotes_at_on_a_quotes_request_is_refused_before_dispatch(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let fixture = join_fixture(audusd_sim, client_id, venue, NY_2026_11_12_2000);
+    let request_id = UUID4::new();
+    let request = RequestCommand::Quotes(RequestQuotes::new(
+        vec![fixture.instrument_id],
+        Some(UnixNanos::from(1_000).to_datetime_utc()),
+        Some(UnixNanos::from(2_999).to_datetime_utc()),
+        None,
+        Some(client_id),
+        request_id,
+        UnixNanos::default(),
+        Some(serde_json::from_value(json!({"quotes_at": "unsided_trades"})).unwrap()),
+    ));
+    let tap = QuotedResponses::install(request_id);
+
+    let result = fixture.engine.borrow_mut().execute_request(request);
+
+    let reason = format!(
+        "{QUOTES_AT_REFUSED}: only a trades request that sets `quotes` can set `quotes_at`"
+    );
+    assert_eq!(result.map_err(|e| e.to_string()), Err(reason.clone()));
+    assert_eq!(
+        tap.take(),
+        vec![quoted_end(QuotedPart::Nothing, Some(&reason))]
+    );
+    assert!(fixture.recorder.borrow().is_empty());
+}
+
+/// A catalog run outside every window of the tests that register it.
+#[cfg(feature = "streaming")]
+const OUTSIDE_THE_WINDOW: [QuotedRun<'static>; 1] = [QuotedRun {
+    interval: (5_000, 5_999),
+    quotes: &[(5_000, "1.0000", "1.0002")],
+    trades: &[(5_100, "t1")],
+}];
+
+const INTERLEAVE_REFUSED: &str = "Cannot answer an `interleave` request in live order";
+
+/// A request that sets `interleave` and aggregates no bars.
+#[derive(Clone, Copy, Debug)]
+enum BarlessShape {
+    /// A trades request whose `bar_types` is an empty list.
+    EmptyBarTypes,
+    /// A trades request without `bar_types` whose `interleave` is not a boolean.
+    NotBoolean,
+    /// A quotes request.
+    QuotesRequest,
+    /// A bars request.
+    BarsRequest,
+    /// A trades request for an external client.
+    ExternalClient,
+    /// A trades request nested in a time-range pipeline.
+    TimeRange,
+    /// A trades request for two instruments.
+    Batch,
+    /// A trades request a `RequestJoin` sent before it takes as a leg.
+    JoinLeg,
+}
+
+/// What executing a request shows: its result, what its requester was given, the number of
+/// commands its client received, and the request and time-range pipelines left open.
+#[derive(Debug, PartialEq)]
+struct Executed {
+    result: Result<(), String>,
+    delivered: Vec<Delivered>,
+    dispatched: usize,
+    pipelines: (usize, usize),
+}
+
+/// Executes the request `request_id` of `shape` on an engine of its own, with `interleave` set
+/// to `interleave` or absent, and returns what it shows.
+fn execute_barless(
+    audusd_sim: CurrencyPair,
+    client_id: ClientId,
+    venue: Venue,
+    shape: BarlessShape,
+    interleave: Option<Value>,
+    request_id: UUID4,
+) -> Executed {
+    let fixture = join_fixture(audusd_sim, client_id, venue, NY_2026_11_12_2000);
+    let id = fixture.instrument_id;
+    let mut params = json!({ "update_subscriptions": false });
+    let mut instrument_ids = vec![id];
+    match shape {
+        BarlessShape::EmptyBarTypes => params["bar_types"] = json!([]),
+        BarlessShape::ExternalClient => {
+            let engine = fixture.engine.borrow();
+            engine
+                .cache()
+                .borrow_mut()
+                .add_external_data_client(client_id);
+        }
+        BarlessShape::TimeRange => {
+            params["time_range_generator"] = json!("");
+            params["durations_seconds"] = json!([1]);
+        }
+        BarlessShape::Batch => instrument_ids.push(InstrumentId::from("GBP/USD.SIM")),
+        BarlessShape::JoinLeg => {
+            let join = RequestJoin::new(
+                vec![request_id],
+                Some(UnixNanos::from(1_000).to_datetime_utc()),
+                Some(UnixNanos::from(2_999).to_datetime_utc()),
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            );
+            fixture
+                .engine
+                .borrow_mut()
+                .execute_request(RequestCommand::Join(join))
+                .unwrap();
+        }
+        BarlessShape::NotBoolean | BarlessShape::QuotesRequest | BarlessShape::BarsRequest => {}
+    }
+    if let Some(value) = interleave {
+        params["interleave"] = value;
+    }
+    let (start, end) = (
+        Some(UnixNanos::from(1_000).to_datetime_utc()),
+        Some(UnixNanos::from(2_999).to_datetime_utc()),
+    );
+    let params = Some(serde_json::from_value(params).unwrap());
+    let request = match shape {
+        BarlessShape::QuotesRequest => RequestCommand::Quotes(RequestQuotes::new(
+            instrument_ids,
+            start,
+            end,
+            None,
+            Some(client_id),
+            request_id,
+            UnixNanos::default(),
+            params,
+        )),
+        BarlessShape::BarsRequest => RequestCommand::Bars(RequestBars::new(
+            fixture.bar_type,
+            start,
+            end,
+            None,
+            Some(client_id),
+            request_id,
+            UnixNanos::default(),
+            params,
+        )),
+        _ => RequestCommand::Trades(RequestTrades::new(
+            instrument_ids,
+            start,
+            end,
+            None,
+            Some(client_id),
+            request_id,
+            UnixNanos::default(),
+            params,
+        )),
+    };
+    let tap = TappedResponses::install();
+
+    let result = fixture.engine.borrow_mut().execute_request(request);
+
+    let engine = fixture.engine.borrow();
+    Executed {
+        result: result.map_err(|e| e.to_string()),
+        delivered: tap.take(request_id),
+        dispatched: fixture.recorder.borrow().len(),
+        pipelines: (
+            engine.request_pipeline_count(),
+            engine.time_range_pipeline_count(),
+        ),
+    }
+}
+
+#[rstest]
+#[case::empty_bar_types(BarlessShape::EmptyBarTypes, json!(true))]
+#[case::not_boolean(BarlessShape::NotBoolean, json!("true"))]
+#[case::quotes_request(BarlessShape::QuotesRequest, json!(true))]
+#[case::bars_request(BarlessShape::BarsRequest, json!(true))]
+#[case::external_client(BarlessShape::ExternalClient, json!(true))]
+#[case::time_range(BarlessShape::TimeRange, json!(true))]
+#[case::batch(BarlessShape::Batch, json!(true))]
+#[case::join_leg(BarlessShape::JoinLeg, json!(true))]
+fn test_interleave_request_without_bar_types_is_answered_as_without_the_parameter(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+    #[case] shape: BarlessShape,
+    #[case] interleave: Value,
+) {
+    let _ = stub_msgbus;
+    let request_id = UUID4::new();
+
+    let with = execute_barless(
+        audusd_sim.clone(),
+        client_id,
+        venue,
+        shape,
+        Some(interleave),
+        request_id,
+    );
+    let without = execute_barless(audusd_sim, client_id, venue, shape, None, request_id);
+
+    assert!(
+        with.result
+            .as_ref()
+            .err()
+            .is_none_or(|error| !error.starts_with(INTERLEAVE_REFUSED)),
+        "{with:?}"
+    );
+    assert_eq!(with, without);
+}
+
+/// Whether, between two trades of `delivered`, bars of two types come in another order than
+/// they have in `bar_types`.
+fn completes_two_types_out_of_order(delivered: &[OrderedDelivery], bar_types: &[BarType]) -> bool {
+    delivered
+        .split(|delivery| matches!(delivery, OrderedDelivery::Trade(..)))
+        .any(|run| {
+            let positions: Vec<usize> = run
+                .iter()
+                .filter_map(|delivery| match delivery {
+                    OrderedDelivery::Bar(bar_type, ..) => bar_types
+                        .iter()
+                        .position(|candidate| candidate.standard() == *bar_type),
+                    OrderedDelivery::Trade(..) => None,
+                })
+                .collect();
+            positions.windows(2).any(|pair| pair[0] > pair[1])
+        })
+}
+
+// Each pair is named out of live's order, and one trade of the order tape completes a bar of each:
+// t3 the two `RANGE` bars and the `RANGE` and `VOLUME` bars, t5 the two `RANGE_INCLUSIVE` bars,
+// and the 2-ms bar closes at 4 ms, just before t6 completes a `VOLUME` bar
+#[rstest]
+#[case::two_ranges(&["9-RANGE", "10-RANGE"])]
+#[case::two_ranges_inclusive(&["9-RANGE_INCLUSIVE", "10-RANGE_INCLUSIVE"])]
+#[case::volume_and_range(&["1500-VOLUME", "10-RANGE"])]
+#[case::volume_and_time(&["1500-VOLUME", "2-MILLISECOND"])]
+fn test_interleaved_bars_of_two_types_one_trade_completes_come_in_live_order_whatever_the_request_order(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+    #[case] specs: &[&str],
+) {
+    let _ = stub_msgbus;
+    let bar_types: Vec<BarType> = specs
+        .iter()
+        .map(|spec| BarType::from(format!("{}-{spec}-LAST-INTERNAL", audusd_sim.id).as_str()))
+        .collect();
+
+    let live = live_deliveries(audusd_sim.clone(), client_id, venue, &bar_types);
+
+    assert!(
+        completes_two_types_out_of_order(&live, &bar_types),
+        "one trade completes bars of both types, which live gives in the other order: {live:?}"
+    );
+    for answer in history_answers() {
+        let history =
+            interleaved_deliveries(audusd_sim.clone(), client_id, venue, &bar_types, answer);
+        assert_eq!(history, live, "{answer:?}");
+    }
+}
+
+/// What the requester of an interleaving request with its own replay (no `update_subscriptions`)
+/// is given, in order: each trade, and each bar with its volume, with the number of bars of
+/// every watched bar type the cache holds at its callback; then the request's end, with its
+/// failure reason.
+#[derive(Clone, Debug, PartialEq)]
+enum Replayed {
+    Trade(TradeId, Vec<usize>),
+    Bar(BarType, UnixNanos, Quantity, Vec<usize>),
+    End(Option<String>),
+}
+
+fn traded(trade_id: &str, cached: &[usize]) -> Replayed {
+    Replayed::Trade(TradeId::new(trade_id), cached.to_vec())
+}
+
+fn closed(bar_type: BarType, ts: u64, volume: u64, cached: &[usize]) -> Replayed {
+    Replayed::Bar(
+        bar_type.standard(),
+        UnixNanos::from(ts),
+        Quantity::from(volume),
+        cached.to_vec(),
+    )
+}
+
+/// The instant of a made-up civil time in New York, e.g. `2024-01-08T16:59:58`.
+fn new_york(civil: &str) -> u64 {
+    let zoned: jiff::Zoned = format!("{civil}[America/New_York]").parse().unwrap();
+    u64::try_from(zoned.timestamp().as_nanosecond()).unwrap()
+}
+
+/// The instant of a made-up UTC time, e.g. `2024-01-08T10:00:00Z`.
+fn utc_ns(value: &str) -> u64 {
+    u64::try_from(value.parse::<jiff::Timestamp>().unwrap().as_nanosecond()).unwrap()
+}
+
+fn bar_type_of(instrument_id: InstrumentId, spec: &str) -> BarType {
+    BarType::from(format!("{instrument_id}-{spec}-LAST-INTERNAL").as_str())
+}
+
+/// An interleaving trades request without `update_subscriptions`, as the engine clock reads
+/// `dispatched` when it is dispatched.
+#[derive(Clone, Copy, Default)]
+struct ReplaySpec {
+    dispatched: u64,
+    start: Option<u64>,
+    end: Option<u64>,
+    limit: Option<usize>,
+    time_zone: Option<&'static str>,
+}
+
+/// An engine configured by `config` with a mock client; its requester's deliveries.
+struct ReplayFixture {
+    engine: DataEngine,
+    instrument_id: InstrumentId,
+    client_id: ClientId,
+    request_id: UUID4,
+    delivered: Rc<RefCell<Vec<Replayed>>>,
+}
+
+impl ReplayFixture {
+    /// Dispatches the request of `spec` for `bar_types` and records what its requester is
+    /// given, watching the cache's bars of `bar_types`.
+    fn execute(
+        audusd_sim: CurrencyPair,
+        client_id: ClientId,
+        venue: Venue,
+        config: DataEngineConfig,
+        bar_types: &[BarType],
+        spec: ReplaySpec,
+    ) -> Self {
+        let instrument_id = audusd_sim.id;
+        let mut clock = VirtualClock::new();
+        let _ = clock.advance_time(UnixNanos::from(spec.dispatched), true);
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(clock));
+        let cache: Rc<RefCell<Cache>> = Rc::new(RefCell::new(Cache::default()));
+        cache
+            .borrow_mut()
+            .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
+            .unwrap();
+        let mut engine = DataEngine::new(clock, Rc::clone(&cache), Some(config));
+        let recorder: Rc<RefCell<Vec<DataCommand>>> = Rc::new(RefCell::new(Vec::new()));
+        register_mock_client(
+            Rc::new(RefCell::new(VirtualClock::new())),
+            Rc::clone(&cache),
+            client_id,
+            venue,
+            None,
+            &recorder,
+            &mut engine,
+        );
+
+        let mut params = json!({
+            "bar_types": bar_types.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            "interleave": true,
+        });
+        if let Some(time_zone) = spec.time_zone {
+            params["time_zone"] = json!(time_zone);
+        }
+        let params: Params = serde_json::from_value(params).unwrap();
+        let request_id = UUID4::new();
+
+        let delivered = Rc::new(RefCell::new(Vec::new()));
+        let recorded = Rc::clone(&delivered);
+        let watched = bar_types.to_vec();
+        let handler = TypedHandler::from(move |envelope: &DataResponseEnvelope| {
+            match envelope.response() {
+                Some(DataResponse::Trades(resp)) => {
+                    for trade in resp.data.iter() {
+                        let cached = cached_bars(&cache, &watched);
+                        recorded
+                            .borrow_mut()
+                            .push(Replayed::Trade(trade.trade_id, cached));
+                    }
+                }
+                Some(DataResponse::Bars(resp)) => {
+                    for bar in resp.data.iter() {
+                        let cached = cached_bars(&cache, &watched);
+                        recorded.borrow_mut().push(Replayed::Bar(
+                            bar.bar_type,
+                            bar.ts_event,
+                            bar.volume,
+                            cached,
+                        ));
+                    }
+                }
+                _ => {}
+            }
+
+            if envelope.completed() {
+                recorded
+                    .borrow_mut()
+                    .push(Replayed::End(envelope.failure_reason().map(str::to_owned)));
+            }
+        });
+        msgbus::register_response_handler(&request_id, handler);
+
+        let at = |ns: Option<u64>| ns.map(|ns| UnixNanos::from(ns).to_datetime_utc());
+        engine
+            .execute_request(RequestCommand::Trades(RequestTrades::new(
+                instrument_id,
+                at(spec.start),
+                at(spec.end),
+                spec.limit.map(|limit| NonZeroUsize::new(limit).unwrap()),
+                Some(client_id),
+                request_id,
+                UnixNanos::from(spec.dispatched),
+                Some(params),
+            )))
+            .unwrap();
+
+        Self {
+            engine,
+            instrument_id,
+            client_id,
+            request_id,
+            delivered,
+        }
+    }
+
+    /// Answers the request in one envelope with trades (`ts`, size, trade ID) at one price.
+    fn answer(&mut self, trades: &[(u64, u64, &str)], completed: bool, failure: Option<&str>) {
+        let trades: Vec<_> = trades
+            .iter()
+            .map(|(ts, size, trade_id)| {
+                make_trade(self.instrument_id, "1.00000", *size, trade_id, *ts)
+            })
+            .collect();
+        let envelope = DataResponseEnvelope::new(
+            DataResponse::Trades(TradesResponse::new(
+                self.request_id,
+                self.client_id,
+                self.instrument_id,
+                trades,
+                None,
+                None,
+                UnixNanos::default(),
+                None,
+            )),
+            completed,
+            None,
+        );
+        let envelope = match failure {
+            Some(reason) => envelope.with_failure(reason.to_owned()),
+            None => envelope,
+        };
+        self.engine.response_envelope(envelope);
+    }
+
+    fn delivered(&self) -> Vec<Replayed> {
+        self.delivered.borrow().clone()
+    }
+}
+
+fn without_flat_bars() -> DataEngineConfig {
+    DataEngineConfig {
+        time_bars_build_with_no_updates: false,
+        ..DataEngineConfig::default()
+    }
+}
+
+#[rstest]
+fn test_replayed_request_delivers_the_closes_after_its_last_trade_through_its_end(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let id = audusd_sim.id;
+    let (five, range) = (bar_type_of(id, "5-MINUTE"), bar_type_of(id, "10-RANGE"));
+    let spec = ReplaySpec {
+        dispatched: new_york("2024-01-08T20:00:00"),
+        start: Some(new_york("2024-01-08T16:50:00")),
+        end: Some(new_york("2024-01-08T18:00:00") + 1),
+        ..ReplaySpec::default()
+    };
+    let mut fixture = ReplayFixture::execute(
+        audusd_sim,
+        client_id,
+        venue,
+        with_new_york_session(without_flat_bars()),
+        &[five, range],
+        spec,
+    );
+
+    fixture.answer(
+        &[
+            (new_york("2024-01-08T16:52:00"), 1, "t1"),
+            (new_york("2024-01-08T16:57:00"), 2, "t2"),
+            (new_york("2024-01-08T16:59:58"), 3, "t3"),
+        ],
+        true,
+        None,
+    );
+
+    // The 17:00 bar closes and the 18:00 boundary completes the range bar after the last trade
+    assert_eq!(
+        fixture.delivered(),
+        vec![
+            traded("t1", &[0, 0]),
+            closed(five, new_york("2024-01-08T16:55:00"), 1, &[1, 0]),
+            traded("t2", &[1, 0]),
+            traded("t3", &[1, 0]),
+            closed(five, new_york("2024-01-08T17:00:00"), 5, &[2, 0]),
+            closed(range, new_york("2024-01-08T18:00:00"), 6, &[2, 1]),
+            Replayed::End(None),
+        ]
+    );
+}
+
+#[rstest]
+fn test_replayed_trade_at_a_close_is_in_the_closing_bar_and_at_the_boundary_completes_the_range_bar(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let id = audusd_sim.id;
+    let (five, range) = (bar_type_of(id, "5-MINUTE"), bar_type_of(id, "10-RANGE"));
+    let spec = ReplaySpec {
+        dispatched: new_york("2024-01-08T20:00:00"),
+        start: Some(new_york("2024-01-08T17:50:00")),
+        end: Some(new_york("2024-01-08T18:02:00")),
+        ..ReplaySpec::default()
+    };
+    let mut fixture = ReplayFixture::execute(
+        audusd_sim,
+        client_id,
+        venue,
+        with_new_york_session(without_flat_bars()),
+        &[five, range],
+        spec,
+    );
+
+    fixture.answer(
+        &[
+            (new_york("2024-01-08T17:52:00"), 1, "a"),
+            (new_york("2024-01-08T17:55:00"), 2, "b"),
+            (new_york("2024-01-08T18:00:00"), 4, "c"),
+            (new_york("2024-01-08T18:01:00"), 8, "d"),
+        ],
+        true,
+        None,
+    );
+
+    // b is in the bar closing at its instant, which comes after it; c's own update completes the
+    // range bar at the boundary, before c, and c is in the 5-minute bar closing at 18:00
+    assert_eq!(
+        fixture.delivered(),
+        vec![
+            traded("a", &[0, 0]),
+            traded("b", &[0, 0]),
+            closed(five, new_york("2024-01-08T17:55:00"), 3, &[1, 0]),
+            closed(range, new_york("2024-01-08T18:00:00"), 3, &[1, 1]),
+            traded("c", &[1, 1]),
+            closed(five, new_york("2024-01-08T18:00:00"), 4, &[2, 1]),
+            traded("d", &[2, 1]),
+            Replayed::End(None),
+        ]
+    );
+}
+
+#[rstest]
+fn test_replayed_time_bars_whose_closes_interleave_come_in_close_order_ties_by_timer_name(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let id = audusd_sim.id;
+    let (two, three) = (bar_type_of(id, "2-MINUTE"), bar_type_of(id, "3-MINUTE"));
+    let spec = ReplaySpec {
+        dispatched: utc_ns("2024-01-08T12:00:00Z"),
+        start: Some(utc_ns("2024-01-08T10:00:00Z")),
+        end: Some(utc_ns("2024-01-08T10:07:59Z")),
+        ..ReplaySpec::default()
+    };
+    let mut fixture = ReplayFixture::execute(
+        audusd_sim,
+        client_id,
+        venue,
+        DataEngineConfig::default(),
+        &[three, two],
+        spec,
+    );
+
+    fixture.answer(
+        &[
+            (utc_ns("2024-01-08T10:00:30Z"), 1, "t1"),
+            (utc_ns("2024-01-08T10:07:30Z"), 2, "t2"),
+        ],
+        true,
+        None,
+    );
+
+    // Named out of order: the bars come in close order, the 10:06 tie in timer name order
+    assert_eq!(
+        fixture.delivered(),
+        vec![
+            traded("t1", &[0, 0]),
+            closed(two, utc_ns("2024-01-08T10:02:00Z"), 1, &[0, 1]),
+            closed(three, utc_ns("2024-01-08T10:03:00Z"), 1, &[1, 1]),
+            closed(two, utc_ns("2024-01-08T10:04:00Z"), 0, &[1, 2]),
+            closed(two, utc_ns("2024-01-08T10:06:00Z"), 0, &[1, 3]),
+            closed(three, utc_ns("2024-01-08T10:06:00Z"), 0, &[2, 3]),
+            traded("t2", &[2, 3]),
+            Replayed::End(None),
+        ]
+    );
+}
+
+#[rstest]
+fn test_replayed_range_boundary_and_time_close_at_one_instant_come_range_then_time(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let id = audusd_sim.id;
+    let (five, range) = (bar_type_of(id, "5-MINUTE"), bar_type_of(id, "10-RANGE"));
+    let spec = ReplaySpec {
+        dispatched: new_york("2024-01-08T20:00:00"),
+        start: Some(new_york("2024-01-08T17:56:00")),
+        end: Some(new_york("2024-01-08T18:04:00")),
+        ..ReplaySpec::default()
+    };
+    let mut fixture = ReplayFixture::execute(
+        audusd_sim,
+        client_id,
+        venue,
+        with_new_york_session(without_flat_bars()),
+        &[five, range],
+        spec,
+    );
+
+    fixture.answer(
+        &[
+            (new_york("2024-01-08T17:58:00"), 1, "t1"),
+            (new_york("2024-01-08T18:03:00"), 2, "t2"),
+        ],
+        true,
+        None,
+    );
+
+    // No record at 18:00: the clock's order, `RANGE_BAR_` before `TIME_BAR_`
+    assert_eq!(
+        fixture.delivered(),
+        vec![
+            traded("t1", &[0, 0]),
+            closed(range, new_york("2024-01-08T18:00:00"), 1, &[0, 1]),
+            closed(five, new_york("2024-01-08T18:00:00"), 1, &[1, 1]),
+            traded("t2", &[1, 1]),
+            Replayed::End(None),
+        ]
+    );
+}
+
+#[rstest]
+fn test_replayed_right_open_time_bar_closes_before_a_trade_at_its_close_as_a_subscription_does(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let five = bar_type_of(audusd_sim.id, "5-MINUTE");
+    let config = DataEngineConfig {
+        time_bars_interval_type: BarIntervalType::RightOpen,
+        ..without_flat_bars()
+    };
+    let spec = ReplaySpec {
+        dispatched: utc_ns("2024-01-08T12:00:00Z"),
+        start: Some(utc_ns("2024-01-08T10:00:00Z")),
+        end: Some(utc_ns("2024-01-08T10:10:00Z")),
+        ..ReplaySpec::default()
+    };
+    let mut fixture = ReplayFixture::execute(audusd_sim, client_id, venue, config, &[five], spec);
+
+    fixture.answer(
+        &[
+            (utc_ns("2024-01-08T10:01:00Z"), 1, "a"),
+            (utc_ns("2024-01-08T10:05:00Z"), 2, "b"),
+            (utc_ns("2024-01-08T10:06:00Z"), 4, "c"),
+        ],
+        true,
+        None,
+    );
+
+    // b, stamped at the close of a's bar, ends that bar before it is added and opens the next,
+    // as a backtest runs it; each bar is stamped at its close
+    assert_eq!(
+        fixture.delivered(),
+        vec![
+            traded("a", &[0]),
+            closed(five, utc_ns("2024-01-08T10:05:00Z"), 1, &[1]),
+            traded("b", &[1]),
+            traded("c", &[1]),
+            closed(five, utc_ns("2024-01-08T10:10:00Z"), 6, &[2]),
+            Replayed::End(None),
+        ]
+    );
+}
+
+#[rstest]
+#[case::flat_bars(true)]
+#[case::no_flat_bars(false)]
+fn test_replayed_weekend_completes_the_range_bar_once_at_friday_18_00(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+    #[case] build_with_no_updates: bool,
+) {
+    let _ = stub_msgbus;
+    let id = audusd_sim.id;
+    let (hour, range) = (bar_type_of(id, "1-HOUR"), bar_type_of(id, "10-RANGE"));
+    let config = with_new_york_session(DataEngineConfig {
+        time_bars_build_with_no_updates: build_with_no_updates,
+        ..DataEngineConfig::default()
+    });
+    let spec = ReplaySpec {
+        dispatched: new_york("2024-01-15T09:00:00"),
+        start: Some(new_york("2024-01-12T16:00:00")),
+        end: Some(new_york("2024-01-14T18:00:00") + 1),
+        ..ReplaySpec::default()
+    };
+    let mut fixture =
+        ReplayFixture::execute(audusd_sim, client_id, venue, config, &[hour, range], spec);
+
+    fixture.answer(
+        &[
+            (new_york("2024-01-12T16:30:00"), 1, "t1"),
+            (new_york("2024-01-12T16:59:58"), 2, "t2"),
+        ],
+        true,
+        None,
+    );
+
+    let friday_18_00 = new_york("2024-01-12T18:00:00");
+    let mut expected = vec![
+        traded("t1", &[0, 0]),
+        traded("t2", &[0, 0]),
+        closed(hour, new_york("2024-01-12T17:00:00"), 3, &[1, 0]),
+        closed(range, friday_18_00, 3, &[1, 1]),
+    ];
+    if build_with_no_updates {
+        // Every hour from Friday 18:00 to Sunday 18:00, after the range bar at a tie
+        for (index, cached) in (0..=48).zip(2..) {
+            let ts = friday_18_00 + index * 3_600 * NANOSECONDS_IN_SECOND;
+            expected.push(closed(hour, ts, 0, &[cached, 1]));
+        }
+    }
+    expected.push(Replayed::End(None));
+    assert_eq!(fixture.delivered(), expected);
+}
+
+#[rstest]
+fn test_replayed_two_day_grid_starts_at_the_request_start_not_at_the_first_trade(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let two_days = bar_type_of(audusd_sim.id, "2-DAY");
+    let spec = ReplaySpec {
+        dispatched: utc_ns("2024-01-11T00:00:00Z"),
+        start: Some(utc_ns("2024-01-08T12:00:00Z")),
+        end: Some(utc_ns("2024-01-10T02:00:00Z")),
+        ..ReplaySpec::default()
+    };
+    let mut fixture = ReplayFixture::execute(
+        audusd_sim,
+        client_id,
+        venue,
+        DataEngineConfig::default(),
+        &[two_days],
+        spec,
+    );
+
+    fixture.answer(
+        &[
+            (utc_ns("2024-01-09T01:00:00Z"), 1, "t1"),
+            (utc_ns("2024-01-10T01:00:00Z"), 2, "t2"),
+        ],
+        true,
+        None,
+    );
+
+    // Anchored on Monday, the start: the bar closes Wednesday 00:00, not Thursday
+    assert_eq!(
+        fixture.delivered(),
+        vec![
+            traded("t1", &[0]),
+            closed(two_days, utc_ns("2024-01-10T00:00:00Z"), 1, &[1]),
+            traded("t2", &[1]),
+            Replayed::End(None),
+        ]
+    );
+}
+
+#[rstest]
+fn test_replayed_day_bars_follow_new_york_midnight_across_a_daylight_saving_change(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let day = bar_type_of(audusd_sim.id, "1-DAY");
+    let spec = ReplaySpec {
+        dispatched: new_york("2024-03-12T00:00:00"),
+        start: Some(new_york("2024-03-08T12:00:00")),
+        end: Some(new_york("2024-03-11T10:00:00")),
+        time_zone: Some("America/New_York"),
+        ..ReplaySpec::default()
+    };
+    let mut fixture = ReplayFixture::execute(
+        audusd_sim,
+        client_id,
+        venue,
+        DataEngineConfig::default(),
+        &[day],
+        spec,
+    );
+
+    fixture.answer(
+        &[
+            (new_york("2024-03-08T13:00:00"), 1, "t1"),
+            (new_york("2024-03-11T09:00:00"), 2, "t2"),
+        ],
+        true,
+        None,
+    );
+
+    // Daylight saving starts 2024-03-10 02:00: that day lasts 23 hours
+    assert_eq!(
+        fixture.delivered(),
+        vec![
+            traded("t1", &[0]),
+            closed(day, new_york("2024-03-09T00:00:00"), 1, &[1]),
+            closed(day, new_york("2024-03-10T00:00:00"), 0, &[2]),
+            closed(day, new_york("2024-03-11T00:00:00"), 0, &[3]),
+            traded("t2", &[3]),
+            Replayed::End(None),
+        ]
+    );
+    assert_eq!(
+        new_york("2024-03-11T00:00:00") - new_york("2024-03-10T00:00:00"),
+        23 * 3_600 * NANOSECONDS_IN_SECOND
+    );
+}
+
+/// Each watched bar type's bars in the cache, oldest first, as (close stamp, volume).
+type CachedBars = Vec<Vec<(u64, u64)>>;
+
+/// A request that builds bars without `interleave` or `update_subscriptions` (the plain path),
+/// dispatched as the engine clock reads `dispatched`: the bars of the watched bar types that
+/// reach the cache, and the failure reason of each terminal its requester is given.
+struct PlainFixture {
+    engine: DataEngine,
+    cache: Rc<RefCell<Cache>>,
+    recorder: Rc<RefCell<Vec<DataCommand>>>,
+    client_id: ClientId,
+    watched: Vec<BarType>,
+    ends: Rc<RefCell<Vec<Option<String>>>>,
+}
+
+impl PlainFixture {
+    fn new(
+        instruments: Vec<InstrumentAny>,
+        client_id: ClientId,
+        venue: Venue,
+        config: DataEngineConfig,
+        dispatched: u64,
+        watched: &[BarType],
+    ) -> Self {
+        let clock = data_engine_clock_at(dispatched);
+        let cache: Rc<RefCell<Cache>> = Rc::new(RefCell::new(Cache::default()));
+        for instrument in instruments {
+            cache.borrow_mut().add_instrument(instrument).unwrap();
+        }
+        let mut engine = DataEngine::new(clock, Rc::clone(&cache), Some(config));
+        let recorder: Rc<RefCell<Vec<DataCommand>>> = Rc::new(RefCell::new(Vec::new()));
+        register_mock_client(
+            Rc::new(RefCell::new(VirtualClock::new())),
+            Rc::clone(&cache),
+            client_id,
+            venue,
+            None,
+            &recorder,
+            &mut engine,
+        );
+
+        Self {
+            engine,
+            cache,
+            recorder,
+            client_id,
+            watched: watched.iter().map(BarType::standard).collect(),
+            ends: Rc::new(RefCell::new(Vec::new())),
+        }
+    }
+
+    /// Executes `request`, recording the failure reason of each terminal its requester is given.
+    fn execute(&mut self, request: RequestCommand) {
+        let ends = Rc::clone(&self.ends);
+        let handler = TypedHandler::from(move |envelope: &DataResponseEnvelope| {
+            if envelope.completed() {
+                ends.borrow_mut()
+                    .push(envelope.failure_reason().map(str::to_owned));
+            }
+        });
+        msgbus::register_response_handler(request.request_id(), handler);
+        self.engine.execute_request(request).unwrap();
+    }
+
+    /// Sends `response` in one envelope and returns the watched bars in the cache after it.
+    fn answer(
+        &mut self,
+        response: DataResponse,
+        completed: bool,
+        failure: Option<&str>,
+    ) -> CachedBars {
+        let envelope = DataResponseEnvelope::new(response, completed, None);
+        let envelope = match failure {
+            Some(reason) => envelope.with_failure(reason.to_owned()),
+            None => envelope,
+        };
+        self.engine.response_envelope(envelope);
+        self.cached()
+    }
+
+    fn cached(&self) -> CachedBars {
+        self.watched
+            .iter()
+            .map(|bar_type| {
+                let mut bars: Vec<_> = self
+                    .cache
+                    .borrow()
+                    .bars(bar_type)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|bar| (bar.ts_event.as_u64(), bar.volume.as_f64() as u64))
+                    .collect();
+                bars.reverse();
+                bars
+            })
+            .collect()
+    }
+
+    /// The trades requests the engine dispatched to the client, in order (a pipeline's
+    /// children).
+    fn trades_requests(&self) -> Vec<RequestTrades> {
+        self.recorder
+            .borrow()
+            .iter()
+            .filter_map(|command| match command {
+                DataCommand::Request(RequestCommand::Trades(request)) => Some(request.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn ends(&self) -> Vec<Option<String>> {
+        self.ends.borrow().clone()
+    }
+}
+
+fn plain_params(bar_types: &[BarType], extra: Value) -> Params {
+    let mut params = json!({
+        "bar_types": bar_types.iter().map(ToString::to_string).collect::<Vec<_>>(),
+    });
+    if let Value::Object(extra) = extra {
+        for (key, value) in extra {
+            params[key] = value;
+        }
+    }
+    serde_json::from_value(params).unwrap()
+}
+
+fn timestamp_of(ns: Option<u64>) -> Option<jiff::Timestamp> {
+    ns.map(|ns| UnixNanos::from(ns).to_datetime_utc())
+}
+
+/// A trades request for `instrument_id` with `params`, in the window `start`..`end`.
+fn plain_trades_request(
+    instrument_id: InstrumentId,
+    client_id: ClientId,
+    request_id: UUID4,
+    window: (Option<u64>, Option<u64>),
+    limit: Option<usize>,
+    params: Params,
+) -> RequestCommand {
+    RequestCommand::Trades(RequestTrades::new(
+        instrument_id,
+        timestamp_of(window.0),
+        timestamp_of(window.1),
+        limit.map(|limit| NonZeroUsize::new(limit).unwrap()),
+        Some(client_id),
+        request_id,
+        UnixNanos::default(),
+        Some(params),
+    ))
+}
+
+/// An answer of trades (`ts`, price, size) under `request_id`.
+fn trades_answer(
+    request_id: UUID4,
+    client_id: ClientId,
+    instrument_id: InstrumentId,
+    trades: &[(u64, &str, u64)],
+) -> DataResponse {
+    let trades: Vec<_> = trades
+        .iter()
+        .map(|(ts, price, size)| make_trade(instrument_id, price, *size, &format!("t{ts}"), *ts))
+        .collect();
+    DataResponse::Trades(TradesResponse::new(
+        request_id,
+        client_id,
+        instrument_id,
+        trades,
+        None,
+        None,
+        UnixNanos::default(),
+        None,
+    ))
+}
+
+/// The example: a plain trades request whose last trade is at 16:59:58 and whose end is just past
+/// the 18:00 range boundary. Each trade comes in a partial envelope of its own, so the cache is
+/// read after each record.
+#[rstest]
+fn test_plain_request_delivers_the_closes_after_its_last_trade_through_its_end(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let id = audusd_sim.id;
+    let (five, range) = (bar_type_of(id, "5-MINUTE"), bar_type_of(id, "10-RANGE"));
+    let mut fixture = PlainFixture::new(
+        vec![InstrumentAny::CurrencyPair(audusd_sim)],
+        client_id,
+        venue,
+        with_new_york_session(without_flat_bars()),
+        new_york("2024-01-08T20:00:00"),
+        &[five, range],
+    );
+    let request_id = UUID4::new();
+    fixture.execute(plain_trades_request(
+        id,
+        client_id,
+        request_id,
+        (
+            Some(new_york("2024-01-08T16:50:00")),
+            Some(new_york("2024-01-08T18:00:00") + 1),
+        ),
+        None,
+        plain_params(&[five, range], json!({})),
+    ));
+
+    let mut steps = Vec::new();
+    for (ts, size) in [
+        (new_york("2024-01-08T16:52:00"), 1),
+        (new_york("2024-01-08T16:57:00"), 2),
+        (new_york("2024-01-08T16:59:58"), 3),
+    ] {
+        let answer = trades_answer(request_id, client_id, id, &[(ts, "1.00000", size)]);
+        steps.push(fixture.answer(answer, false, None));
+    }
+    let answer = trades_answer(request_id, client_id, id, &[]);
+    steps.push(fixture.answer(answer, true, None));
+
+    // The 16:55 close fires before the 16:57 trade; after the last trade the end of the answer
+    // fires the 17:00 close and then the 18:00 boundary, whose range bar holds every trade
+    let five_minute = |civil: &str, volume| (new_york(civil), volume);
+    assert_eq!(
+        steps,
+        vec![
+            vec![vec![], vec![]],
+            vec![vec![five_minute("2024-01-08T16:55:00", 1)], vec![]],
+            vec![vec![five_minute("2024-01-08T16:55:00", 1)], vec![]],
+            vec![
+                vec![
+                    five_minute("2024-01-08T16:55:00", 1),
+                    five_minute("2024-01-08T17:00:00", 5),
+                ],
+                vec![five_minute("2024-01-08T18:00:00", 6)],
+            ],
+        ]
+    );
+    assert_eq!(fixture.ends(), vec![None]);
+}
+
+/// A 15-MINUTE bar built from the request's own 5-MINUTE bar, listed after or before it.
+#[rstest]
+#[case::source_first(false)]
+#[case::dependent_first(true)]
+fn test_plain_request_bar_built_from_its_own_bar_holds_the_source_bar_closing_with_it(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+    #[case] dependent_first: bool,
+) {
+    let _ = stub_msgbus;
+    let id = audusd_sim.id;
+    let five = bar_type_of(id, "5-MINUTE");
+    let fifteen = BarType::from(format!("{id}-15-MINUTE-LAST-INTERNAL@5-MINUTE-INTERNAL").as_str());
+    let listed = if dependent_first {
+        [fifteen, five]
+    } else {
+        [five, fifteen]
+    };
+    let mut fixture = PlainFixture::new(
+        vec![InstrumentAny::CurrencyPair(audusd_sim)],
+        client_id,
+        venue,
+        without_flat_bars(),
+        utc_ns("2024-01-08T12:00:00Z"),
+        &[five, fifteen],
+    );
+    let request_id = UUID4::new();
+    fixture.execute(plain_trades_request(
+        id,
+        client_id,
+        request_id,
+        (
+            Some(utc_ns("2024-01-08T10:00:00Z")),
+            Some(utc_ns("2024-01-08T10:20:00Z")),
+        ),
+        None,
+        plain_params(&listed, json!({})),
+    ));
+
+    let answer = trades_answer(
+        request_id,
+        client_id,
+        id,
+        &[
+            (utc_ns("2024-01-08T10:01:00Z"), "1.00000", 1),
+            (utc_ns("2024-01-08T10:06:00Z"), "1.00000", 2),
+            (utc_ns("2024-01-08T10:11:00Z"), "1.00000", 4),
+            (utc_ns("2024-01-08T10:16:00Z"), "1.00000", 8),
+        ],
+    );
+    let cached = fixture.answer(answer, true, None);
+
+    // At 10:15 the source closes first, so its bar (4) is in the 15-minute bar
+    assert_eq!(
+        cached,
+        vec![
+            vec![
+                (utc_ns("2024-01-08T10:05:00Z"), 1),
+                (utc_ns("2024-01-08T10:10:00Z"), 2),
+                (utc_ns("2024-01-08T10:15:00Z"), 4),
+                (utc_ns("2024-01-08T10:20:00Z"), 8),
+            ],
+            vec![(utc_ns("2024-01-08T10:15:00Z"), 7)],
+        ]
+    );
+}
+
+/// A time-range pipeline over 10:00 to 10:06 in two 3-minute children: the first ends inside
+/// the 5-minute interval that closes at 10:05.
+fn time_range_fixture(
+    audusd_sim: CurrencyPair,
+    client_id: ClientId,
+    venue: Venue,
+    bar_type: BarType,
+) -> (PlainFixture, UUID4) {
+    let id = audusd_sim.id;
+    let mut fixture = PlainFixture::new(
+        vec![InstrumentAny::CurrencyPair(audusd_sim)],
+        client_id,
+        venue,
+        without_flat_bars(),
+        utc_ns("2024-01-08T12:00:00Z"),
+        &[bar_type],
+    );
+    let request_id = UUID4::new();
+    fixture.execute(plain_trades_request(
+        id,
+        client_id,
+        request_id,
+        (
+            Some(utc_ns("2024-01-08T10:00:00Z")),
+            Some(utc_ns("2024-01-08T10:06:00Z")),
+        ),
+        None,
+        plain_params(
+            &[bar_type],
+            json!({ "time_range_generator": "", "durations_seconds": [180] }),
+        ),
+    ));
+    (fixture, request_id)
+}
+
+#[rstest]
+fn test_time_range_pipeline_runs_one_replay_across_its_children_and_ends_it_once(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let id = audusd_sim.id;
+    let five = bar_type_of(id, "5-MINUTE");
+    let (mut fixture, _) = time_range_fixture(audusd_sim, client_id, venue, five);
+
+    let first = fixture.trades_requests()[0].request_id;
+    let answer = trades_answer(
+        first,
+        client_id,
+        id,
+        &[
+            (utc_ns("2024-01-08T10:01:00Z"), "1.00000", 1),
+            (utc_ns("2024-01-08T10:02:00Z"), "1.00000", 2),
+        ],
+    );
+    let after_first = fixture.answer(answer, true, None);
+    let children = fixture.trades_requests();
+    let second = children[1].request_id;
+    let answer = trades_answer(
+        second,
+        client_id,
+        id,
+        &[(utc_ns("2024-01-08T10:04:00Z"), "1.00000", 4)],
+    );
+    let after_second = fixture.answer(answer, true, None);
+
+    // Nothing closes at the first child's end; the parent's end (10:06) fires the 10:05 close
+    // once, after the last child, and its bar holds both children's trades
+    assert_eq!(children.len(), 2);
+    assert_eq!(
+        (children[0].end, children[1].start),
+        (
+            timestamp_of(Some(utc_ns("2024-01-08T10:03:00Z"))),
+            timestamp_of(Some(utc_ns("2024-01-08T10:03:00Z") + 1)),
+        )
+    );
+    assert_eq!(after_first, vec![vec![]]);
+    assert_eq!(
+        after_second,
+        vec![vec![(utc_ns("2024-01-08T10:05:00Z"), 7)]]
+    );
+    assert_eq!(fixture.trades_requests().len(), 2);
+    assert_eq!(fixture.ends(), vec![None]);
+}
+
+/// A plain answer that completes with a failure reason fires no close after its last record.
+#[rstest]
+fn test_plain_request_failed_answer_fires_no_end_of_coverage(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let id = audusd_sim.id;
+    let five = bar_type_of(id, "5-MINUTE");
+    let mut fixture = PlainFixture::new(
+        vec![InstrumentAny::CurrencyPair(audusd_sim)],
+        client_id,
+        venue,
+        without_flat_bars(),
+        utc_ns("2024-01-08T12:00:00Z"),
+        &[five],
+    );
+    let request_id = UUID4::new();
+    fixture.execute(plain_trades_request(
+        id,
+        client_id,
+        request_id,
+        (
+            Some(utc_ns("2024-01-08T10:00:00Z")),
+            Some(utc_ns("2024-01-08T10:10:00Z")),
+        ),
+        None,
+        plain_params(&[five], json!({})),
+    ));
+
+    let answer = trades_answer(
+        request_id,
+        client_id,
+        id,
+        &[
+            (utc_ns("2024-01-08T10:01:00Z"), "1.00000", 1),
+            (utc_ns("2024-01-08T10:06:00Z"), "1.00000", 2),
+        ],
+    );
+    let cached = fixture.answer(answer, true, Some("the source stopped"));
+
+    assert_eq!(cached, vec![vec![(utc_ns("2024-01-08T10:05:00Z"), 1)]]);
+    assert_eq!(fixture.ends(), vec![Some("the source stopped".to_owned())]);
+}
+
+/// A continuous-future request across two segments (ESH24 to 10:03, then ESM24): one replay
+/// clock runs across them. A segment change only sets the aggregator's price adjustment, which
+/// applies to each record as it is fed, so the bar open at the change continues.
+#[rstest]
+fn test_continuous_future_request_runs_one_replay_across_its_segments(
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+) {
+    let _ = stub_msgbus;
+    let target = BarType::from("ES.GLBX-5-MINUTE-LAST-INTERNAL");
+    let mut fixture = PlainFixture::new(
+        Vec::new(),
+        client_id,
+        Venue::from("GLBX"),
+        DataEngineConfig::default(),
+        utc_ns("2024-01-08T11:00:00Z"),
+        &[target],
+    );
+    let esh = add_es_contract(&fixture.cache, "ESH24.GLBX", "ESH24");
+    let esm = add_es_contract(&fixture.cache, "ESM24.GLBX", "ESM24");
+    let params = params_from_json(json!({
+        "continuous_future_adjustment_mode": "BACKWARD_SPREAD",
+        "continuous_future_transitions": [{
+            "transition_time_ns": utc_ns("2024-01-08T10:03:00Z"),
+            "pre_instrument_id": esh.to_string(),
+            "post_instrument_id": esm.to_string(),
+            "pre_price": "100.00",
+            "post_price": "95.00"
+        }]
+    }));
+    fixture.execute(RequestCommand::Bars(RequestBars::new(
+        target,
+        timestamp_of(Some(utc_ns("2024-01-08T10:00:00Z"))),
+        timestamp_of(Some(utc_ns("2024-01-08T10:10:00Z"))),
+        None,
+        Some(client_id),
+        UUID4::new(),
+        UnixNanos::default(),
+        Some(params),
+    )));
+
+    let first = fixture.trades_requests()[0].clone();
+    let answer = trades_answer(
+        first.request_id,
+        fixture.client_id,
+        esh,
+        &[(utc_ns("2024-01-08T10:01:00Z"), "100.00", 1)],
+    );
+    let after_first = fixture.answer(answer, true, None);
+    let second = fixture.trades_requests()[1].clone();
+    let answer = trades_answer(
+        second.request_id,
+        fixture.client_id,
+        esm,
+        &[
+            (utc_ns("2024-01-08T10:04:00Z"), "96.00", 2),
+            (utc_ns("2024-01-08T10:06:00Z"), "97.00", 4),
+        ],
+    );
+    let after_second = fixture.answer(answer, true, None);
+
+    assert_eq!(
+        (first.instrument_ids, second.instrument_ids),
+        (vec![esh], vec![esm]),
+        "one child per segment"
+    );
+    assert_eq!(after_first, vec![vec![]]);
+    assert_eq!(
+        after_second,
+        vec![vec![
+            (utc_ns("2024-01-08T10:05:00Z"), 3),
+            (utc_ns("2024-01-08T10:10:00Z"), 4),
+        ]]
+    );
+    // The 10:05 bar, closed before the 10:06 trade
+    let bar = fixture.cache.borrow().bars(&target).unwrap()[1];
+    assert_eq!(
+        (bar.open, bar.high, bar.low, bar.close),
+        (
+            Price::from("95.00"),
+            Price::from("96.00"),
+            Price::from("95.00"),
+            Price::from("96.00"),
+        ),
+        "ESH24 adjusted by -5.00, ESM24 as is"
+    );
+    assert_eq!(fixture.ends(), vec![None]);
+}
+
+/// A plain request with a `limit` fires no close after its last trade.
+#[rstest]
+fn test_plain_request_with_a_limit_fires_no_end_of_coverage(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let id = audusd_sim.id;
+    let five = bar_type_of(id, "5-MINUTE");
+    let mut fixture = PlainFixture::new(
+        vec![InstrumentAny::CurrencyPair(audusd_sim)],
+        client_id,
+        venue,
+        without_flat_bars(),
+        utc_ns("2024-01-08T12:00:00Z"),
+        &[five],
+    );
+    let request_id = UUID4::new();
+    fixture.execute(plain_trades_request(
+        id,
+        client_id,
+        request_id,
+        (
+            Some(utc_ns("2024-01-08T10:00:00Z")),
+            Some(utc_ns("2024-01-08T10:10:00Z")),
+        ),
+        Some(100),
+        plain_params(&[five], json!({})),
+    ));
+
+    let answer = trades_answer(
+        request_id,
+        client_id,
+        id,
+        &[
+            (utc_ns("2024-01-08T10:01:00Z"), "1.00000", 1),
+            (utc_ns("2024-01-08T10:06:00Z"), "1.00000", 2),
+        ],
+    );
+    let cached = fixture.answer(answer, true, None);
+
+    assert_eq!(cached, vec![vec![(utc_ns("2024-01-08T10:05:00Z"), 1)]]);
+    assert_eq!(fixture.ends(), vec![None]);
+}
+
+/// A plain request with no `end`: its answer covers up to the engine clock's time when it was
+/// dispatched (10:07:30), and nothing after it fires.
+#[rstest]
+fn test_plain_request_without_an_end_fires_nothing_after_its_dispatch_time(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let id = audusd_sim.id;
+    let one = bar_type_of(id, "1-MINUTE");
+    let mut fixture = PlainFixture::new(
+        vec![InstrumentAny::CurrencyPair(audusd_sim)],
+        client_id,
+        venue,
+        DataEngineConfig::default(),
+        utc_ns("2024-01-08T10:07:30Z"),
+        &[one],
+    );
+    let request_id = UUID4::new();
+    fixture.execute(plain_trades_request(
+        id,
+        client_id,
+        request_id,
+        (Some(utc_ns("2024-01-08T10:00:00Z")), None),
+        None,
+        plain_params(&[one], json!({})),
+    ));
+
+    let answer = trades_answer(
+        request_id,
+        client_id,
+        id,
+        &[(utc_ns("2024-01-08T10:01:30Z"), "1.00000", 1)],
+    );
+    let cached = fixture.answer(answer, true, None);
+
+    // Flat bars after the trade, the last at 10:07
+    let flat = |civil: &str| (utc_ns(civil), 0);
+    assert_eq!(
+        cached,
+        vec![vec![
+            (utc_ns("2024-01-08T10:02:00Z"), 1),
+            flat("2024-01-08T10:03:00Z"),
+            flat("2024-01-08T10:04:00Z"),
+            flat("2024-01-08T10:05:00Z"),
+            flat("2024-01-08T10:06:00Z"),
+            flat("2024-01-08T10:07:00Z"),
+        ]]
+    );
+}
+
+/// What the requester of an interleaving `quotes` request with its own replay is given, part by
+/// part: a quotes part (its quotes' `ts_init`), a trades part (its trade IDs) or a bars part
+/// (its bar, with its volume), each with what the cache holds at its callback (the bars of
+/// every watched bar type, then the instrument's quotes); then the request's end, with its
+/// failure reason.
+#[cfg(feature = "streaming")]
+#[derive(Clone, Debug, PartialEq)]
+enum Merged {
+    Quotes(Vec<UnixNanos>, Vec<usize>),
+    Trades(Vec<TradeId>, Vec<usize>),
+    Bar(BarType, UnixNanos, Quantity, Vec<usize>),
+    End(Option<String>),
+}
+
+#[cfg(feature = "streaming")]
+fn merged_quotes(ts: &[u64], cached: &[usize]) -> Merged {
+    Merged::Quotes(at_ns(ts), cached.to_vec())
+}
+
+#[cfg(feature = "streaming")]
+fn merged_trades(ids: &[&str], cached: &[usize]) -> Merged {
+    Merged::Trades(trade_ids(ids), cached.to_vec())
+}
+
+#[cfg(feature = "streaming")]
+fn merged_bar(bar_type: BarType, ts: u64, volume: u64, cached: &[usize]) -> Merged {
+    Merged::Bar(
+        bar_type.standard(),
+        UnixNanos::from(ts),
+        Quantity::from(volume),
+        cached.to_vec(),
+    )
+}
+
+/// One catalog run over `window` holding quotes at `quotes` (one bid and ask) and `trades`.
+#[cfg(feature = "streaming")]
+fn merged_run<'a>(
+    window: (u64, u64),
+    quotes: &'a [(u64, &'a str, &'a str)],
+    trades: &'a [(u64, &'a str)],
+) -> QuotedRun<'a> {
+    QuotedRun {
+        interval: window,
+        quotes,
+        trades,
+    }
+}
+
+/// Executes an interleaving `quotes` trades request for `bar_types` over `window` (no
+/// `update_subscriptions`), answered by a made-up catalog of `runs`, and returns what its
+/// requester was given.
+#[cfg(feature = "streaming")]
+fn run_merged(
+    fixture: &JoinFixture,
+    label: &str,
+    bar_types: &[BarType],
+    window: (u64, u64),
+    runs: &[QuotedRun],
+) -> Vec<Merged> {
+    let _catalog_dir = register_quoted_catalog(fixture, label, runs);
+    let params = json!({
+        "bar_types": bar_types.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "update_subscriptions": false,
+        "interleave": true,
+        "quotes": true,
+    });
+    let request = windowed_trades_request(fixture, window, params);
+    let delivered = tap_merged(fixture, *request.request_id(), bar_types);
+
+    fixture
+        .engine
+        .borrow_mut()
+        .execute_request(request)
+        .unwrap();
+    assert_eq!(fixture.engine.borrow().request_pipeline_count(), 0);
+    delivered.take()
+}
+
+/// Records, as [`Merged`], every part the requester of `request_id` is sent.
+#[cfg(feature = "streaming")]
+fn tap_merged(
+    fixture: &JoinFixture,
+    request_id: UUID4,
+    bar_types: &[BarType],
+) -> Rc<RefCell<Vec<Merged>>> {
+    let cache = Rc::clone(fixture.engine.borrow().cache());
+    let instrument_id = fixture.instrument_id;
+    let watched = bar_types.to_vec();
+    let delivered = Rc::new(RefCell::new(Vec::new()));
+    let recorded = Rc::clone(&delivered);
+    let handler = TypedHandler::from(move |envelope: &DataResponseEnvelope| {
+        let mut cached = cached_bars(&cache, &watched);
+        cached.push(cache.borrow().quote_count(&instrument_id));
+
+        match envelope.response() {
+            Some(DataResponse::Quotes(resp)) => recorded.borrow_mut().push(Merged::Quotes(
+                resp.data.iter().map(|quote| quote.ts_init).collect(),
+                cached,
+            )),
+            Some(DataResponse::Trades(resp)) => recorded.borrow_mut().push(Merged::Trades(
+                resp.data.iter().map(|trade| trade.trade_id).collect(),
+                cached,
+            )),
+            Some(DataResponse::Bars(resp)) => {
+                for bar in resp.data.iter() {
+                    recorded.borrow_mut().push(Merged::Bar(
+                        bar.bar_type,
+                        bar.ts_event,
+                        bar.volume,
+                        cached.clone(),
+                    ));
+                }
+            }
+            _ => {}
+        }
+
+        if envelope.completed() {
+            recorded
+                .borrow_mut()
+                .push(Merged::End(envelope.failure_reason().map(str::to_owned)));
+        }
+    });
+    msgbus::register_response_handler(&request_id, handler);
+    delivered
+}
+
+/// A quote at one bid and ask, stamped `ts`.
+#[cfg(feature = "streaming")]
+const fn quote_at(ts: u64) -> (u64, &'static str, &'static str) {
+    (ts, "1.0000", "1.0002")
+}
+
+#[cfg(feature = "streaming")]
+#[rstest]
+fn test_merged_answer_sends_a_bar_before_the_first_quote_after_its_close(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let fixture = join_fixture(audusd_sim, client_id, venue, NY_2026_11_12_2000);
+    let minute = bar_type_of(fixture.instrument_id, "1-MINUTE");
+    let t = |time: &str| utc_ns(&format!("2024-01-08T{time}Z"));
+    let window = (t("09:59:00"), t("10:01:00"));
+
+    let delivered = run_merged(
+        &fixture,
+        "merged-bar-before-quote",
+        &[minute],
+        window,
+        &[merged_run(
+            window,
+            &[
+                quote_at(t("09:59:10")),
+                quote_at(t("10:00:01")),
+                quote_at(t("10:00:03")),
+            ],
+            &[(t("09:59:30"), "t1"), (t("10:00:06"), "t2")],
+        )],
+    );
+
+    // A continuous run delivers the 10:00 bar, then the 10:00:01 quote, then t2; the quote run
+    // has no close between its quotes, so it stays one part; each quote enters the cache with
+    // its part
+    assert_eq!(
+        delivered,
+        vec![
+            merged_quotes(&[t("09:59:10")], &[0, 1]),
+            merged_trades(&["t1"], &[0, 1]),
+            merged_bar(minute, t("10:00:00"), 1, &[1, 1]),
+            merged_quotes(&[t("10:00:01"), t("10:00:03")], &[1, 3]),
+            merged_trades(&["t2"], &[1, 3]),
+            merged_bar(minute, t("10:01:00"), 1, &[2, 3]),
+            merged_trades(&[], &[2, 3]),
+            Merged::End(None),
+        ]
+    );
+}
+
+#[cfg(feature = "streaming")]
+#[rstest]
+fn test_merged_answer_quote_at_a_close_comes_before_the_closing_bar(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let fixture = join_fixture(audusd_sim, client_id, venue, NY_2026_11_12_2000);
+    let minute = bar_type_of(fixture.instrument_id, "1-MINUTE");
+    let t = |time: &str| utc_ns(&format!("2024-01-08T{time}Z"));
+    let window = (t("09:59:00"), t("10:00:30"));
+
+    let delivered = run_merged(
+        &fixture,
+        "merged-quote-at-a-close",
+        &[minute],
+        window,
+        &[merged_run(
+            window,
+            &[quote_at(t("10:00:00")), quote_at(t("10:00:02"))],
+            &[(t("09:59:30"), "t1"), (t("10:00:06"), "t2")],
+        )],
+    );
+
+    // The close at the quote's own stamp stays armed: the quote, then the bar, before the next
+    // later record (the 10:00:02 quote), so the run of quotes is split there
+    assert_eq!(
+        delivered,
+        vec![
+            merged_trades(&["t1"], &[0, 0]),
+            merged_quotes(&[t("10:00:00")], &[0, 1]),
+            merged_bar(minute, t("10:00:00"), 1, &[1, 1]),
+            merged_quotes(&[t("10:00:02")], &[1, 2]),
+            merged_trades(&["t2"], &[1, 2]),
+            Merged::End(None),
+        ]
+    );
+}
+
+#[cfg(feature = "streaming")]
+#[rstest]
+fn test_merged_answer_quote_at_the_range_boundary_comes_before_the_range_then_the_time_bar(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let fixture = join_fixture_with_config(
+        audusd_sim,
+        client_id,
+        venue,
+        NY_2026_11_12_2000,
+        Some(with_new_york_session(DataEngineConfig::default())),
+    );
+    let id = fixture.instrument_id;
+    let (five, range) = (bar_type_of(id, "5-MINUTE"), bar_type_of(id, "10-RANGE"));
+    let t = |time: &str| new_york(&format!("2024-01-08T{time}"));
+    let window = (t("17:50:00"), t("18:02:00"));
+
+    let delivered = run_merged(
+        &fixture,
+        "merged-quote-at-the-boundary",
+        &[five, range],
+        window,
+        &[merged_run(
+            window,
+            &[quote_at(t("18:00:00")), quote_at(t("18:01:00"))],
+            &[
+                (t("17:52:00"), "a"),
+                (t("17:56:00"), "b"),
+                (t("18:01:30"), "c"),
+            ],
+        )],
+    );
+
+    // No trade at 18:00: the quote stamped there, then the range bar its boundary completes, then
+    // the 5-minute bar closing at the same instant (timer name order), then the next quote
+    assert_eq!(
+        delivered,
+        vec![
+            merged_trades(&["a"], &[0, 0, 0]),
+            merged_bar(five, t("17:55:00"), 1, &[1, 0, 0]),
+            merged_trades(&["b"], &[1, 0, 0]),
+            merged_quotes(&[t("18:00:00")], &[1, 0, 1]),
+            merged_bar(range, t("18:00:00"), 2, &[1, 1, 1]),
+            merged_bar(five, t("18:00:00"), 1, &[2, 1, 1]),
+            merged_quotes(&[t("18:01:00")], &[2, 1, 2]),
+            merged_trades(&["c"], &[2, 1, 2]),
+            Merged::End(None),
+        ]
+    );
+}
+
+#[cfg(feature = "streaming")]
+#[rstest]
+fn test_merged_answer_splits_a_run_of_quotes_at_each_close_of_two_time_bar_types(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let fixture = join_fixture(audusd_sim, client_id, venue, NY_2026_11_12_2000);
+    let id = fixture.instrument_id;
+    let (two, three) = (bar_type_of(id, "2-MINUTE"), bar_type_of(id, "3-MINUTE"));
+    let t = |time: &str| utc_ns(&format!("2024-01-08T{time}Z"));
+    let window = (t("10:00:00"), t("10:07:30"));
+
+    let delivered = run_merged(
+        &fixture,
+        "merged-run-across-closes",
+        &[three, two],
+        window,
+        &[merged_run(
+            window,
+            &[
+                quote_at(t("10:01:30")),
+                quote_at(t("10:02:30")),
+                quote_at(t("10:03:30")),
+                quote_at(t("10:04:30")),
+                quote_at(t("10:06:30")),
+            ],
+            &[(t("10:00:30"), "t1"), (t("10:07:00"), "t2")],
+        )],
+    );
+
+    // One run of quotes, split at each close where it falls: 2-MINUTE 10:02, 3-MINUTE 10:03,
+    // 2-MINUTE 10:04 (flat), and at 10:06 both, 2-MINUTE first (timer name order)
+    assert_eq!(
+        delivered,
+        vec![
+            merged_trades(&["t1"], &[0, 0, 0]),
+            merged_quotes(&[t("10:01:30")], &[0, 0, 1]),
+            merged_bar(two, t("10:02:00"), 1, &[0, 1, 1]),
+            merged_quotes(&[t("10:02:30")], &[0, 1, 2]),
+            merged_bar(three, t("10:03:00"), 1, &[1, 1, 2]),
+            merged_quotes(&[t("10:03:30")], &[1, 1, 3]),
+            merged_bar(two, t("10:04:00"), 0, &[1, 2, 3]),
+            merged_quotes(&[t("10:04:30")], &[1, 2, 4]),
+            merged_bar(two, t("10:06:00"), 0, &[1, 3, 4]),
+            merged_bar(three, t("10:06:00"), 0, &[2, 3, 4]),
+            merged_quotes(&[t("10:06:30")], &[2, 3, 5]),
+            merged_trades(&["t2"], &[2, 3, 5]),
+            Merged::End(None),
+        ]
+    );
+}
+
+#[cfg(feature = "streaming")]
+#[rstest]
+fn test_merged_answer_quotes_before_the_first_trade_start_no_bar_and_keep_the_start_grid(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let fixture = join_fixture(audusd_sim, client_id, venue, NY_2026_11_12_2000);
+    let id = fixture.instrument_id;
+    let (day, two_day) = (bar_type_of(id, "1-DAY"), bar_type_of(id, "2-DAY"));
+    let t = |civil: &str| utc_ns(&format!("2024-01-{civil}Z"));
+    let window = (t("08T00:00:00"), t("10T12:00:00"));
+
+    let delivered = run_merged(
+        &fixture,
+        "merged-quotes-before-the-first-trade",
+        &[day, two_day],
+        window,
+        &[merged_run(
+            window,
+            &[
+                quote_at(t("08T10:00:00")),
+                quote_at(t("09T10:00:00")),
+                quote_at(t("10T00:00:01")),
+            ],
+            &[(t("09T12:00:00"), "t1"), (t("10T01:00:00"), "t2")],
+        )],
+    );
+
+    // Monday's quotes and Tuesday's first quote cross the 1-DAY close of Tuesday 00:00 before
+    // any trade: no bar. The 2-DAY grid starts at the request's start (Monday), so both bars
+    // close Wednesday 00:00, before Wednesday's quote, 1-DAY first (timer name order)
+    assert_eq!(
+        delivered,
+        vec![
+            merged_quotes(&[t("08T10:00:00"), t("09T10:00:00")], &[0, 0, 2]),
+            merged_trades(&["t1"], &[0, 0, 2]),
+            merged_bar(day, t("10T00:00:00"), 1, &[1, 0, 2]),
+            merged_bar(two_day, t("10T00:00:00"), 1, &[1, 1, 2]),
+            merged_quotes(&[t("10T00:00:01")], &[1, 1, 3]),
+            merged_trades(&["t2"], &[1, 1, 3]),
+            Merged::End(None),
+        ]
+    );
+}
+
+#[cfg(feature = "streaming")]
+#[rstest]
+fn test_merged_answer_quotes_after_the_last_trade_take_their_bars_and_the_end_fires_the_rest(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let fixture = join_fixture(audusd_sim, client_id, venue, NY_2026_11_12_2000);
+    let minute = bar_type_of(fixture.instrument_id, "1-MINUTE");
+    let t = |time: &str| utc_ns(&format!("2024-01-08T{time}Z"));
+    let window = (t("10:00:00"), t("10:04:00"));
+
+    let delivered = run_merged(
+        &fixture,
+        "merged-quotes-after-the-last-trade",
+        &[minute],
+        window,
+        &[merged_run(
+            window,
+            &[quote_at(t("10:01:30")), quote_at(t("10:02:30"))],
+            &[(t("10:00:30"), "t1")],
+        )],
+    );
+
+    // Each quote after t1 comes after the bars due before it; the end (10:04) fires the 10:03
+    // and 10:04 closes after the last quote, before the empty last trades part
+    assert_eq!(
+        delivered,
+        vec![
+            merged_trades(&["t1"], &[0, 0]),
+            merged_bar(minute, t("10:01:00"), 1, &[1, 0]),
+            merged_quotes(&[t("10:01:30")], &[1, 1]),
+            merged_bar(minute, t("10:02:00"), 0, &[2, 1]),
+            merged_quotes(&[t("10:02:30")], &[2, 2]),
+            merged_bar(minute, t("10:03:00"), 0, &[3, 2]),
+            merged_bar(minute, t("10:04:00"), 0, &[4, 2]),
+            merged_trades(&[], &[4, 2]),
+            Merged::End(None),
+        ]
+    );
+}
+
+#[cfg(feature = "streaming")]
+#[rstest]
+fn test_merged_answer_that_fails_fires_no_end_of_coverage_and_ends_once(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let fixture = join_fixture(audusd_sim, client_id, venue, NY_2026_11_12_2000);
+    let minute = bar_type_of(fixture.instrument_id, "1-MINUTE");
+    let t = |time: &str| utc_ns(&format!("2024-01-08T{time}Z"));
+    let window = (t("10:00:00"), t("10:04:00"));
+
+    // The trades cover the window; the quotes miss 10:02:00 to 10:02:59; no client resolves
+    let _catalog_dir = register_quoted_catalog(
+        &fixture,
+        "merged-failed",
+        &[
+            merged_run(window, &[], &[(t("10:00:30"), "t1"), (t("10:03:30"), "t2")]),
+            merged_run(
+                (t("10:00:00"), t("10:02:00") - 1),
+                &[quote_at(t("10:01:30"))],
+                &[],
+            ),
+            merged_run(
+                (t("10:03:00"), t("10:04:00")),
+                &[quote_at(t("10:03:10"))],
+                &[],
+            ),
+        ],
+    );
+    let params = json!({
+        "bar_types": [minute.to_string()],
+        "update_subscriptions": false,
+        "interleave": true,
+        "quotes": true,
+    });
+    let request = without_a_client(windowed_trades_request(&fixture, window, params));
+    let delivered = tap_merged(&fixture, *request.request_id(), &[minute]);
+    fixture
+        .engine
+        .borrow_mut()
+        .execute_request(request)
+        .unwrap();
+
+    // The records the catalog holds, the closes before the last of them, no bar of the end
+    // (10:04), and one terminal naming the gap
+    let reason = uncovered_part(t("10:02:00"), t("10:03:00") - 1, "quotes");
+    assert_eq!(
+        delivered.take(),
+        vec![
+            merged_trades(&["t1"], &[0, 0]),
+            merged_bar(minute, t("10:01:00"), 1, &[1, 0]),
+            merged_quotes(&[t("10:01:30")], &[1, 1]),
+            merged_bar(minute, t("10:02:00"), 0, &[2, 1]),
+            merged_bar(minute, t("10:03:00"), 0, &[3, 1]),
+            merged_quotes(&[t("10:03:10")], &[3, 2]),
+            merged_trades(&["t2"], &[3, 2]),
+            Merged::End(Some(reason)),
+        ]
+    );
+    assert_eq!(fixture.engine.borrow().request_pipeline_count(), 0);
+}
+
+/// The stamps of a run of 25,000 rows of one type, one a millisecond from 10:00:45.0015 on
+/// 2024-01-08: the 1-MINUTE close of 10:01 falls between the 14,999th and the 15,000th.
+#[cfg(feature = "streaming")]
+fn long_run_stamps() -> Vec<u64> {
+    let first = utc_ns("2024-01-08T10:00:45.0015Z");
+    (0..25_000).map(|row| first + row * 1_000_000).collect()
+}
+
+#[cfg(feature = "streaming")]
+#[rstest]
+fn test_merged_answer_sends_a_run_of_trades_over_ten_thousand_as_parts_of_at_most_ten_thousand(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let fixture = join_fixture(audusd_sim, client_id, venue, NY_2026_11_12_2000);
+    let minute = bar_type_of(fixture.instrument_id, "1-MINUTE");
+    let t = |time: &str| utc_ns(&format!("2024-01-08T{time}Z"));
+    let window = (t("10:00:00"), t("10:02:00"));
+    let stamps = long_run_stamps();
+    let ids: Vec<_> = (1..=stamps.len()).map(|row| format!("t{row}")).collect();
+    let ids: Vec<_> = ids.iter().map(String::as_str).collect();
+    let trades: Vec<_> = stamps.iter().copied().zip(ids.iter().copied()).collect();
+
+    let delivered = run_merged(
+        &fixture,
+        "merged-long-trades",
+        &[minute],
+        window,
+        &[merged_run(window, &[quote_at(t("10:00:10"))], &trades)],
+    );
+
+    // After the quote the session is one run of 25,000 trades: cut at 10,000 rows, and split
+    // at the 10:01 close as any run is; the last part completes the answer after the end's bar
+    let trades_part = |rows: &[&str], bars| Merged::Trades(trade_ids(rows), vec![bars, 1]);
+    assert_eq!(
+        delivered,
+        vec![
+            merged_quotes(&[t("10:00:10")], &[0, 1]),
+            trades_part(&ids[..10_000], 0),
+            trades_part(&ids[10_000..14_999], 0),
+            merged_bar(minute, t("10:01:00"), 14_999, &[1, 1]),
+            trades_part(&ids[14_999..20_000], 1),
+            trades_part(&ids[20_000..], 1),
+            merged_bar(minute, t("10:02:00"), 10_001, &[2, 1]),
+            merged_trades(&[], &[2, 1]),
+            Merged::End(None),
+        ]
+    );
+}
+
+/// 2024-01-08 (UTC): `time` that day, to the nanosecond.
+#[cfg(feature = "streaming")]
+fn edge_ns(time: &str) -> u64 {
+    utc_ns(&format!("2024-01-08T{time}Z"))
+}
+
+/// The edge example's window, 09:59 to 10:01: its catalog holds trades t1 at 09:59:30 and t2 at
+/// 10:00:06 and quotes at 09:59:00.010, 10:00:01 and 10:00:59.990.
+#[cfg(feature = "streaming")]
+fn edge_window() -> (u64, u64) {
+    (edge_ns("09:59:00"), edge_ns("10:01:00"))
+}
+
+/// Registers the edge example's catalog: one trade file over `trade_file`, and the quote files
+/// over `quote_files`, each holding the example's quotes it covers.
+#[cfg(feature = "streaming")]
+fn register_edge_catalog(
+    fixture: &JoinFixture,
+    label: &str,
+    trade_file: (u64, u64),
+    quote_files: &[(u64, u64)],
+) -> CatalogTempDir {
+    let trades = [(edge_ns("09:59:30"), "t1"), (edge_ns("10:00:06"), "t2")];
+    let quotes = [
+        quote_at(edge_ns("09:59:00.010")),
+        quote_at(edge_ns("10:00:01")),
+        quote_at(edge_ns("10:00:59.990")),
+    ];
+    let held: Vec<Vec<_>> = quote_files
+        .iter()
+        .map(|&(first, last)| {
+            quotes
+                .iter()
+                .copied()
+                .filter(|(ts, _, _)| (first..=last).contains(ts))
+                .collect()
+        })
+        .collect();
+    let mut runs = vec![merged_run(trade_file, &[], &trades)];
+    runs.extend(
+        quote_files
+            .iter()
+            .zip(&held)
+            .map(|(&file, quotes)| merged_run(file, quotes, &[])),
+    );
+    register_quoted_catalog(fixture, label, &runs)
+}
+
+/// An interleaving `quotes` trades request for 1-MINUTE bars over the edge example's window.
+#[cfg(feature = "streaming")]
+fn edge_request(fixture: &JoinFixture, minute: BarType) -> RequestCommand {
+    let params = json!({
+        "bar_types": [minute.to_string()],
+        "update_subscriptions": false,
+        "interleave": true,
+        "quotes": true,
+    });
+    windowed_trades_request(fixture, edge_window(), params)
+}
+
+/// What the edge example's requester is given when every record of its window is the catalog's
+/// and nothing fails: the bar of 10:00 before the 10:00:01 quote, the end firing 10:01.
+#[cfg(feature = "streaming")]
+fn edge_answer(minute: BarType) -> Vec<Merged> {
+    let t = edge_ns;
+    vec![
+        merged_quotes(&[t("09:59:00.010")], &[0, 1]),
+        merged_trades(&["t1"], &[0, 1]),
+        merged_bar(minute, t("10:00:00"), 1, &[1, 1]),
+        merged_quotes(&[t("10:00:01")], &[1, 2]),
+        merged_trades(&["t2"], &[1, 2]),
+        merged_quotes(&[t("10:00:59.990")], &[1, 3]),
+        merged_bar(minute, t("10:01:00"), 1, &[2, 3]),
+        merged_trades(&[], &[2, 3]),
+        Merged::End(None),
+    ]
+}
+
+/// The legs a client received, in order: each one's kind, window and request ID.
+#[cfg(feature = "streaming")]
+fn client_legs(fixture: &JoinFixture) -> Vec<(&'static str, u64, u64, UUID4)> {
+    let at = |ts: Option<jiff::Timestamp>| {
+        u64::try_from(ts.expect("a bounded leg").as_nanosecond()).unwrap()
+    };
+    fixture
+        .recorder
+        .borrow()
+        .iter()
+        .map(|command| match command {
+            DataCommand::Request(RequestCommand::Trades(cmd)) => {
+                ("trades", at(cmd.start), at(cmd.end), cmd.request_id)
+            }
+            DataCommand::Request(RequestCommand::Quotes(cmd)) => {
+                ("quotes", at(cmd.start), at(cmd.end), cmd.request_id)
+            }
+            command => panic!("a trades or quotes leg: {command:?}"),
+        })
+        .collect()
+}
+
+/// The kinds and windows of `legs`.
+#[cfg(feature = "streaming")]
+fn leg_windows(legs: &[(&'static str, u64, u64, UUID4)]) -> Vec<(&'static str, u64, u64)> {
+    legs.iter()
+        .map(|&(kind, start, end, _)| (kind, start, end))
+        .collect()
+}
+
+/// Answers the client leg `request_id` in one completed envelope: `quotes` (stamps) on a quotes
+/// leg, `trades` (stamp, trade ID) on a trades leg.
+#[cfg(feature = "streaming")]
+fn answer_leg(
+    fixture: &JoinFixture,
+    (kind, _, _, request_id): (&'static str, u64, u64, UUID4),
+    quotes: &[u64],
+    trades: &[(u64, &str)],
+) {
+    let instrument_id = fixture.instrument_id;
+    let ts_init = UnixNanos::from(NY_2026_11_12_2000);
+    let response = if kind == "quotes" {
+        let quotes: Vec<_> = quotes
+            .iter()
+            .map(|&ts| {
+                let (ts, bid, ask) = quote_at(ts);
+                make_quote(instrument_id, bid, ask, ts)
+            })
+            .collect();
+        DataResponse::Quotes(QuotesResponse::new(
+            request_id,
+            fixture.client_id,
+            instrument_id,
+            quotes,
+            None,
+            None,
+            ts_init,
+            None,
+        ))
+    } else {
+        let trades: Vec<_> = trades
+            .iter()
+            .map(|&(ts, id)| unsided_trade(instrument_id, ts, "1.0002", id))
+            .collect();
+        DataResponse::Trades(TradesResponse::new(
+            request_id,
+            fixture.client_id,
+            instrument_id,
+            trades,
+            None,
+            None,
+            ts_init,
+            None,
+        ))
+    };
+    fixture
+        .engine
+        .borrow_mut()
+        .response_envelope(DataResponseEnvelope::new(response, true, None));
+}
+
+/// A merged request whose trade file starts 31 ms after its window's start and ends 13 ms before
+/// its end, and whose quote file starts 5 ms after and ends 2 ms before: at each edge its client
+/// is asked each feed over that feed's own gap; the answers, empty or not, are merged at their place, and once all
+/// four have answered the end fires the 10:01 close.
+#[cfg(feature = "streaming")]
+#[rstest]
+fn test_merged_request_asks_its_client_both_feeds_over_each_part_its_files_miss(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+    #[values(false, true)] client_rows: bool,
+) {
+    let _ = stub_msgbus;
+    let fixture = join_fixture(audusd_sim, client_id, venue, NY_2026_11_12_2000);
+    let minute = bar_type_of(fixture.instrument_id, "1-MINUTE");
+    let t = edge_ns;
+    let _catalog_dir = register_edge_catalog(
+        &fixture,
+        "merged-edges",
+        (t("09:59:00.031"), t("10:00:59.987")),
+        &[(t("09:59:00.005"), t("10:00:59.998"))],
+    );
+    let request = edge_request(&fixture, minute);
+    let delivered = tap_merged(&fixture, *request.request_id(), &[minute]);
+    fixture
+        .engine
+        .borrow_mut()
+        .execute_request(request)
+        .unwrap();
+
+    let legs = client_legs(&fixture);
+    assert_eq!(
+        leg_windows(&legs),
+        vec![
+            ("trades", t("09:59:00"), t("09:59:00.031") - 1),
+            ("quotes", t("09:59:00"), t("09:59:00.005") - 1),
+            ("trades", t("10:00:59.987") + 1, t("10:01:00")),
+            ("quotes", t("10:00:59.998") + 1, t("10:01:00")),
+        ]
+    );
+    // Nothing goes out before every leg has answered
+    assert!(delivered.borrow().is_empty());
+
+    if client_rows {
+        answer_leg(
+            &fixture,
+            legs[1],
+            &[t("09:59:00.002"), t("09:59:00.020")],
+            &[],
+        );
+        answer_leg(&fixture, legs[0], &[], &[(t("09:59:00.025"), "c1")]);
+    } else {
+        answer_leg(&fixture, legs[1], &[], &[]);
+        answer_leg(&fixture, legs[0], &[], &[]);
+    }
+    answer_leg(&fixture, legs[3], &[], &[]);
+    assert!(delivered.borrow().is_empty());
+    answer_leg(&fixture, legs[2], &[], &[]);
+
+    let expected = if client_rows {
+        // The client's quote before the quote file and its trade before the trade file at their
+        // place, around the catalog's quote; its quote at 09:59:00.020, which the quote file
+        // covers, is not kept
+        vec![
+            merged_quotes(&[t("09:59:00.002"), t("09:59:00.010")], &[0, 2]),
+            merged_trades(&["c1", "t1"], &[0, 2]),
+            merged_bar(minute, t("10:00:00"), 2, &[1, 2]),
+            merged_quotes(&[t("10:00:01")], &[1, 3]),
+            merged_trades(&["t2"], &[1, 3]),
+            merged_quotes(&[t("10:00:59.990")], &[1, 4]),
+            merged_bar(minute, t("10:01:00"), 1, &[2, 4]),
+            merged_trades(&[], &[2, 4]),
+            Merged::End(None),
+        ]
+    } else {
+        edge_answer(minute)
+    };
+    assert_eq!(delivered.take(), expected);
+    assert_eq!(fixture.engine.borrow().request_pipeline_count(), 0);
+}
+
+/// The review's example with catalog write-back (`update_catalog`): trades covered through 10:01,
+/// quotes missing from 10:00 to 10:00:30, and the catalog's trade t2 at 10:00:06. The client is
+/// asked quotes alone over that part (a client holding t2 would answer it to a trades ask), so
+/// only its quote is written back: a second request over the window is answered by the catalog
+/// alone, t2 once and its 10:01 bar of volume 1, not 2.
+#[cfg(feature = "streaming")]
+#[rstest]
+fn test_merged_request_with_update_catalog_writes_back_only_the_feed_its_catalog_lacks(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let fixture = join_fixture(audusd_sim, client_id, venue, NY_2026_11_12_2000);
+    let minute = bar_type_of(fixture.instrument_id, "1-MINUTE");
+    let t = edge_ns;
+    let _catalog_dir = register_edge_catalog(
+        &fixture,
+        "merged-client-overlap",
+        edge_window(),
+        &[
+            (t("09:59:00"), t("10:00:00") - 1),
+            (t("10:00:30"), t("10:01:00")),
+        ],
+    );
+    let request = || {
+        let params = json!({
+            "bar_types": [minute.to_string()],
+            "update_subscriptions": false,
+            "interleave": true,
+            "quotes": true,
+            "update_catalog": true,
+        });
+        windowed_trades_request(&fixture, edge_window(), params)
+    };
+    let without_counts = |delivered: Vec<Merged>| -> Vec<Merged> {
+        delivered
+            .into_iter()
+            .map(|merged| match merged {
+                Merged::Quotes(ts, _) => Merged::Quotes(ts, Vec::new()),
+                Merged::Trades(ids, _) => Merged::Trades(ids, Vec::new()),
+                Merged::Bar(bar_type, ts, volume, _) => {
+                    Merged::Bar(bar_type, ts, volume, Vec::new())
+                }
+                Merged::End(reason) => Merged::End(reason),
+            })
+            .collect()
+    };
+
+    let first = request();
+    let first_delivered = tap_merged(&fixture, *first.request_id(), &[minute]);
+    fixture.engine.borrow_mut().execute_request(first).unwrap();
+    let legs = client_legs(&fixture);
+    for &leg in &legs {
+        answer_leg(&fixture, leg, &[t("10:00:01")], &[(t("10:00:06"), "t2")]);
+    }
+    let second = request();
+    let second_delivered = tap_merged(&fixture, *second.request_id(), &[minute]);
+    fixture.engine.borrow_mut().execute_request(second).unwrap();
+
+    assert_eq!(
+        leg_windows(&legs),
+        vec![("quotes", t("10:00:00"), t("10:00:30") - 1)]
+    );
+    assert_eq!(first_delivered.take(), edge_answer(minute));
+    assert_eq!(client_legs(&fixture).len(), legs.len());
+    assert_eq!(
+        without_counts(second_delivered.take()),
+        without_counts(edge_answer(minute))
+    );
+    assert_eq!(fixture.engine.borrow().request_pipeline_count(), 0);
+}
+
+/// Quote file A (30,000 quotes a millisecond apart from 09:59), quote file B right after it (one
+/// quote, to 10:00:30), and the client asked the quotes after B: its empty answer extends B's
+/// name to the window's end (`update_catalog`) while the catalog leg's quotes session has listed
+/// B and not opened it (its first chunk is A's). The write-back waits until the session has been
+/// read: the answer is whole, and the catalog then holds B under its extended name.
+#[cfg(feature = "streaming")]
+#[rstest]
+fn test_merged_request_with_update_catalog_extends_a_file_its_open_session_lists_after_reading_it(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let fixture = join_fixture(audusd_sim, client_id, venue, NY_2026_11_12_2000);
+    let t = edge_ns;
+    let (start, end) = edge_window();
+    let file_a = (start, t("10:00:00") - 1);
+    let file_b = (t("10:00:00"), t("10:00:30") - 1);
+    let a_stamps: Vec<u64> = (0..30_000).map(|row| start + row * 1_000_000).collect();
+    let a_quotes: Vec<_> = a_stamps.iter().copied().map(quote_at).collect();
+    let b_quotes = [quote_at(t("10:00:01"))];
+    let trades = [(t("09:59:30"), "t1"), (t("10:00:06"), "t2")];
+    let catalog_dir = register_quoted_catalog(
+        &fixture,
+        "merged-deferred-write-back",
+        &[
+            merged_run((start, end), &[], &trades),
+            merged_run(file_a, &a_quotes, &[]),
+            merged_run(file_b, &b_quotes, &[]),
+        ],
+    );
+    let request = windowed_trades_request(
+        &fixture,
+        (start, end),
+        json!({"quotes": true, "update_catalog": true}),
+    );
+    let delivered = tap_merged(&fixture, *request.request_id(), &[]);
+    fixture
+        .engine
+        .borrow_mut()
+        .execute_request(request)
+        .unwrap();
+
+    let legs = client_legs(&fixture);
+    assert_eq!(leg_windows(&legs), vec![("quotes", t("10:00:30"), end)]);
+    answer_leg(&fixture, legs[0], &[], &[]);
+
+    // The cache keeps the last 10,000 quotes
+    let cached = [10_000];
+    assert_eq!(
+        delivered.take(),
+        vec![
+            merged_quotes(&a_stamps[..10_000], &cached),
+            merged_quotes(&a_stamps[10_000..20_000], &cached),
+            merged_quotes(&a_stamps[20_000..], &cached),
+            merged_trades(&["t1"], &cached),
+            merged_quotes(&[t("10:00:01")], &cached),
+            merged_trades(&["t2"], &cached),
+            Merged::End(None),
+        ]
+    );
+    let catalog = ParquetDataCatalog::new(catalog_dir.path(), None, None, None, None);
+    let quotes = nautilus_persistence::catalog::types::CatalogDataType::Data(
+        nautilus_model::data::NautilusDataType::QuoteTick,
+    );
+    let identifier = fixture.instrument_id.to_string();
+    assert_eq!(
+        catalog.get_intervals(&quotes, Some(&identifier)).unwrap(),
+        vec![file_a, (file_b.0, end)]
+    );
+    assert_eq!(fixture.engine.borrow().request_pipeline_count(), 0);
+}
+
+/// A merged request whose catalog covers none of its window (its files hold another window) is
+/// served by its client alone: a trades and a quotes leg over the whole window, their rows
+/// merged by `ts_init`, a quote before a trade at one stamp (10:00:06), and once both have
+/// answered the end fires the 10:01 close. With no client it fails naming the window and both
+/// feeds.
+#[cfg(feature = "streaming")]
+#[rstest]
+fn test_merged_request_its_catalog_covers_none_of_is_served_by_its_client_alone(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+    #[values(true, false)] with_client: bool,
+) {
+    let _ = stub_msgbus;
+    let fixture = join_fixture(audusd_sim, client_id, venue, NY_2026_11_12_2000);
+    let minute = bar_type_of(fixture.instrument_id, "1-MINUTE");
+    let t = edge_ns;
+    let _catalog_dir =
+        register_quoted_catalog(&fixture, "merged-client-alone", &OUTSIDE_THE_WINDOW);
+    let request = edge_request(&fixture, minute);
+    let request = if with_client {
+        request
+    } else {
+        without_a_client(request)
+    };
+    let delivered = tap_merged(&fixture, *request.request_id(), &[minute]);
+    fixture
+        .engine
+        .borrow_mut()
+        .execute_request(request)
+        .unwrap();
+
+    let (start, end) = edge_window();
+    if !with_client {
+        assert!(fixture.recorder.borrow().is_empty());
+        assert_eq!(
+            delivered.take(),
+            vec![Merged::End(Some(uncovered_part(
+                start,
+                end,
+                "trades and quotes"
+            )))]
+        );
+        assert_eq!(fixture.engine.borrow().request_pipeline_count(), 0);
+        return;
+    }
+
+    let legs = client_legs(&fixture);
+    assert_eq!(
+        leg_windows(&legs),
+        vec![("trades", start, end), ("quotes", start, end)]
+    );
+    answer_leg(
+        &fixture,
+        legs[1],
+        &[
+            t("09:59:00.010"),
+            t("10:00:01"),
+            t("10:00:06"),
+            t("10:00:59.990"),
+        ],
+        &[],
+    );
+    assert!(delivered.borrow().is_empty());
+    answer_leg(
+        &fixture,
+        legs[0],
+        &[],
+        &[(t("09:59:30"), "t1"), (t("10:00:06"), "t2")],
+    );
+
+    assert_eq!(
+        delivered.take(),
+        vec![
+            merged_quotes(&[t("09:59:00.010")], &[0, 1]),
+            merged_trades(&["t1"], &[0, 1]),
+            merged_bar(minute, t("10:00:00"), 1, &[1, 1]),
+            merged_quotes(&[t("10:00:01"), t("10:00:06")], &[1, 3]),
+            merged_trades(&["t2"], &[1, 3]),
+            merged_quotes(&[t("10:00:59.990")], &[1, 4]),
+            merged_bar(minute, t("10:01:00"), 1, &[2, 4]),
+            merged_trades(&[], &[2, 4]),
+            Merged::End(None),
+        ]
+    );
+    assert_eq!(fixture.engine.borrow().request_pipeline_count(), 0);
+}
+
+/// The gap example on 2024-01-08 (UTC): a request over 09:56 to 10:05 whose catalog file ends at
+/// 09:59:59.999999999 and holds trades at 09:56:30, 09:57:30 and 09:58:30.
+#[cfg(feature = "streaming")]
+const GAP_WINDOW: (&str, &str) = ("09:56:00", "10:05:00");
+
+#[cfg(feature = "streaming")]
+fn gap_ns(time: &str) -> u64 {
+    utc_ns(&format!("2024-01-08T{time}Z"))
+}
+
+/// Registers the gap example's catalog on `engine`, its file ending at `file_end`.
+#[cfg(feature = "streaming")]
+fn register_gap_catalog(
+    engine: &mut DataEngine,
+    instrument_id: InstrumentId,
+    label: &str,
+    file_end: u64,
+) -> CatalogTempDir {
+    let trades: Vec<_> = [("09:56:30", "t1"), ("09:57:30", "t2"), ("09:58:30", "t3")]
+        .into_iter()
+        .map(|(time, id)| split_trade(instrument_id, gap_ns(time), id))
+        .collect();
+    register_trade_catalog_with_trades(
+        engine,
+        label,
+        &trades,
+        Some((gap_ns(GAP_WINDOW.0), file_end)),
+    )
+}
+
+/// A trades request over the gap example's window, routed to `client_id`.
+#[cfg(feature = "streaming")]
+fn gap_request(instrument_id: InstrumentId, client_id: ClientId, params: Value) -> RequestCommand {
+    RequestCommand::Trades(RequestTrades::new(
+        instrument_id,
+        timestamp_of(Some(gap_ns(GAP_WINDOW.0))),
+        timestamp_of(Some(gap_ns(GAP_WINDOW.1))),
+        None,
+        Some(client_id),
+        UUID4::new(),
+        UnixNanos::default(),
+        Some(serde_json::from_value(params).unwrap()),
+    ))
+}
+
+/// The failure reason of the gap example: no source covers 10:00 to 10:05.
+#[cfg(feature = "streaming")]
+const GAP_REASON: &str = "No source covers 2024-01-08T10:00:00Z to 2024-01-08T10:05:00Z of the \
+                          request's window: no catalog file holds it and no client resolves";
+
+/// The gap example's engine, dispatched at 12:00, with a client the requests below may name.
+#[cfg(feature = "streaming")]
+fn gap_fixture(
+    audusd_sim: CurrencyPair,
+    client_id: ClientId,
+    venue: Venue,
+    watched: &[BarType],
+) -> PlainFixture {
+    PlainFixture::new(
+        vec![InstrumentAny::CurrencyPair(audusd_sim)],
+        client_id,
+        venue,
+        without_flat_bars(),
+        gap_ns("12:00:00"),
+        watched,
+    )
+}
+
+/// A plain request over a part of its window no catalog file holds and no client resolves:
+/// its answer fails naming that part, delivers the catalog's records, fires the closes before
+/// its last record and nothing after it, and ends once.
+#[cfg(feature = "streaming")]
+#[rstest]
+fn test_plain_request_over_a_gap_no_client_resolves_fails_and_closes_nothing_after_it(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let id = audusd_sim.id;
+    let minute = bar_type_of(id, "1-MINUTE");
+    let mut fixture = gap_fixture(audusd_sim, client_id, venue, &[minute]);
+    let _catalog_dir =
+        register_gap_catalog(&mut fixture.engine, id, "gap-plain", gap_ns("10:00:00") - 1);
+
+    let params = json!({ "bar_types": [minute.to_string()] });
+    fixture.execute(gap_request(id, ClientId::new("ABSENT"), params));
+
+    // Without the failure the end (10:05) would fire the 09:59 close holding t3
+    assert_eq!(
+        fixture.cached(),
+        vec![vec![(gap_ns("09:57:00"), 1), (gap_ns("09:58:00"), 1)]]
+    );
+    assert_eq!(fixture.ends(), vec![Some(GAP_REASON.to_owned())]);
+    assert_eq!(fixture.cache.borrow().trade_count(&id), 3);
+    assert!(fixture.trades_requests().is_empty());
+}
+
+/// With a client, the part no catalog file holds goes to it; its answer, here empty and bare,
+/// is a source: nothing fails, and the end fires the closes through 10:05.
+#[cfg(feature = "streaming")]
+#[rstest]
+fn test_plain_request_over_a_gap_its_client_answers_empty_fires_the_end_of_coverage(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let id = audusd_sim.id;
+    let minute = bar_type_of(id, "1-MINUTE");
+    let mut fixture = gap_fixture(audusd_sim, client_id, venue, &[minute]);
+    let _catalog_dir = register_gap_catalog(
+        &mut fixture.engine,
+        id,
+        "gap-client",
+        gap_ns("10:00:00") - 1,
+    );
+
+    let params = json!({ "bar_types": [minute.to_string()] });
+    fixture.execute(gap_request(id, client_id, params));
+    let before = fixture.cached();
+    let legs = fixture.trades_requests();
+    fixture
+        .engine
+        .response(trades_answer(legs[0].request_id, client_id, id, &[]));
+
+    assert_eq!(legs.len(), 1);
+    assert_eq!(
+        (legs[0].start, legs[0].end),
+        (
+            timestamp_of(Some(gap_ns("10:00:00"))),
+            timestamp_of(Some(gap_ns("10:05:00")))
+        )
+    );
+    // The catalog leg's records wait in the pipeline for the client leg
+    assert_eq!(before, vec![vec![]]);
+    assert_eq!(
+        fixture.cached(),
+        vec![vec![
+            (gap_ns("09:57:00"), 1),
+            (gap_ns("09:58:00"), 1),
+            (gap_ns("09:59:00"), 1),
+        ]]
+    );
+    assert_eq!(fixture.ends(), vec![None]);
+}
+
+/// A request that builds no bars, over the same gap with no client, completes as before: the
+/// catalog's records and no failure.
+#[cfg(feature = "streaming")]
+#[rstest]
+fn test_request_without_bars_over_a_gap_no_client_resolves_completes_as_before(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let id = audusd_sim.id;
+    let mut fixture = gap_fixture(audusd_sim, client_id, venue, &[]);
+    let _catalog_dir = register_gap_catalog(
+        &mut fixture.engine,
+        id,
+        "gap-no-bars",
+        gap_ns("10:00:00") - 1,
+    );
+
+    fixture.execute(gap_request(id, ClientId::new("ABSENT"), json!({})));
+
+    assert_eq!(fixture.ends(), vec![None]);
+    assert_eq!(fixture.cache.borrow().trade_count(&id), 3);
+}
+
+/// How a plain request's window is left not wholly known.
+#[derive(Clone, Copy, Debug)]
+enum NotWhole {
+    /// It names a filter expression.
+    Filter,
+    /// Its client answers with a bare response.
+    Bare,
+}
+
+/// A request that names a filter, or is answered by a bare response, completes with no failure,
+/// fires the closes before its last record, and nothing after it.
+#[rstest]
+#[case::filter(NotWhole::Filter)]
+#[case::bare_response(NotWhole::Bare)]
+fn test_plain_request_whose_window_is_not_wholly_known_fires_no_end_of_coverage(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+    #[case] not_whole: NotWhole,
+) {
+    let _ = stub_msgbus;
+    let id = audusd_sim.id;
+    let (five, range) = (bar_type_of(id, "5-MINUTE"), bar_type_of(id, "10-RANGE"));
+    let mut fixture = PlainFixture::new(
+        vec![InstrumentAny::CurrencyPair(audusd_sim)],
+        client_id,
+        venue,
+        without_flat_bars(),
+        new_york("2024-01-08T20:00:00"),
+        &[five, range],
+    );
+    let extra = match not_whole {
+        NotWhole::Filter => json!({ "filter_expr": "size > 0" }),
+        NotWhole::Bare => json!({}),
+    };
+    let request_id = UUID4::new();
+    fixture.execute(plain_trades_request(
+        id,
+        client_id,
+        request_id,
+        (
+            Some(new_york("2024-01-08T16:50:00")),
+            Some(new_york("2024-01-08T18:00:00") + 1),
+        ),
+        None,
+        plain_params(&[five, range], extra),
+    ));
+
+    let answer = trades_answer(
+        request_id,
+        client_id,
+        id,
+        &[
+            (new_york("2024-01-08T16:52:00"), "1.00000", 1),
+            (new_york("2024-01-08T16:57:00"), "1.00000", 2),
+            (new_york("2024-01-08T16:59:58"), "1.00000", 3),
+        ],
+    );
+    let cached = match not_whole {
+        NotWhole::Filter => fixture.answer(answer, true, None),
+        NotWhole::Bare => {
+            fixture.engine.response(answer);
+            fixture.cached()
+        }
+    };
+
+    // The 16:55 close fires before the 16:57 trade; neither 17:00 nor the 18:00 boundary fires
+    assert_eq!(
+        cached,
+        vec![vec![(new_york("2024-01-08T16:55:00"), 1)], vec![]]
+    );
+    assert_eq!(fixture.ends(), vec![None]);
+}
+
+/// What a kept request's requester and the subscribers are given, in order, each with the
+/// number of bars of every watched bar type the cache holds at its callback: the trades and
+/// bars of the answer of the `n`th request and its end; a live trade on the trades topic; a
+/// bar published to the subscribers of its bar type.
+#[derive(Clone, Debug, PartialEq)]
+enum Kept {
+    Trade(usize, TradeId, Vec<usize>),
+    Bar(usize, BarType, UnixNanos, Quantity, Vec<usize>),
+    End(usize, Option<String>),
+    Live(TradeId, Vec<usize>),
+    Published(BarType, UnixNanos, Quantity, Vec<usize>),
+}
+
+fn kept_trade(request: usize, trade_id: &str, cached: &[usize]) -> Kept {
+    Kept::Trade(request, TradeId::new(trade_id), cached.to_vec())
+}
+
+fn kept_bar(request: usize, bar_type: BarType, ts: u64, volume: u64, cached: &[usize]) -> Kept {
+    Kept::Bar(
+        request,
+        bar_type.standard(),
+        UnixNanos::from(ts),
+        Quantity::from(volume),
+        cached.to_vec(),
+    )
+}
+
+fn live_trade(trade_id: &str, cached: &[usize]) -> Kept {
+    Kept::Live(TradeId::new(trade_id), cached.to_vec())
+}
+
+fn published(bar_type: BarType, ts: u64, volume: u64, cached: &[usize]) -> Kept {
+    Kept::Published(
+        bar_type.standard(),
+        UnixNanos::from(ts),
+        Quantity::from(volume),
+        cached.to_vec(),
+    )
+}
+
+/// An interleaving trades request whose builders are kept by request (`update_subscriptions`);
+/// with `plain`, one that does not interleave.
+#[derive(Clone, Copy, Default)]
+struct KeptSpec {
+    start: Option<u64>,
+    end: Option<u64>,
+    limit: Option<usize>,
+    time_zone: Option<&'static str>,
+    filter_expr: Option<&'static str>,
+    /// A time-range pipeline of 5-minute children that ask only the instant each starts at.
+    point_data: bool,
+    plain: bool,
+    /// A quotes request, not a trades request.
+    quotes: bool,
+}
+
+/// The window from `start` to just before `next`, the next request's start.
+fn kept_window(start: u64, next: u64) -> KeptSpec {
+    KeptSpec {
+        start: Some(start),
+        end: Some(next - 1),
+        ..KeptSpec::default()
+    }
+}
+
+/// An engine without flat bars whose clock reads `now`, with a mock client; what the requesters
+/// of its kept requests and the subscribers of `watched` and of the instrument's trades are
+/// given, in one order.
+struct KeptFixture {
+    engine: DataEngine,
+    clock: Rc<RefCell<VirtualClock>>,
+    instrument_id: InstrumentId,
+    client_id: ClientId,
+    venue: Venue,
+    watched: Vec<BarType>,
+    requests: Vec<UUID4>,
+    cache: Rc<RefCell<Cache>>,
+    delivered: Rc<RefCell<Vec<Kept>>>,
+}
+
+impl KeptFixture {
+    fn new(
+        audusd_sim: CurrencyPair,
+        client_id: ClientId,
+        venue: Venue,
+        now: u64,
+        watched: &[BarType],
+    ) -> Self {
+        Self::with_config(
+            audusd_sim,
+            client_id,
+            venue,
+            without_flat_bars(),
+            now,
+            watched,
+        )
+    }
+
+    fn with_config(
+        audusd_sim: CurrencyPair,
+        client_id: ClientId,
+        venue: Venue,
+        config: DataEngineConfig,
+        now: u64,
+        watched: &[BarType],
+    ) -> Self {
+        let instrument_id = audusd_sim.id;
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let _ = clock.borrow_mut().advance_time(UnixNanos::from(now), true);
+        let cache: Rc<RefCell<Cache>> = Rc::new(RefCell::new(Cache::default()));
+        cache
+            .borrow_mut()
+            .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
+            .unwrap();
+        let mut engine = DataEngine::new(
+            Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
+            Rc::clone(&cache),
+            Some(config),
+        );
+        let recorder: Rc<RefCell<Vec<DataCommand>>> = Rc::new(RefCell::new(Vec::new()));
+        register_mock_client(
+            Rc::new(RefCell::new(VirtualClock::new())),
+            Rc::clone(&cache),
+            client_id,
+            venue,
+            None,
+            &recorder,
+            &mut engine,
+        );
+
+        let delivered = Rc::new(RefCell::new(Vec::new()));
+        for bar_type in watched {
+            let recorded = Rc::clone(&delivered);
+            let cache = Rc::clone(&cache);
+            let watched = watched.to_vec();
+            let handler = TypedHandler::from(move |bar: &Bar| {
+                let cached = cached_bars(&cache, &watched);
+                recorded.borrow_mut().push(Kept::Published(
+                    bar.bar_type,
+                    bar.ts_event,
+                    bar.volume,
+                    cached,
+                ));
+            });
+            msgbus::subscribe_bars(
+                switchboard::get_bars_topic(bar_type.standard()).into(),
+                handler,
+                None,
+            );
+        }
+        let recorded = Rc::clone(&delivered);
+        let trades_cache = Rc::clone(&cache);
+        let trades_watched = watched.to_vec();
+        msgbus::subscribe_trades(
+            switchboard::get_trades_topic(instrument_id).into(),
+            TypedHandler::from(move |trade: &TradeTick| {
+                let cached = cached_bars(&trades_cache, &trades_watched);
+                recorded
+                    .borrow_mut()
+                    .push(Kept::Live(trade.trade_id, cached));
+            }),
+            None,
+        );
+
+        Self {
+            engine,
+            clock,
+            instrument_id,
+            client_id,
+            venue,
+            watched: watched.to_vec(),
+            requests: Vec::new(),
+            cache,
+            delivered,
+        }
+    }
+
+    /// Executes the kept request of `spec` for `bar_types`; returns its index, or the error
+    /// that refused it (also its one terminal).
+    fn request(&mut self, bar_types: &[BarType], spec: KeptSpec) -> Result<usize, String> {
+        let index = self.requests.len();
+        let request_id = UUID4::new();
+        self.requests.push(request_id);
+
+        let mut params = json!({
+            "bar_types": bar_types.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            "update_subscriptions": true,
+            "interleave": !spec.plain,
+        });
+        if let Some(time_zone) = spec.time_zone {
+            params["time_zone"] = json!(time_zone);
+        }
+        if let Some(filter_expr) = spec.filter_expr {
+            params["filter_expr"] = json!(filter_expr);
+        }
+        if spec.point_data {
+            params["time_range_generator"] = json!("");
+            params["durations_seconds"] = json!([300]);
+            params["point_data"] = json!(true);
+        }
+
+        let recorded = Rc::clone(&self.delivered);
+        let cache = Rc::clone(&self.cache);
+        let watched = self.watched.clone();
+        let handler = TypedHandler::from(move |envelope: &DataResponseEnvelope| {
+            match envelope.response() {
+                Some(DataResponse::Trades(resp)) => {
+                    for trade in resp.data.iter() {
+                        let cached = cached_bars(&cache, &watched);
+                        recorded
+                            .borrow_mut()
+                            .push(Kept::Trade(index, trade.trade_id, cached));
+                    }
+                }
+                Some(DataResponse::Bars(resp)) => {
+                    for bar in resp.data.iter() {
+                        let cached = cached_bars(&cache, &watched);
+                        recorded.borrow_mut().push(Kept::Bar(
+                            index,
+                            bar.bar_type,
+                            bar.ts_event,
+                            bar.volume,
+                            cached,
+                        ));
+                    }
+                }
+                _ => {}
+            }
+
+            if envelope.completed() {
+                let reason = envelope.failure_reason().map(str::to_owned);
+                recorded.borrow_mut().push(Kept::End(index, reason));
+            }
+        });
+        msgbus::register_response_handler(&request_id, handler);
+
+        let at = |ns: Option<u64>| ns.map(|ns| UnixNanos::from(ns).to_datetime_utc());
+        let now = self.clock.borrow().timestamp_ns();
+        let (start, end) = (at(spec.start), at(spec.end));
+        let limit = spec.limit.map(|limit| NonZeroUsize::new(limit).unwrap());
+        let params = Some(serde_json::from_value(params).unwrap());
+        let client_id = Some(self.client_id);
+        let request = if spec.quotes {
+            RequestCommand::Quotes(RequestQuotes::new(
+                self.instrument_id,
+                start,
+                end,
+                limit,
+                client_id,
+                request_id,
+                now,
+                params,
+            ))
+        } else {
+            RequestCommand::Trades(RequestTrades::new(
+                self.instrument_id,
+                start,
+                end,
+                limit,
+                client_id,
+                request_id,
+                now,
+                params,
+            ))
+        };
+        self.engine
+            .execute_request(request)
+            .map(|()| index)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Answers the `request`th request with trades (`ts`, size, trade ID) at one price in one
+    /// completed envelope, with `failure` as its reason.
+    fn answer(&mut self, request: usize, trades: &[(u64, u64, &str)], failure: Option<&str>) {
+        let resp = self.trades_response(request, trades);
+        let envelope = DataResponseEnvelope::new(DataResponse::Trades(resp), true, None);
+        let envelope = match failure {
+            Some(reason) => envelope.with_failure(reason.to_owned()),
+            None => envelope,
+        };
+        self.engine.response_envelope(envelope);
+    }
+
+    fn trades_response(&self, request: usize, trades: &[(u64, u64, &str)]) -> TradesResponse {
+        let trades: Vec<TradeTick> = trades
+            .iter()
+            .map(|(ts, size, trade_id)| {
+                make_trade(self.instrument_id, "1.00000", *size, trade_id, *ts)
+            })
+            .collect();
+        TradesResponse::new(
+            self.requests[request],
+            self.client_id,
+            self.instrument_id,
+            trades,
+            None,
+            None,
+            self.clock.borrow().timestamp_ns(),
+            None,
+        )
+    }
+
+    /// Subscribes `bar_type` as an actor does, with `time_zone` as its parameter.
+    fn subscribe(&mut self, bar_type: BarType, time_zone: Option<&str>) {
+        let params = time_zone
+            .map(|zone| serde_json::from_value::<Params>(json!({ "time_zone": zone })).unwrap());
+        let now = self.clock.borrow().timestamp_ns();
+        self.engine
+            .execute(DataCommand::Subscribe(SubscribeCommand::Bars(
+                SubscribeBars::new(
+                    bar_type,
+                    Some(self.client_id),
+                    Some(self.venue),
+                    UUID4::new(),
+                    now,
+                    None,
+                    params,
+                ),
+            )));
+    }
+
+    /// Processes a live trade (`ts`, size, trade ID).
+    fn live(&mut self, ts: u64, size: u64, trade_id: &str) {
+        let trade = make_trade(self.instrument_id, "1.00000", size, trade_id, ts);
+        self.engine.process_data(Data::Trade(trade));
+    }
+
+    /// Moves the engine clock to `to`, running each timer due by then in time order, one at a
+    /// time, as a backtest's event loop runs them.
+    fn advance(&self, to: u64) {
+        loop {
+            let handlers = {
+                let mut clock = self.clock.borrow_mut();
+                let Some(deadline) = clock
+                    .timer_names()
+                    .into_iter()
+                    .filter_map(|name| clock.next_time_ns(name))
+                    .filter(|deadline| deadline.as_u64() <= to)
+                    .min()
+                else {
+                    break;
+                };
+                let events = clock.advance_time(deadline, true);
+                clock.match_handlers(events)
+            };
+            for handler in handlers {
+                handler.callback.call(handler.event);
+            }
+        }
+        let _ = self
+            .clock
+            .borrow_mut()
+            .advance_time(UnixNanos::from(to), true);
+    }
+
+    fn delivered(&self) -> Vec<Kept> {
+        self.delivered.borrow().clone()
+    }
+}
+
+/// 2024-01-08, a Monday: New York civil `time` that day.
+fn monday(time: &str) -> u64 {
+    new_york(&format!("2024-01-08T{time}"))
+}
+
+#[rstest]
+fn test_kept_request_continues_its_replay_with_every_handler_on_the_new_answer(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let id = audusd_sim.id;
+    let (five, tick) = (bar_type_of(id, "5-MINUTE"), bar_type_of(id, "3-TICK"));
+    let mut fixture = KeptFixture::new(
+        audusd_sim,
+        client_id,
+        venue,
+        monday("12:00:00"),
+        &[five, tick],
+    );
+
+    let first = fixture
+        .request(
+            &[five, tick],
+            kept_window(monday("10:00:00"), monday("10:08:00")),
+        )
+        .unwrap();
+    fixture.answer(
+        first,
+        &[(monday("10:01:00"), 1, "a1"), (monday("10:06:00"), 2, "a2")],
+        None,
+    );
+    let second = fixture
+        .request(
+            &[tick, five],
+            kept_window(monday("10:08:00"), monday("10:15:00")),
+        )
+        .unwrap();
+    fixture.answer(
+        second,
+        &[(monday("10:09:00"), 4, "b1"), (monday("10:12:00"), 8, "b2")],
+        None,
+    );
+
+    // b1 completes the tick bar a1 and a2 opened; then the 10:10 close, a2's and b1's, fires
+    // before b2 into the second answer, though no trade of it completes the 5-MINUTE bar
+    assert_eq!(
+        fixture.delivered(),
+        vec![
+            kept_trade(0, "a1", &[0, 0]),
+            kept_bar(0, five, monday("10:05:00"), 1, &[1, 0]),
+            kept_trade(0, "a2", &[1, 0]),
+            Kept::End(0, None),
+            kept_bar(1, tick, monday("10:09:00"), 7, &[1, 1]),
+            kept_trade(1, "b1", &[1, 1]),
+            kept_bar(1, five, monday("10:10:00"), 6, &[2, 1]),
+            kept_trade(1, "b2", &[2, 1]),
+            Kept::End(1, None),
+        ]
+    );
+}
+
+/// Runs kept requests for a 3-TICK and a 2-DAY New York bar from Monday 00:00 over `windows`
+/// (each next starts where the one before ended plus 1 ns) at Friday 00:00, answering each
+/// with the trades of its window; returns what is delivered, without the requests' indices and
+/// ends.
+fn run_kept_windows(
+    audusd_sim: CurrencyPair,
+    client_id: ClientId,
+    venue: Venue,
+    windows: &[(u64, u64)],
+) -> Vec<Kept> {
+    let id = audusd_sim.id;
+    let (tick, two_days) = (bar_type_of(id, "3-TICK"), bar_type_of(id, "2-DAY"));
+    let now = new_york("2024-01-12T00:00:00");
+    let mut fixture = KeptFixture::new(audusd_sim, client_id, venue, now, &[tick, two_days]);
+    let trades = [
+        (new_york("2024-01-08T10:00:00"), 1, "m1"),
+        (new_york("2024-01-09T09:00:00"), 2, "t1"),
+        (new_york("2024-01-09T15:00:00"), 4, "t2"),
+        (new_york("2024-01-10T09:00:00"), 8, "w1"),
+        (new_york("2024-01-11T09:00:00"), 16, "h1"),
+    ];
+
+    for &(start, next) in windows {
+        let spec = KeptSpec {
+            time_zone: Some("America/New_York"),
+            ..kept_window(start, next)
+        };
+        let request = fixture.request(&[tick, two_days], spec).unwrap();
+        let answered: Vec<_> = trades
+            .iter()
+            .copied()
+            .filter(|(ts, ..)| (start..next).contains(ts))
+            .collect();
+        fixture.answer(request, &answered, None);
+    }
+
+    fixture
+        .delivered()
+        .into_iter()
+        .filter_map(|kept| match kept {
+            Kept::Trade(_, trade_id, cached) => Some(Kept::Trade(0, trade_id, cached)),
+            Kept::Bar(_, bar_type, ts, volume, cached) => {
+                Some(Kept::Bar(0, bar_type, ts, volume, cached))
+            }
+            Kept::End(..) => None,
+            other => Some(other),
+        })
+        .collect()
+}
+
+#[rstest]
+fn test_kept_requests_across_two_windows_build_the_tick_and_two_day_bars_of_one_request(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let id = audusd_sim.id;
+    let (tick, two_days) = (bar_type_of(id, "3-TICK"), bar_type_of(id, "2-DAY"));
+    let (monday_open, split, end) = (
+        new_york("2024-01-08T00:00:00"),
+        new_york("2024-01-09T12:00:00"),
+        new_york("2024-01-11T12:00:00"),
+    );
+
+    let one = run_kept_windows(audusd_sim.clone(), client_id, venue, &[(monday_open, end)]);
+    let two = run_kept_windows(
+        audusd_sim,
+        client_id,
+        venue,
+        &[(monday_open, split), (split, end)],
+    );
+
+    // t2 completes the tick bar m1 and t1 opened in the first window; the 2-DAY bar keeps
+    // Monday's grid and closes Wednesday 00:00 with the trades of both windows
+    assert_eq!(two, one);
+    assert_eq!(
+        one,
+        vec![
+            kept_trade(0, "m1", &[0, 0]),
+            kept_trade(0, "t1", &[0, 0]),
+            kept_bar(0, tick, new_york("2024-01-09T15:00:00"), 7, &[1, 0]),
+            kept_trade(0, "t2", &[1, 0]),
+            kept_bar(0, two_days, new_york("2024-01-10T00:00:00"), 7, &[1, 1]),
+            kept_trade(0, "w1", &[1, 1]),
+            kept_trade(0, "h1", &[1, 1]),
+        ]
+    );
+}
+
+#[rstest]
+fn test_subscription_after_a_kept_answer_publishes_the_range_bar_at_the_boundary_before_the_next_trade(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let id = audusd_sim.id;
+    let (five, range) = (bar_type_of(id, "5-MINUTE"), bar_type_of(id, "10-RANGE"));
+    let mut fixture = KeptFixture::with_config(
+        audusd_sim,
+        client_id,
+        venue,
+        with_new_york_session(without_flat_bars()),
+        monday("17:00:00"),
+        &[five, range],
+    );
+    // The answer ends at now minus 1 ns; its range bar is open since 16:59:40
+    let request = fixture
+        .request(
+            &[five, range],
+            kept_window(monday("16:50:00"), monday("17:00:00")),
+        )
+        .unwrap();
+    fixture.answer(request, &[(monday("16:59:40"), 1, "t1")], None);
+
+    fixture.subscribe(five, None);
+    fixture.subscribe(range, None);
+    fixture.live(monday("17:00:00"), 2, "t2");
+    fixture.advance(monday("17:00:00"));
+    fixture.advance(monday("17:30:00"));
+    // Past the 17:30 close the clock already ran: a trade stamped at it would be in no time bar
+    fixture.live(monday("17:30:00") + 1, 4, "t3");
+    fixture.advance(monday("18:00:05"));
+    fixture.live(monday("18:00:05"), 8, "t4");
+
+    // The 17:00 close, at now, fires once on the engine clock, after t2 stamped then; the
+    // range bar the answer opened completes once, at 18:00, before t4
+    assert_eq!(
+        fixture.delivered(),
+        vec![
+            kept_trade(0, "t1", &[0, 0]),
+            Kept::End(0, None),
+            live_trade("t2", &[0, 0]),
+            published(five, monday("17:00:00"), 3, &[1, 0]),
+            live_trade("t3", &[1, 0]),
+            published(five, monday("17:35:00"), 4, &[2, 0]),
+            published(range, monday("18:00:00"), 7, &[2, 1]),
+            live_trade("t4", &[2, 1]),
+        ]
+    );
+}
+
+/// The owner's example through the engine: a kept request for 5-MINUTE and 10-RANGE bars from
+/// 16:55 to 16:59:59, its last trade t1 (3) at 16:59:58, answered at 16:59:59 with both
+/// subscriptions held back. Nothing is published at the hand-over; at 17:00 the 5-minute bar
+/// holding t1 is published once, and at 18:00 the range bar is closed by the clock once.
+#[rstest]
+fn test_kept_builders_handed_over_before_their_pending_closes_publish_each_once_on_the_engine_clock(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let id = audusd_sim.id;
+    let (five, range) = (bar_type_of(id, "5-MINUTE"), bar_type_of(id, "10-RANGE"));
+    let mut fixture = KeptFixture::with_config(
+        audusd_sim,
+        client_id,
+        venue,
+        with_new_york_session(without_flat_bars()),
+        monday("16:59:59"),
+        &[five, range],
+    );
+    let spec = KeptSpec {
+        start: Some(monday("16:55:00")),
+        end: Some(monday("16:59:59")),
+        ..KeptSpec::default()
+    };
+    let request = fixture.request(&[five, range], spec).unwrap();
+    fixture.subscribe(five, None);
+    fixture.subscribe(range, None);
+    fixture.answer(request, &[(monday("16:59:58"), 3, "t1")], None);
+    let at_hand_over = fixture.delivered();
+    fixture.advance(monday("18:10:00"));
+
+    assert_eq!(
+        at_hand_over,
+        vec![kept_trade(0, "t1", &[0, 0]), Kept::End(0, None)]
+    );
+    assert_eq!(
+        fixture.delivered(),
+        vec![
+            kept_trade(0, "t1", &[0, 0]),
+            Kept::End(0, None),
+            published(five, monday("17:00:00"), 3, &[1, 0]),
+            published(range, monday("18:00:00"), 3, &[1, 1]),
+        ]
+    );
+}
+
+/// A merged, interleaved `quotes` trades request that sets `client_schema` and
+/// `client_ts_event_source` is planned as one without them: the catalog (trades and quotes
+/// through 09:59:59.999999999) serves what it holds, and the client is asked a trades leg and a
+/// quotes leg over the rest of the window, each carrying `schema` and `ts_event_source` = the
+/// values, where without them they carry neither. The same with `hold_live`
+/// (on a live clock, the session's close given). The requester's answer is the same either way.
+#[cfg(feature = "streaming")]
+#[rstest]
+#[case::kept(false)]
+#[case::held_live(true)]
+fn test_client_schema_reaches_each_client_leg_of_a_planned_request(
+    #[case] hold_live: bool,
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let t = edge_ns;
+    let run = |client_schema: Option<&str>| {
+        let clock: Rc<RefCell<dyn Clock>> = if hold_live {
+            let mut clock = super::live_tail::LiveStandIn(VirtualClock::new());
+            let _ = clock
+                .0
+                .advance_time(UnixNanos::from(NY_2026_11_12_2000), true);
+            Rc::new(RefCell::new(clock))
+        } else {
+            data_engine_clock_at(NY_2026_11_12_2000)
+        };
+        let fixture = join_fixture_on(audusd_sim.clone(), client_id, venue, clock, None);
+        let minute = bar_type_of(fixture.instrument_id, "1-MINUTE");
+        let held = (t("09:59:00"), t("10:00:00") - 1);
+        let _catalog_dir = register_quoted_catalog(
+            &fixture,
+            &format!("client-schema-{hold_live}-{client_schema:?}"),
+            &[merged_run(
+                held,
+                &[quote_at(t("09:59:00.010"))],
+                &[(t("09:59:30"), "t1")],
+            )],
+        );
+        let mut params = json!({
+            "bar_types": [minute.to_string()],
+            "update_subscriptions": true,
+            "interleave": true,
+            "quotes": true,
+            "quotes_at": "unsided_trades",
+        });
+        if let Some(schema) = client_schema {
+            params["client_schema"] = json!(schema);
+            params["client_ts_event_source"] = json!("exchange");
+        }
+        if hold_live {
+            params["hold_live"] = json!(true);
+            params["hold_live_close"] = json!(t("10:01:00"));
+        }
+        let request = windowed_trades_request(&fixture, edge_window(), params);
+        let delivered = tap_merged(&fixture, *request.request_id(), &[minute]);
+        fixture
+            .engine
+            .borrow_mut()
+            .execute_request(request)
+            .unwrap();
+
+        let legs = client_legs(&fixture);
+        let schemas: Vec<(Option<String>, Option<String>)> = fixture
+            .recorder
+            .borrow()
+            .iter()
+            .map(|command| {
+                let params = match command {
+                    DataCommand::Request(RequestCommand::Trades(cmd)) => cmd.params.as_ref(),
+                    DataCommand::Request(RequestCommand::Quotes(cmd)) => cmd.params.as_ref(),
+                    _ => None,
+                };
+                let leg_param = |key| {
+                    params
+                        .and_then(|params| params.get_str(key))
+                        .map(str::to_owned)
+                };
+                (leg_param("schema"), leg_param("ts_event_source"))
+            })
+            .collect();
+        for &leg in &legs {
+            answer_leg(&fixture, leg, &[t("10:00:01")], &[(t("10:00:06"), "t2")]);
+        }
+        (leg_windows(&legs), schemas, delivered.take())
+    };
+
+    let (windows, schemas, delivered) = run(Some("tbbo"));
+    let (plain_windows, plain_schemas, plain_delivered) = run(None);
+    let rest = (t("10:00:00"), t("10:01:00"));
+
+    assert_eq!(
+        windows,
+        vec![("trades", rest.0, rest.1), ("quotes", rest.0, rest.1)]
+    );
+    assert_eq!(
+        schemas,
+        vec![(Some("tbbo".to_owned()), Some("exchange".to_owned())); 2]
+    );
+    assert_eq!(plain_windows, windows);
+    assert_eq!(plain_schemas, vec![(None, None); 2]);
+    assert_eq!(delivered, plain_delivered);
+    assert!(
+        delivered.iter().any(|merged| matches!(
+            merged,
+            Merged::Trades(ids, _) if ids.contains(&TradeId::new("t1"))
+        )),
+        "{delivered:?}"
+    );
+    assert_eq!(delivered.last(), Some(&Merged::End(None)));
+}
+
+/// `schema` on a `quotes` request keeps its refusal, `client_schema` beside it or not; a
+/// `client_schema` that is not a string, and a `client_ts_event_source` other than `"exchange"`,
+/// are refused before dispatch.
+#[cfg(feature = "streaming")]
+#[rstest]
+#[case::schema(json!({"schema": "tbbo"}), "Cannot answer the quotes of a `quotes` request: its `schema` sends it to its client, so its plan has no catalog leg")]
+#[case::both(json!({"schema": "tbbo", "client_schema": "tbbo"}), "Cannot answer the quotes of a `quotes` request: its `schema` sends it to its client, so its plan has no catalog leg")]
+#[case::not_a_string(json!({"client_schema": 1}), "Cannot plan the client legs of a request: `client_schema` must be a string")]
+#[case::ts_event_receive(json!({"client_ts_event_source": "receive"}), "Cannot plan the client legs of a request: `client_ts_event_source` must be \"exchange\"")]
+#[case::ts_event_not_a_string(json!({"client_ts_event_source": true}), "Cannot plan the client legs of a request: `client_ts_event_source` must be \"exchange\"")]
+fn test_schema_params_refused_before_dispatch(
+    #[case] extra: Value,
+    #[case] reason: &str,
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let fixture = join_fixture(audusd_sim, client_id, venue, NY_2026_11_12_2000);
+    let minute = bar_type_of(fixture.instrument_id, "1-MINUTE");
+    let t = edge_ns;
+    let _catalog_dir = register_quoted_catalog(
+        &fixture,
+        "schema-refused",
+        &[merged_run(
+            edge_window(),
+            &[quote_at(t("09:59:00.010"))],
+            &[],
+        )],
+    );
+    let mut params = json!({
+        "bar_types": [minute.to_string()],
+        "update_subscriptions": false,
+        "interleave": true,
+        "quotes": true,
+    });
+    for (key, value) in extra.as_object().unwrap() {
+        params[key] = value.clone();
+    }
+    let request = windowed_trades_request(&fixture, edge_window(), params);
+
+    let error = fixture
+        .engine
+        .borrow_mut()
+        .execute_request(request)
+        .unwrap_err();
+
+    assert_eq!(error.to_string(), reason);
+    assert!(fixture.recorder.borrow().is_empty());
+}
+
+/// How a client trades leg of [`test_planned_answer_carries_where_its_client_legs_really_ended`]
+/// answers: its rows (stamp, trade ID), the exchange time of its last trade, and the available
+/// end `E` its source clamped it to (its `end` then `E` minus 1 ns).
+#[cfg(feature = "streaming")]
+#[derive(Clone, Copy)]
+struct ClientTradesLeg {
+    trades: &'static [(&'static str, &'static str)],
+    last_trade_exchange: Option<&'static str>,
+    available_end: Option<&'static str>,
+}
+
+/// A `hold_live` request planned on a catalog (trades and quotes through 09:59:59.999999999, its
+/// trade t1 at 09:59:30) and a client asked the rest of the window, its trades leg answered as
+/// `leg`. The answer the admission sees (its terminal part carries it) ends at the client leg's
+/// real end and carries its available end when it was clamped, and the exchange time of the
+/// answer's last trade: the client leg's when that trade is its last, the catalog trade's
+/// `ts_event` when the client leg came back empty. With no trade held and the venue's close
+/// given, a clamped answer is refused when `E` is before the close and admitted from it on, or
+/// unclamped; with trades held, an answer whose last trade's exchange time reaches the first is
+/// admitted and the held trades at or before it are cut.
+#[cfg(feature = "streaming")]
+#[rstest]
+#[case::clamped_before_the_close(
+    Some("10:00:50"),
+    &[],
+    ClientTradesLeg { trades: &[("10:00:06", "t2")], last_trade_exchange: Some("10:00:05.900"), available_end: Some("10:00:30") },
+    Some("no trade is held and its available end is before the venue's close"),
+)]
+#[case::clamped_at_the_close(
+    Some("10:00:30"),
+    &[],
+    ClientTradesLeg { trades: &[("10:00:06", "t2")], last_trade_exchange: Some("10:00:05.900"), available_end: Some("10:00:30") },
+    None,
+)]
+#[case::unclamped(
+    Some("10:00:50"),
+    &[],
+    ClientTradesLeg { trades: &[("10:00:06", "t2")], last_trade_exchange: Some("10:00:05.900"), available_end: None },
+    None,
+)]
+#[case::overlapping_held_trades(
+    None,
+    &[("10:00:05.800", "live-a"), ("10:00:20", "live-b")],
+    ClientTradesLeg { trades: &[("10:00:06", "t2")], last_trade_exchange: Some("10:00:05.900"), available_end: Some("10:00:30") },
+    None,
+)]
+#[case::empty_client_leg(
+    Some("10:00:00"),
+    &[],
+    ClientTradesLeg { trades: &[], last_trade_exchange: None, available_end: Some("10:00:10") },
+    None,
+)]
+fn test_planned_answer_carries_where_its_client_legs_really_ended(
+    #[case] close: Option<&str>,
+    #[case] held: &[(&str, &str)],
+    #[case] leg: ClientTradesLeg,
+    #[case] refusal: Option<&str>,
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+) {
+    use nautilus_common::messages::data::{
+        PARAMS_AVAILABLE_END, PARAMS_LAST_TRADE_EXCHANGE_TS, PARAMS_LIVE_TAIL,
+    };
+
+    let _ = stub_msgbus;
+    let t = edge_ns;
+    let mut clock = super::live_tail::LiveStandIn(VirtualClock::new());
+    let _ = clock
+        .0
+        .advance_time(UnixNanos::from(NY_2026_11_12_2000), true);
+    let fixture = join_fixture_on(
+        audusd_sim,
+        client_id,
+        Venue::test_default(),
+        Rc::new(RefCell::new(clock)),
+        None,
+    );
+    let instrument_id = fixture.instrument_id;
+    let minute = bar_type_of(instrument_id, "1-MINUTE");
+    let _catalog_dir = register_quoted_catalog(
+        &fixture,
+        "planned-real-end",
+        &[merged_run(
+            (t("09:59:00"), t("10:00:00") - 1),
+            &[quote_at(t("09:59:00.010"))],
+            &[(t("09:59:30"), "t1")],
+        )],
+    );
+    let mut params = json!({
+        "bar_types": [minute.to_string()],
+        "update_subscriptions": true,
+        "interleave": true,
+        "quotes": true,
+        "quotes_at": "unsided_trades",
+        "client_schema": "tbbo",
+        "hold_live": true,
+    });
+    if let Some(close) = close {
+        params["hold_live_close"] = json!(t(close));
+    }
+    let request = windowed_trades_request(&fixture, edge_window(), params);
+    let request_id = *request.request_id();
+    let (handler, saver) = get_typed_message_saving_handler::<DataResponseEnvelope>(None);
+    msgbus::register_response_handler(&request_id, handler);
+    fixture
+        .engine
+        .borrow_mut()
+        .execute_request(request)
+        .unwrap();
+
+    for &(ts, id) in held {
+        let trade = unsided_trade(instrument_id, t(ts), "1.0002", id);
+        fixture.engine.borrow_mut().process_data(Data::Trade(trade));
+    }
+
+    let ts_init = UnixNanos::from(NY_2026_11_12_2000);
+    for (kind, start, end, leg_id) in client_legs(&fixture) {
+        let response = if kind == "quotes" {
+            let (ts, bid, ask) = quote_at(t("10:00:01"));
+            DataResponse::Quotes(QuotesResponse::new(
+                leg_id,
+                client_id,
+                instrument_id,
+                vec![make_quote(instrument_id, bid, ask, ts)],
+                Some(UnixNanos::from(start)),
+                Some(UnixNanos::from(end)),
+                ts_init,
+                None,
+            ))
+        } else {
+            let mut leg_params = json!({});
+            if let Some(exchange) = leg.last_trade_exchange {
+                leg_params[PARAMS_LAST_TRADE_EXCHANGE_TS] = json!(t(exchange));
+            }
+            let leg_end = match leg.available_end {
+                Some(available_end) => {
+                    leg_params[PARAMS_AVAILABLE_END] = json!(t(available_end));
+                    t(available_end) - 1
+                }
+                None => end,
+            };
+            let trades: Vec<_> = leg
+                .trades
+                .iter()
+                .map(|&(ts, id)| unsided_trade(instrument_id, t(ts), "1.0002", id))
+                .collect();
+            DataResponse::Trades(TradesResponse::new(
+                leg_id,
+                client_id,
+                instrument_id,
+                trades,
+                Some(UnixNanos::from(start)),
+                Some(UnixNanos::from(leg_end)),
+                ts_init,
+                Some(params_from_json(leg_params)),
+            ))
+        };
+        fixture
+            .engine
+            .borrow_mut()
+            .response_envelope(DataResponseEnvelope::new(response, true, None));
+    }
+
+    let envelopes = saver.get_messages();
+    let terminal = envelopes.last().unwrap();
+    let Some(DataResponse::Trades(answer)) = terminal.response() else {
+        panic!("expected a trades terminal: {terminal:?}");
+    };
+    let answer_params = answer.params.as_ref().unwrap();
+    let expected_exchange = leg.last_trade_exchange.unwrap_or("09:59:30");
+
+    assert!(terminal.completed());
+    assert_eq!(
+        answer.end,
+        Some(UnixNanos::from(
+            leg.available_end.map_or(edge_window().1, |end| t(end) - 1)
+        )),
+    );
+    assert_eq!(
+        answer_params.get_u64(PARAMS_AVAILABLE_END),
+        leg.available_end.map(t),
+    );
+    assert_eq!(
+        answer_params.get_u64(PARAMS_LAST_TRADE_EXCHANGE_TS),
+        Some(t(expected_exchange)),
+    );
+    match refusal {
+        Some(why) => {
+            let reason = terminal.failure_reason().unwrap();
+            assert!(reason.contains(why), "{reason}");
+        }
+        None => assert_eq!(terminal.failure_reason(), None),
+    }
+
+    // The held trades delivered as the live tail: those after the last trade's exchange time
+    let tail: Vec<String> = envelopes
+        .iter()
+        .filter_map(|envelope| match envelope.response() {
+            Some(DataResponse::Trades(r))
+                if r.params
+                    .as_ref()
+                    .is_some_and(|params| params.get_bool(PARAMS_LIVE_TAIL) == Some(true)) =>
+            {
+                Some(r.data.iter().map(|trade| trade.trade_id.to_string()))
+            }
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let expected_tail: Vec<String> = held
+        .iter()
+        .filter(|&&(ts, _)| t(ts) > t(expected_exchange))
+        .map(|&(_, id)| id.to_owned())
+        .collect();
+    assert_eq!(tail, expected_tail);
+}
+
+/// A merged answer whose last record is a quote completes with an empty trades part (its trades
+/// went out as earlier parts): that part is logged at debug, not warned of as an empty response.
+#[cfg(feature = "streaming")]
+#[rstest]
+fn test_merged_answer_ending_on_a_quote_does_not_warn_of_its_empty_closing_part(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    use log::Level;
+
+    let _ = stub_msgbus;
+    super::clients::capture_engine_logs();
+    let fixture = join_fixture(audusd_sim, client_id, venue, NY_2026_11_12_2000);
+    let t = edge_ns;
+    let window = (t("09:59:00"), t("10:00:00") - 1);
+    let delivered = run_merged(
+        &fixture,
+        "merged-ends-on-a-quote",
+        &[bar_type_of(fixture.instrument_id, "1-MINUTE")],
+        window,
+        &[merged_run(
+            window,
+            &[quote_at(t("09:59:10")), quote_at(t("09:59:50"))],
+            &[(t("09:59:30"), "t1")],
+        )],
+    );
+
+    let [.., closing, end] = delivered.as_slice() else {
+        panic!("a closing part and an end: {delivered:?}");
+    };
+    assert!(
+        matches!(closing, Merged::Trades(ids, _) if ids.is_empty()),
+        "{closing:?}"
+    );
+    assert!(matches!(end, Merged::End(None)), "{end:?}");
+    let logs = super::clients::take_engine_logs();
+    assert!(
+        !logs
+            .iter()
+            .any(|(level, line)| *level == Level::Warn && line.starts_with("Received empty")),
+        "{logs:?}",
+    );
+    assert!(
+        logs.iter().any(|(level, line)| *level == Level::Debug
+            && line.starts_with("Received the empty closing trades part of the merged answer")),
+        "{logs:?}",
+    );
+}
+
+/// A `hold_live` request planned on a catalog that holds trades and quotes through
+/// 09:59:59.999999999, on a live stand-in clock at 10:00:30: its window 09:59:00 to 10:00:20,
+/// `quotes` and `extra` params, its catalog's trade files made unreadable when `unreadable`.
+#[cfg(feature = "streaming")]
+struct HeldOnCatalog {
+    fixture: JoinFixture,
+    _catalog_dir: CatalogTempDir,
+    request_id: UUID4,
+    saver: TypedMessageSavingHandler<DataResponseEnvelope>,
+}
+
+#[cfg(feature = "streaming")]
+impl HeldOnCatalog {
+    fn new(
+        audusd_sim: CurrencyPair,
+        client_id: ClientId,
+        label: &str,
+        extra: &Value,
+        unreadable: bool,
+    ) -> Self {
+        let t = edge_ns;
+        let clock = Rc::new(RefCell::new(super::live_tail::LiveStandIn(
+            VirtualClock::new(),
+        )));
+        let _ = clock
+            .borrow_mut()
+            .0
+            .advance_time(UnixNanos::from(t("10:00:30")), true);
+        let fixture = join_fixture_on(
+            audusd_sim,
+            client_id,
+            Venue::test_default(),
+            clock as Rc<RefCell<dyn Clock>>,
+            None,
+        );
+        let catalog_dir = register_quoted_catalog(
+            &fixture,
+            label,
+            &[merged_run(
+                (t("09:59:00"), t("10:00:00") - 1),
+                &[quote_at(t("09:59:00.010"))],
+                &[(t("09:59:30"), "t1")],
+            )],
+        );
+        if unreadable {
+            overwrite_trade_files(catalog_dir.path());
+        }
+
+        let mut params = json!({
+            "bar_types": [bar_type_of(fixture.instrument_id, "1-MINUTE").to_string()],
+            "update_subscriptions": true,
+            "interleave": true,
+            "quotes": true,
+            "client_schema": "tbbo",
+            "hold_live": true,
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            params[key] = value.clone();
+        }
+        let request = windowed_trades_request(&fixture, (t("09:59:00"), t("10:00:20")), params);
+        let request_id = *request.request_id();
+        let (handler, saver) = get_typed_message_saving_handler::<DataResponseEnvelope>(None);
+        msgbus::register_response_handler(&request_id, handler);
+        let _ = fixture.engine.borrow_mut().execute_request(request);
+
+        Self {
+            fixture,
+            _catalog_dir: catalog_dir,
+            request_id,
+            saver,
+        }
+    }
+
+    fn live_quote(&self, time: &str) {
+        let (ts, bid, ask) = quote_at(edge_ns(time));
+        let quote = make_quote(self.fixture.instrument_id, bid, ask, ts);
+        self.fixture
+            .engine
+            .borrow_mut()
+            .process_data(Data::Quote(quote));
+    }
+
+    fn live_trade(&self, time: &str, id: &str) {
+        let trade = unsided_trade(self.fixture.instrument_id, edge_ns(time), "1.0002", id);
+        self.fixture
+            .engine
+            .borrow_mut()
+            .process_data(Data::Trade(trade));
+    }
+
+    /// Whether each client leg sent asks `hold_live_to_completion`, in order.
+    fn legs_to_completion(&self) -> Vec<bool> {
+        self.fixture
+            .recorder
+            .borrow()
+            .iter()
+            .map(|command| {
+                let DataCommand::Request(request) = command else {
+                    panic!("a request: {command:?}");
+                };
+                leg_params(request).and_then(|params| params.get_bool("hold_live_to_completion"))
+                    == Some(true)
+            })
+            .collect()
+    }
+
+    /// Answers the client leg `leg_id` as a Databento leg read to its replay's completion: its
+    /// rows through `replay_end` (none of its records is past where they reach), with its own
+    /// params plus that reach and its last trade's exchange time, its window its request's.
+    fn answer_leg(&self, leg_id: UUID4, rows: LegRows, replay_end: u64) {
+        use nautilus_common::messages::data::{PARAMS_LAST_TRADE_EXCHANGE_TS, PARAMS_REPLAY_END};
+
+        let t = edge_ns;
+        let recorder = self.fixture.recorder.borrow();
+        let request = recorder
+            .iter()
+            .find_map(|command| match command {
+                DataCommand::Request(request) if *request.request_id() == leg_id => Some(request),
+                _ => None,
+            })
+            .expect("a leg sent");
+        let mut params = serde_json::to_value(leg_params(request).unwrap()).unwrap();
+        params[PARAMS_REPLAY_END] = json!(replay_end);
+        let reached = |time: &str| t(time) <= replay_end;
+        if let LegRows::Trades(trades) = rows
+            && let Some((last, _)) = trades.iter().rev().find(|(time, _)| reached(time))
+        {
+            params[PARAMS_LAST_TRADE_EXCHANGE_TS] = json!(t(last));
+        }
+        let params = Some(params_from_json(params));
+        let (start, end) = (
+            Some(UnixNanos::from(t("10:00:00"))),
+            Some(UnixNanos::from(t("10:00:20"))),
+        );
+        let instrument_id = self.fixture.instrument_id;
+        let ts_init = UnixNanos::from(t("10:00:47"));
+        let response = match rows {
+            LegRows::Quotes(stamps) => DataResponse::Quotes(QuotesResponse::new(
+                leg_id,
+                self.fixture.client_id,
+                instrument_id,
+                stamps
+                    .iter()
+                    .filter(|time| reached(time))
+                    .map(|time| {
+                        let (ts, bid, ask) = quote_at(t(time));
+                        make_quote(instrument_id, bid, ask, ts)
+                    })
+                    .collect::<Vec<_>>(),
+                start,
+                end,
+                ts_init,
+                params,
+            )),
+            LegRows::Trades(trades) => DataResponse::Trades(TradesResponse::new(
+                leg_id,
+                self.fixture.client_id,
+                instrument_id,
+                trades
+                    .iter()
+                    .filter(|(time, _)| reached(time))
+                    .map(|(time, id)| unsided_trade(instrument_id, t(time), "1.0002", id))
+                    .collect::<Vec<_>>(),
+                start,
+                end,
+                ts_init,
+                params,
+            )),
+        };
+        drop(recorder);
+        self.fixture
+            .engine
+            .borrow_mut()
+            .response_envelope(DataResponseEnvelope::new(response, true, None));
+    }
+}
+
+/// The params of `request`, a trades or quotes leg.
+#[cfg(feature = "streaming")]
+fn leg_params(request: &RequestCommand) -> Option<&Params> {
+    match request {
+        RequestCommand::Trades(cmd) => cmd.params.as_ref(),
+        RequestCommand::Quotes(cmd) => cmd.params.as_ref(),
+        request => panic!("a trades or quotes leg: {request:?}"),
+    }
+}
+
+/// The rows a client leg answers: quotes (their times) or trades (their times and IDs).
+#[cfg(feature = "streaming")]
+#[derive(Clone, Copy)]
+enum LegRows {
+    Quotes(&'static [&'static str]),
+    Trades(&'static [(&'static str, &'static str)]),
+}
+
+/// Overwrites every trade file under `dir` with bytes that are not Parquet.
+#[cfg(feature = "streaming")]
+fn overwrite_trade_files(dir: &Path) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            overwrite_trade_files(&path);
+        } else if path.to_string_lossy().contains("trade") {
+            std::fs::write(&path, b"not a parquet file").unwrap();
+        }
+    }
+}
+
+/// The client legs of a `hold_live` request in an open session, planned on a catalog, wait:
+/// nothing goes to its client and its requester gets nothing until its hold's first live
+/// record, here a quote (10:00:39). Then its trades and its quotes legs go out over the part the
+/// catalog lacks (10:00:00 to 10:00:20), each asking `hold_live_to_completion`. Each answers
+/// past the request's end, as a Databento leg read to its replay's completion does, reporting
+/// where its records reach (`replay_end`): the trades 10:00:45 and the quotes 10:00:43.5, or the
+/// other way round. The answer ends at the earlier, 10:00:43.5, for both feeds: its requester
+/// first gets one payload-free part under the request's ID carrying that end, which does not
+/// complete it, and only one; then the catalog's and the legs' rows through it, none after (the
+/// trades at 10:00:44 and 10:00:50, the quotes at 10:00:44.5 and 10:00:46). Its last trade
+/// (10:00:42) is at or after the first held trade (10:00:41, received before the real end), so
+/// it is admitted: the tail keeps the held trade after it.
+#[cfg(feature = "streaming")]
+#[rstest]
+#[case::quotes_end_first("10:00:45", "10:00:43.500")]
+#[case::trades_end_first("10:00:43.500", "10:00:45")]
+fn test_held_request_sends_its_client_legs_at_its_first_live_record_and_ends_where_they_reach(
+    #[case] trades_end: &str,
+    #[case] quotes_end: &str,
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+) {
+    use nautilus_common::messages::data::{PARAMS_LIVE_TAIL, PARAMS_PLANNED_END};
+
+    let _ = stub_msgbus;
+    let t = edge_ns;
+    let held = HeldOnCatalog::new(audusd_sim, client_id, "held-gate", &json!({}), false);
+    assert!(held.fixture.recorder.borrow().is_empty());
+    assert!(held.saver.get_messages().is_empty());
+
+    held.live_quote("10:00:39");
+
+    let legs = client_legs(&held.fixture);
+    assert_eq!(
+        leg_windows(&legs),
+        [
+            ("trades", t("10:00:00"), t("10:00:20")),
+            ("quotes", t("10:00:00"), t("10:00:20")),
+        ],
+    );
+    assert_eq!(held.legs_to_completion(), [true, true]);
+    assert!(held.saver.get_messages().is_empty());
+
+    held.live_trade("10:00:41", "live-a");
+    held.live_trade("10:00:44", "live-b");
+    assert_eq!(client_legs(&held.fixture).len(), 2);
+
+    for (kind, _, _, leg_id) in legs {
+        if kind == "trades" {
+            held.answer_leg(
+                leg_id,
+                LegRows::Trades(&[
+                    ("10:00:06", "t2"),
+                    ("10:00:41", "replayed-a"),
+                    ("10:00:42", "replayed-b"),
+                    ("10:00:44", "replayed-c"),
+                    ("10:00:50", "replayed-d"),
+                ]),
+                t(trades_end),
+            );
+        } else {
+            held.answer_leg(
+                leg_id,
+                LegRows::Quotes(&["10:00:01", "10:00:43", "10:00:44.500", "10:00:46"]),
+                t(quotes_end),
+            );
+        }
+    }
+
+    let envelopes = held.saver.get_messages();
+    let first = &envelopes[0];
+    assert!(!first.completed());
+    assert_eq!(*first.correlation_id(), held.request_id);
+    let Some(DataResponse::Trades(planned)) = first.response() else {
+        panic!("a trades part: {first:?}");
+    };
+    assert!(planned.data.is_empty());
+    assert_eq!(
+        planned.params.as_ref().unwrap().get_u64(PARAMS_PLANNED_END),
+        Some(t("10:00:43.500")),
+    );
+    let planned_parts = envelopes
+        .iter()
+        .filter(|envelope| match envelope.response() {
+            Some(DataResponse::Trades(r)) => r
+                .params
+                .as_ref()
+                .is_some_and(|params| params.contains_key(PARAMS_PLANNED_END)),
+            _ => false,
+        })
+        .count();
+    assert_eq!(planned_parts, 1);
+
+    let marked = |params: Option<&Params>| {
+        params.is_some_and(|p| p.get_bool(PARAMS_LIVE_TAIL) == Some(true))
+    };
+    let (mut answer_trades, mut answer_quotes, mut tail_trades) = (vec![], vec![], vec![]);
+    for envelope in &envelopes[1..] {
+        match envelope.response() {
+            Some(DataResponse::Trades(r)) => {
+                let ids = r.data.iter().map(|trade| trade.trade_id.to_string());
+                if marked(r.params.as_ref()) {
+                    tail_trades.extend(ids);
+                } else {
+                    answer_trades.extend(ids);
+                }
+            }
+            Some(DataResponse::Quotes(r)) if !marked(r.params.as_ref()) => {
+                answer_quotes.extend(r.data.iter().map(|quote| quote.ts_init.as_u64()));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(answer_trades, ["t1", "t2", "replayed-a", "replayed-b"]);
+    assert_eq!(
+        answer_quotes,
+        [t("09:59:00.010"), t("10:00:01"), t("10:00:43")],
+    );
+    assert_eq!(tail_trades, ["live-b"]);
+    let terminal = envelopes.last().unwrap();
+    assert!(terminal.completed());
+    assert_eq!(terminal.failure_reason(), None);
+}
+
+/// Answers the client legs of `held` as Databento legs read to their replay's completion at
+/// 10:00:43.5: its trades `trades` and one quote at 10:00:01.
+#[cfg(feature = "streaming")]
+fn answer_held_legs(held: &HeldOnCatalog, trades: &'static [(&'static str, &'static str)]) {
+    for (kind, _, _, leg_id) in client_legs(&held.fixture) {
+        let rows = if kind == "trades" {
+            LegRows::Trades(trades)
+        } else {
+            LegRows::Quotes(&["10:00:01"])
+        };
+        held.answer_leg(leg_id, rows, edge_ns("10:00:43.500"));
+    }
+}
+
+/// The records of `held`'s live tail, in order: `T<id>` for a trade, `Q<ts_init>` for a quote.
+#[cfg(feature = "streaming")]
+fn tail_records(held: &HeldOnCatalog) -> Vec<String> {
+    use nautilus_common::messages::data::PARAMS_LIVE_TAIL;
+
+    let marked = |params: Option<&Params>| {
+        params.is_some_and(|params| params.get_bool(PARAMS_LIVE_TAIL) == Some(true))
+    };
+    let mut records = Vec::new();
+    for envelope in held.saver.get_messages() {
+        match envelope.response() {
+            Some(DataResponse::Trades(r)) if marked(r.params.as_ref()) => {
+                records.extend(r.data.iter().map(|trade| format!("T{}", trade.trade_id)));
+            }
+            Some(DataResponse::Quotes(r)) if marked(r.params.as_ref()) => {
+                records.extend(
+                    r.data
+                        .iter()
+                        .map(|quote| format!("Q{}", quote.ts_init.as_u64())),
+                );
+            }
+            _ => {}
+        }
+    }
+    records
+}
+
+/// The one seam line among `logs` of `held`'s request.
+#[cfg(feature = "streaming")]
+fn seam_line(held: &HeldOnCatalog, logs: &[(log::Level, String)]) -> String {
+    let prefix = format!(
+        "Live tail seam of {} for the request {}",
+        held.fixture.instrument_id, held.request_id
+    );
+    let lines: Vec<&String> = logs
+        .iter()
+        .filter(|(_, line)| line.starts_with(&prefix))
+        .map(|(_, line)| line)
+        .collect();
+    let [line] = lines.as_slice() else {
+        panic!("one seam line: {lines:?}");
+    };
+    (*line).clone()
+}
+
+/// An open session's held request whose legs report where their records reach (10:00:43.5):
+/// its answer's quotes run to that end, so its held quotes the answer covers are cut. The held
+/// records arrive as a quote (10:00:39, the first, opening the gate), a trade (10:00:40), a quote
+/// (10:00:40.5), a trade (10:00:41), a quote (10:00:41.5), a trade (10:00:44) and a quote
+/// (10:00:44.5); the answer's last trade (10:00:42) cuts the held trades at 10:00:40 and
+/// 10:00:41. Only the held quotes after the last of them go out, in order with the kept trade;
+/// the seam line counts the quotes delivered and dropped.
+#[cfg(feature = "streaming")]
+#[rstest]
+fn test_held_request_whose_legs_report_their_reach_cuts_the_quotes_before_the_last_dropped_trade(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+) {
+    let _ = stub_msgbus;
+    super::clients::capture_engine_logs();
+    let t = edge_ns;
+    let held = HeldOnCatalog::new(audusd_sim, client_id, "held-quotes-cut", &json!({}), false);
+
+    held.live_quote("10:00:39");
+    held.live_trade("10:00:40", "live-a");
+    held.live_quote("10:00:40.500");
+    held.live_trade("10:00:41", "live-b");
+    held.live_quote("10:00:41.500");
+    held.live_trade("10:00:44", "live-c");
+    held.live_quote("10:00:44.500");
+    answer_held_legs(
+        &held,
+        &[
+            ("10:00:06", "t2"),
+            ("10:00:40", "replayed-a"),
+            ("10:00:41", "replayed-b"),
+            ("10:00:42", "replayed-c"),
+        ],
+    );
+
+    let terminal = held.saver.get_messages().last().cloned().unwrap();
+    assert!(terminal.completed());
+    assert_eq!(terminal.failure_reason(), None);
+    assert_eq!(
+        tail_records(&held),
+        [
+            format!("Q{}", t("10:00:41.500")),
+            "Tlive-c".to_owned(),
+            format!("Q{}", t("10:00:44.500")),
+        ],
+    );
+    let seam = seam_line(&held, &super::clients::take_engine_logs());
+    assert!(
+        seam.contains("the cut dropped 2 held trades and kept 1, the first kept ")
+            && seam.contains("; 2 held quotes delivered and 2 dropped;"),
+        "{seam}"
+    );
+}
+
+/// An open session's held request whose legs report where their records reach (10:00:43.5),
+/// with no held trade received by then (one at 10:00:45): admitted with no trade overlap, and as
+/// the cut dropped no held trade, its held quotes received at or before that end (10:00:39,
+/// 10:00:43) are cut and the later one (10:00:46) goes out after the held trade.
+#[cfg(feature = "streaming")]
+#[rstest]
+fn test_held_request_admitted_without_overlap_cuts_the_quotes_through_its_real_end(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+) {
+    let _ = stub_msgbus;
+    super::clients::capture_engine_logs();
+    let t = edge_ns;
+    let held = HeldOnCatalog::new(audusd_sim, client_id, "held-no-overlap", &json!({}), false);
+
+    held.live_quote("10:00:39");
+    held.live_quote("10:00:43");
+    held.live_trade("10:00:45", "live-a");
+    held.live_quote("10:00:46");
+    answer_held_legs(&held, &[("10:00:06", "t2"), ("10:00:42", "replayed-b")]);
+
+    let terminal = held.saver.get_messages().last().cloned().unwrap();
+    assert!(terminal.completed());
+    assert_eq!(terminal.failure_reason(), None);
+    assert_eq!(
+        tail_records(&held),
+        ["Tlive-a".to_owned(), format!("Q{}", t("10:00:46"))],
+    );
+    let logs = super::clients::take_engine_logs();
+    assert!(
+        logs.iter()
+            .any(|(_, line)| line.contains("no trade overlap")),
+        "{logs:?}"
+    );
+    let seam = seam_line(&held, &logs);
+    assert!(
+        seam.contains("the cut dropped 0 held trades and kept 1, the first kept ")
+            && seam.contains("; 1 held quotes delivered and 2 dropped;"),
+        "{seam}"
+    );
+}
+
+/// A `hold_live` request with `hold_live_close` (a closed session), planned on a catalog, sends
+/// its client legs at once, as before, without `hold_live_to_completion`.
+#[cfg(feature = "streaming")]
+#[rstest]
+fn test_closed_session_held_request_sends_its_client_legs_at_once(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+) {
+    let _ = stub_msgbus;
+    let t = edge_ns;
+    let held = HeldOnCatalog::new(
+        audusd_sim,
+        client_id,
+        "held-closed",
+        &json!({ "hold_live_close": t("09:30:00") }),
+        false,
+    );
+
+    assert_eq!(
+        leg_windows(&client_legs(&held.fixture)),
+        [
+            ("trades", t("10:00:00"), t("10:00:20")),
+            ("quotes", t("10:00:00"), t("10:00:20")),
+        ],
+    );
+    assert_eq!(held.legs_to_completion(), [false, false]);
+    assert!(held.saver.get_messages().is_empty());
+}
+
+/// A `hold_live` request in an open session that sets `update_catalog` is refused before anything
+/// is dispatched: its answer can end after its `end`, so a write-back would claim its window.
+#[cfg(feature = "streaming")]
+#[rstest]
+fn test_held_request_in_an_open_session_refuses_update_catalog(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+) {
+    let _ = stub_msgbus;
+    let held = HeldOnCatalog::new(
+        audusd_sim,
+        client_id,
+        "held-update-catalog",
+        &json!({ "update_catalog": true }),
+        false,
+    );
+
+    let envelopes = held.saver.get_messages();
+    let [terminal] = envelopes.as_slice() else {
+        panic!("one terminal: {envelopes:?}");
+    };
+    assert!(terminal.completed());
+    assert_eq!(
+        terminal.failure_reason(),
+        Some(
+            "Cannot hold the live data of a `hold_live` request: in an open session its answer \
+             can end after its `end`, so it cannot set `update_catalog`"
+        ),
+    );
+    held.live_quote("10:00:39");
+    assert!(held.fixture.recorder.borrow().is_empty());
+}
+
+/// A `hold_live` request in an open session whose catalog leg fails while its client legs wait
+/// for its hold's first live record (its trade files unreadable) sends no client leg: its hold is
+/// dropped, its client legs end unsent, and it fails with one terminal through the ordinary
+/// path, naming the catalog's failure and the legs not sent. A live record after it sends
+/// nothing and is no longer held.
+#[cfg(feature = "streaming")]
+#[rstest]
+fn test_held_request_failing_before_its_first_live_record_sends_no_client_leg(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+) {
+    let _ = stub_msgbus;
+    let held = HeldOnCatalog::new(audusd_sim, client_id, "held-fails", &json!({}), true);
+
+    let envelopes = held.saver.get_messages();
+    let [terminal] = envelopes.as_slice() else {
+        panic!("one terminal: {envelopes:?}");
+    };
+    assert!(terminal.completed());
+    let reason = terminal.failure_reason().unwrap();
+    assert!(
+        reason.ends_with(&format!(
+            "; Did not send the 2 client legs of the request {}: it ended before its hold's \
+             first live record",
+            held.request_id,
+        )),
+        "{reason}"
+    );
+
+    held.live_trade("10:00:41", "live-a");
+    assert!(held.fixture.recorder.borrow().is_empty());
+    let cache = Rc::clone(held.fixture.engine.borrow().cache());
+    let cached = cache
+        .borrow()
+        .trades(&held.fixture.instrument_id)
+        .unwrap_or_default()
+        .iter()
+        .map(|trade| trade.trade_id.to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(cached, ["live-a"]);
+}
+
 const TRADE_HISTORY: &[(u64, u64, &str)] = &[(1_000, 1_000, "trade-1"), (2_000, 2_000, "trade-2")];
 const TIME_BAR_TRADE_HISTORY: &[(u64, u64, &str)] = &[
     (500_000_000, 500_000_000, "trade-1"),
@@ -7281,4 +13698,352 @@ fn test_time_bar_close_order_uses_subscription_source_after_warmup(
         engine.is_time_bar_close_before_data(&handler, |_| false),
         subscribe_to_ticks,
     );
+}
+
+fn session_windows() -> HashMap<BarAggregation, BarSessionWindow> {
+    let window = |time_zone: &str, open, close| BarSessionWindow {
+        time_zone: time_zone.to_owned(),
+        open: Duration::from_mins(open),
+        close: Duration::from_mins(close),
+    };
+    HashMap::from([
+        (
+            BarAggregation::SessionNewYork,
+            window("America/New_York", 570, 960),
+        ),
+        (
+            BarAggregation::SessionLondon,
+            window("Europe/London", 480, 990),
+        ),
+        (BarAggregation::SessionAsia, window("Asia/Tokyo", 540, 900)),
+    ])
+}
+
+/// The bars published of `spec` (`(close, volume)`) and the volumes of the open ones published at
+/// the takeover: a request left one open with 1000 at 1 s before `close`, its live subscription took
+/// the builder over at `taken_over` and one live trade of 2000 came 2 s after `close`; through
+/// `until`, all from `close` in milliseconds.
+fn bars_taken_over(
+    (instrument, client_id, venue): (CurrencyPair, ClientId, Venue),
+    (spec, close): (&str, u64),
+    (taken_over, until): (i64, i64),
+    delay_micros: u64,
+) -> (Vec<(u64, Quantity)>, Vec<Quantity>) {
+    let at = |ms: i64| close.checked_add_signed(ms * 1_000_000).unwrap();
+    let instrument_id = instrument.id;
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    let cache: Rc<RefCell<Cache>> = Rc::new(RefCell::new(Cache::default()));
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::CurrencyPair(instrument))
+        .unwrap();
+    let mut config = with_new_york_session(DataEngineConfig {
+        time_bars_build_with_no_updates: false,
+        forming_bar_interval_ms: Some(100),
+        time_bars_build_delay: delay_micros,
+        ..DataEngineConfig::default()
+    });
+    config.time_bars_origin_offset.insert(
+        BarAggregation::Day,
+        Duration::from_secs(18 * 3_600) - Duration::from_nanos(1),
+    );
+    config.time_bars_session_windows = session_windows();
+    let engine_clock = Rc::clone(&clock) as Rc<RefCell<dyn Clock>>;
+    let mut data_engine = DataEngine::new(engine_clock, Rc::clone(&cache), Some(config));
+    let recorder: Rc<RefCell<Vec<DataCommand>>> = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        Rc::new(RefCell::new(VirtualClock::new())),
+        cache,
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut data_engine,
+    );
+    let bar_type = BarType::from(format!("{instrument_id}-{spec}-LAST-INTERNAL").as_str());
+    let (handler, bars) = get_typed_message_saving_handler::<Bar>(None);
+    msgbus::subscribe_bars(switchboard::get_bars_topic(bar_type).into(), handler, None);
+    let (handler, forming) = get_typed_message_saving_handler::<Bar>(None);
+    let topic = switchboard::get_bars_forming_topic(bar_type);
+    msgbus::subscribe_bars(topic.into(), handler, None);
+    let advance_to = |ms: i64| {
+        let now = clock.borrow().timestamp_ns().as_u64();
+        advance_clock_and_dispatch(&clock, at(ms) - now);
+    };
+
+    advance_to(-500);
+    let request_id = UUID4::new();
+    let params: Params = serde_json::from_value(json!({
+        "bar_types": [bar_type.to_string()],
+        "update_subscriptions": true,
+    }))
+    .unwrap();
+    data_engine.execute(DataCommand::Request(RequestCommand::Trades(
+        RequestTrades::new(
+            instrument_id,
+            None,
+            None,
+            None,
+            Some(client_id),
+            request_id,
+            UnixNanos::default(),
+            Some(params.clone()),
+        ),
+    )));
+    let history = make_trade(instrument_id, "0.65000", 1_000, "historical-1", at(-1_000));
+    data_engine.response(DataResponse::Trades(TradesResponse::new(
+        request_id,
+        client_id,
+        instrument_id,
+        vec![history],
+        None,
+        None,
+        UnixNanos::from(at(-500)),
+        Some(params),
+    )));
+
+    advance_to(taken_over);
+    data_engine.execute(DataCommand::Subscribe(SubscribeCommand::Bars(
+        SubscribeBars::new(
+            bar_type,
+            Some(client_id),
+            Some(venue),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ),
+    )));
+    let open = forming
+        .get_messages()
+        .iter()
+        .map(|bar| bar.volume)
+        .collect();
+    advance_to(2_000);
+    let live = make_trade(instrument_id, "0.65000", 2_000, "live-1", at(2_000));
+    data_engine.process_data(Data::Trade(live));
+    advance_to(until);
+    let closed = bars
+        .get_messages()
+        .iter()
+        .map(|bar| (bar.ts_init.as_u64(), bar.volume))
+        .collect();
+    (closed, open)
+}
+
+/// A trade a millisecond before New York opens, one as it opens and one at each side of the close: whether its
+/// live subscription builds the bar or a request does, only the two inside the session are in it.
+#[rstest]
+#[case::subscribed(false)]
+#[case::requested(true)]
+fn test_session_bar_leaves_out_what_trades_outside_its_hours(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+    #[case] requested: bool,
+    #[values(LeftOpen, RightOpen)] interval: BarIntervalType,
+) {
+    const HOUR: u64 = 3_600_000_000_000;
+    let _ = stub_msgbus;
+    // 1970-01-02 09:30 and 16:00 in New York
+    let (open, close) = (38 * HOUR + HOUR / 2, 45 * HOUR);
+    let instrument_id = audusd_sim.id;
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    let cache: Rc<RefCell<Cache>> = Rc::new(RefCell::new(Cache::default()));
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
+        .unwrap();
+    let config = DataEngineConfig {
+        time_bars_build_with_no_updates: false,
+        time_bars_session_windows: session_windows(),
+        time_bars_interval_type: interval,
+        ..DataEngineConfig::default()
+    };
+    let engine_clock = Rc::clone(&clock) as Rc<RefCell<dyn Clock>>;
+    let mut data_engine = DataEngine::new(engine_clock, Rc::clone(&cache), Some(config));
+    let recorder: Rc<RefCell<Vec<DataCommand>>> = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        Rc::new(RefCell::new(VirtualClock::new())),
+        Rc::clone(&cache),
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut data_engine,
+    );
+    let bar_type =
+        BarType::from(format!("{instrument_id}-1-SESSION_NEW_YORK-LAST-INTERNAL").as_str());
+    let trades = [
+        (1_000, open - 1_000_000),
+        (2_000, open),
+        (4_000, close - 1),
+        (8_000, close),
+    ]
+    .map(|(size, at)| make_trade(instrument_id, "0.65000", size, &at.to_string(), at));
+
+    if requested {
+        let request_id = UUID4::new();
+        let params: Params = serde_json::from_value(json!({
+            "bar_types": [bar_type.to_string()],
+            "update_subscriptions": true,
+        }))
+        .unwrap();
+        data_engine.execute(DataCommand::Request(RequestCommand::Trades(
+            RequestTrades::new(
+                instrument_id,
+                None,
+                None,
+                None,
+                Some(client_id),
+                request_id,
+                UnixNanos::default(),
+                Some(params.clone()),
+            ),
+        )));
+        data_engine.response(DataResponse::Trades(TradesResponse::new(
+            request_id,
+            client_id,
+            instrument_id,
+            trades.to_vec(),
+            None,
+            None,
+            UnixNanos::from(close),
+            Some(params),
+        )));
+    } else {
+        advance_clock_and_dispatch(&clock, open - HOUR);
+        data_engine.execute(DataCommand::Subscribe(SubscribeCommand::Bars(
+            SubscribeBars::new(
+                bar_type,
+                Some(client_id),
+                Some(venue),
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ),
+        )));
+
+        for trade in trades {
+            let now = clock.borrow().timestamp_ns().as_u64();
+            // The final in-session tick reaches the builder before its timer fires.
+            advance_clock_and_dispatch(&clock, (trade.ts_init.as_u64() - 1) - now);
+            data_engine.process_data(Data::Trade(trade));
+        }
+    }
+
+    let bars: Vec<_> = cache
+        .borrow()
+        .bars(&bar_type)
+        .unwrap_or_default()
+        .iter()
+        .map(|bar| (bar.ts_init.as_u64(), bar.volume))
+        .collect();
+    assert_eq!(bars, [(close - 1, Quantity::from(6_000))]);
+}
+
+/// What the takeover publishes as the open bar: the request's, while it is still open; one it has
+/// closed is not sent again, and none is sent empty.
+fn still_open(open: bool) -> Vec<Quantity> {
+    if open {
+        vec![Quantity::from(1_000)]
+    } else {
+        Vec::new()
+    }
+}
+
+/// A time bar a request left open closes with its own trade alone and is published once, whether
+/// its live subscription takes it over before its close or after: a minute, a session day that
+/// closes 1 ns before 18:00 New York, and each session of a day in its own zone, which the engine's
+/// is not. The minute after it holds the live trade alone, which is in no session.
+#[rstest]
+#[case::inside_the_minute("1-MINUTE", 3_660_000_000_000, -200, 60_000, &[1_000, 2_000])]
+#[case::after_the_minute("1-MINUTE", 3_660_000_000_000, 1_000, 60_000, &[1_000, 2_000])]
+#[case::inside_the_day("1-DAY", 169_199_999_999_999, -200, 60_000, &[1_000])]
+#[case::after_the_day("1-DAY", 169_199_999_999_999, 1_000, 60_000, &[1_000])]
+#[case::inside_new_york("1-SESSION_NEW_YORK", 161_999_999_999_999, -200, 60_000, &[1_000])]
+#[case::after_new_york("1-SESSION_NEW_YORK", 161_999_999_999_999, 1_000, 60_000, &[1_000])]
+#[case::inside_london("1-SESSION_LONDON", 142_199_999_999_999, -200, 60_000, &[1_000])]
+#[case::after_london("1-SESSION_LONDON", 142_199_999_999_999, 1_000, 60_000, &[1_000])]
+#[case::inside_asia("1-SESSION_ASIA", 107_999_999_999_999, -200, 60_000, &[1_000])]
+#[case::after_asia("1-SESSION_ASIA", 107_999_999_999_999, 1_000, 60_000, &[1_000])]
+fn test_time_bar_taken_over_closes_at_its_own_close(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+    #[case] spec: &str,
+    #[case] close: u64,
+    #[case] taken_over: i64,
+    #[case] until: i64,
+    #[case] volumes: &[u64],
+) {
+    let _ = stub_msgbus;
+    let (bars, open) = bars_taken_over(
+        (audusd_sim, client_id, venue),
+        (spec, close),
+        (taken_over, until),
+        0,
+    );
+    let expected: Vec<_> = (0..)
+        .zip(volumes)
+        .map(|(index, volume)| (close + index * 60_000_000_000, Quantity::from(*volume)))
+        .collect();
+    assert_eq!(bars, expected);
+    assert_eq!(open, still_open(taken_over < 0));
+}
+
+#[rstest]
+fn test_takeover_during_build_delay_keeps_the_pending_close(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let close = 3_660_000_000_000;
+    let (bars, open) = bars_taken_over(
+        (audusd_sim, client_id, venue),
+        ("1-MINUTE", close),
+        (200, 60_500),
+        500_000,
+    );
+    assert_eq!(open, still_open(true));
+    assert_eq!(
+        bars,
+        [
+            (close + 500_000_000, Quantity::from(1_000)),
+            (close + 60_500_000_000, Quantity::from(2_000)),
+        ]
+    );
+}
+
+/// A range bar has no close to pass: the builder taken over goes on with the live trades, until
+/// its daily boundary. The boundary passed before the takeover closes it there.
+#[rstest]
+#[case::before_the_boundary(3_660_000_000_000, &[])]
+#[case::after_the_boundary(169_200_000_000_000, &[1_000])]
+fn test_range_bar_taken_over_carries_over_until_its_boundary(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+    #[case] close: u64,
+    #[case] volumes: &[u64],
+) {
+    let _ = stub_msgbus;
+    let (bars, open) = bars_taken_over(
+        (audusd_sim, client_id, venue),
+        ("40-RANGE", close),
+        (1_000, 60_000),
+        0,
+    );
+    let expected: Vec<_> = volumes
+        .iter()
+        .map(|volume| (close, Quantity::from(*volume)))
+        .collect();
+    assert_eq!(bars, expected);
+    assert_eq!(open, still_open(volumes.is_empty()));
 }

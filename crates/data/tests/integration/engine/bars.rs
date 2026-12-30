@@ -17,6 +17,7 @@ use ahash::AHashSet;
 use indexmap::IndexMap;
 use jiff::Timestamp;
 use nautilus_common::timer::TimeEventCallback;
+use nautilus_core::datetime::NANOSECONDS_IN_MILLISECOND;
 use nautilus_data::engine::bar::BarAggregationSnapshot;
 use nautilus_model::enums::BarIntervalType;
 
@@ -1657,6 +1658,10 @@ fn test_request_time_bar_boundary_assignment(
     let instrument_id = audusd_sim.id;
     let venue = instrument_id.venue;
     let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    // The engine clock reads the request's own time when it is dispatched
+    let _ = clock
+        .borrow_mut()
+        .advance_time(UnixNanos::from(12_000_000_000), true);
     let cache = Rc::new(RefCell::new(Cache::default()));
     cache
         .borrow_mut()
@@ -1799,45 +1804,64 @@ fn test_request_time_bar_boundary_assignment(
         }
     }
 
-    let (close, volume) = match interval {
-        BarIntervalType::LeftOpen => ("102.00000", 3),
-        BarIntervalType::RightOpen => ("100.00000", 1),
+    // A left-open bar holds the samples stamped at its 11 s close (the close stays armed until a
+    // later sample or the end); the first of them ends a right-open bar and opens the next. The
+    // end, the dispatch time (12 s), fires the 12 s close: for a left-open interval the advance
+    // sample's bar, or a flat bar without it
+    let last = if advance { "103.00000" } else { "102.00000" };
+    let closing_at = |open: &str, high: &str, close: &str, volume: u64, close_ns: u64| {
+        let ts_event = if timestamp_on_close {
+            close_ns
+        } else {
+            close_ns - 1_000_000_000
+        };
+        Bar::new(
+            bar_type,
+            Price::from(open),
+            Price::from(high),
+            Price::from(open),
+            Price::from(close),
+            Quantity::from(volume),
+            UnixNanos::from(ts_event),
+            UnixNanos::from(close_ns),
+        )
     };
-
-    let ts_event = if timestamp_on_close {
-        11_000_000_000
-    } else {
-        10_000_000_000
+    let expected = match interval {
+        BarIntervalType::LeftOpen => vec![
+            closing_at(last, last, last, u64::from(advance), 12_000_000_000),
+            closing_at("100.00000", "102.00000", "102.00000", 3, 11_000_000_000),
+        ],
+        BarIntervalType::RightOpen => vec![
+            closing_at(
+                "101.00000",
+                last,
+                last,
+                2 + u64::from(advance),
+                12_000_000_000,
+            ),
+            closing_at("100.00000", "100.00000", "100.00000", 1, 11_000_000_000),
+        ],
     };
-
-    let expected = Bar::new(
-        bar_type,
-        Price::from("100.00000"),
-        Price::from(close),
-        Price::from("100.00000"),
-        Price::from(close),
-        Quantity::from(volume),
-        UnixNanos::from(ts_event),
-        UnixNanos::from(11_000_000_000),
-    );
-    let bars: Vec<_> = cache.borrow().bars(&bar_type).unwrap();
-    assert_eq!(bars, vec![expected]);
+    assert_eq!(cache.borrow().bars(&bar_type), Some(expected));
 }
 
 #[rstest]
-#[case::right_open(BarIntervalType::RightOpen, ("102.00000", 3, 12_000_000_000))]
-#[case::left_open(BarIntervalType::LeftOpen, ("103.00000", 4, 12_000_000_000))]
+#[case::right_open(BarIntervalType::RightOpen)]
+#[case::left_open(BarIntervalType::LeftOpen)]
 fn test_request_time_bar_boundary_finalizes_sources_before_dependents(
     audusd_sim: CurrencyPair,
     stub_msgbus: Rc<RefCell<MessageBus>>,
     client_id: ClientId,
     venue: Venue,
     #[case] interval: BarIntervalType,
-    #[case] expected: (&str, u64, u64),
 ) {
     let _ = stub_msgbus;
     let instrument_id = audusd_sim.id;
     let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    // The engine clock reads the request's own time when it is dispatched
+    let _ = clock
+        .borrow_mut()
+        .advance_time(UnixNanos::from(20_000_000_000), true);
     let cache = Rc::new(RefCell::new(Cache::default()));
     cache
         .borrow_mut()
@@ -1864,9 +1888,11 @@ fn test_request_time_bar_boundary_finalizes_sources_before_dependents(
         &recorder,
         &mut engine,
     );
-    let source = BarType::from(format!("{instrument_id}-1-SECOND-LAST-INTERNAL").as_str());
-    let target =
-        BarType::from(format!("{instrument_id}-2-SECOND-LAST-INTERNAL@1-SECOND-INTERNAL").as_str());
+    // At a shared close the dependent's timer name sorts first, so only the link fires the source
+    let source = BarType::from(format!("{instrument_id}-2-SECOND-LAST-INTERNAL").as_str());
+    let target = BarType::from(
+        format!("{instrument_id}-10-SECOND-LAST-INTERNAL@2-SECOND-INTERNAL").as_str(),
+    );
     let request_id = UUID4::new();
     let params: Params = serde_json::from_value(json!({
         "bar_types": [target.to_string(), source.to_string()],
@@ -1881,7 +1907,7 @@ fn test_request_time_bar_boundary_finalizes_sources_before_dependents(
         None,
         Some(client_id),
         request_id,
-        UnixNanos::from(12_000_000_000),
+        UnixNanos::from(20_000_000_000),
         Some(params),
     );
     engine
@@ -1890,9 +1916,9 @@ fn test_request_time_bar_boundary_finalizes_sources_before_dependents(
 
     let trades: Vec<_> = [
         (10_500_000_000_u64, "100.00000"),
-        (11_000_000_000, "101.00000"),
-        (11_500_000_000, "102.00000"),
-        (12_000_000_000, "103.00000"),
+        (12_000_000_000, "101.00000"),
+        (15_500_000_000, "102.00000"),
+        (20_000_000_000, "103.00000"),
     ]
     .into_iter()
     .enumerate()
@@ -1911,31 +1937,43 @@ fn test_request_time_bar_boundary_finalizes_sources_before_dependents(
     })
     .collect();
 
-    engine.response(DataResponse::Trades(TradesResponse::new(
-        request_id,
-        client_id,
-        instrument_id,
-        trades,
+    // A completed envelope certifies that the answer holds every record of its window
+    engine.response_envelope(DataResponseEnvelope::new(
+        DataResponse::Trades(TradesResponse::new(
+            request_id,
+            client_id,
+            instrument_id,
+            trades,
+            None,
+            None,
+            UnixNanos::from(20_000_000_000),
+            None,
+        )),
+        true,
         None,
-        None,
-        UnixNanos::from(12_000_000_000),
-        None,
-    )));
+    ));
 
-    let (close, volume, ts_event) = expected;
-
+    // The end, the dispatch time (20 s), fires the 20 s closes: the 2-second source first, so a
+    // left-open source's 20 s bar (103) is in the 10-second bar, with the 12 s (100, 101) and
+    // 16 s (102) bars. The 20 s trade opens a right-open source's next bar, outside the 10 seconds
+    let (last, volume) = match interval {
+        BarIntervalType::LeftOpen => ("103.00000", 4),
+        BarIntervalType::RightOpen => ("102.00000", 3),
+    };
     let expected = Bar::new(
         target.standard(),
         Price::from("100.00000"),
-        Price::from(close),
+        Price::from(last),
         Price::from("100.00000"),
-        Price::from(close),
+        Price::from(last),
         Quantity::from(volume),
-        UnixNanos::from(ts_event),
-        UnixNanos::from(12_000_000_000),
+        UnixNanos::from(20_000_000_000),
+        UnixNanos::from(20_000_000_000),
     );
-    let bars: Vec<_> = cache.borrow().bars(&target.standard()).unwrap();
-    assert_eq!(bars, vec![expected]);
+    assert_eq!(
+        cache.borrow().bars(&target.standard()),
+        Some(vec![expected])
+    );
 }
 
 #[rstest]
@@ -2070,6 +2108,610 @@ fn test_request_time_bar_boundary_replays_warmup_before_final_close(
     let bars: Vec<_> = cache.borrow().bars(&bar_type).unwrap();
     assert_eq!(bars, vec![expected, historical]);
     assert_eq!(saver.get_messages(), vec![expected]);
+}
+
+#[rstest]
+fn test_subscribe_range_bars_aggregates_trades(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+    let cache: Rc<RefCell<Cache>> = Rc::new(RefCell::new(Cache::default()));
+
+    let instrument_id = audusd_sim.id;
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
+        .unwrap();
+
+    let mut data_engine = DataEngine::new(clock, Rc::clone(&cache), None);
+    let test_clock: Rc<RefCell<VirtualClock>> = Rc::new(RefCell::new(VirtualClock::new()));
+    let recorder: Rc<RefCell<Vec<DataCommand>>> = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        test_clock,
+        Rc::clone(&cache),
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut data_engine,
+    );
+
+    // A range of 10 price increments
+    let bar_type = BarType::from(format!("{instrument_id}-10-RANGE-LAST-INTERNAL").as_str());
+    data_engine.execute(DataCommand::Subscribe(SubscribeCommand::Bars(
+        SubscribeBars::new(
+            bar_type,
+            Some(client_id),
+            Some(venue),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ),
+    )));
+
+    let make_trade = |price: &str, ts: u64, trade_id: &str| {
+        TradeTick::new(
+            instrument_id,
+            Price::from(price),
+            Quantity::from("1000"),
+            AggressorSide::Buy,
+            TradeId::new(trade_id),
+            UnixNanos::from(ts),
+            UnixNanos::from(ts),
+        )
+    };
+
+    data_engine.process_data(Data::Trade(make_trade("0.65000", 1_000, "t1")));
+    data_engine.process_data(Data::Trade(make_trade("0.65010", 2_000, "t2")));
+    assert!(cache.borrow().bar(&bar_type).is_none());
+
+    data_engine.process_data(Data::Trade(make_trade("0.65011", 3_000, "t3")));
+
+    assert_eq!(
+        cache.borrow().bar(&bar_type).copied(),
+        Some(Bar::new(
+            bar_type,
+            Price::from("0.65000"),
+            Price::from("0.65010"),
+            Price::from("0.65000"),
+            Price::from("0.65010"),
+            Quantity::from("2000"),
+            UnixNanos::from(3_000),
+            UnixNanos::from(3_000),
+        ))
+    );
+}
+
+#[rstest]
+fn test_subscribe_range_bars_completes_forming_bar_at_session_boundary(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    let cache: Rc<RefCell<Cache>> = Rc::new(RefCell::new(Cache::default()));
+
+    let instrument_id = audusd_sim.id;
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
+        .unwrap();
+
+    let mut data_engine = DataEngine::new(
+        Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
+        Rc::clone(&cache),
+        Some(with_new_york_session(DataEngineConfig::default())),
+    );
+    let test_clock: Rc<RefCell<VirtualClock>> = Rc::new(RefCell::new(VirtualClock::new()));
+    let recorder: Rc<RefCell<Vec<DataCommand>>> = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        test_clock,
+        Rc::clone(&cache),
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut data_engine,
+    );
+
+    let bar_type = BarType::from(format!("{instrument_id}-10-RANGE-LAST-INTERNAL").as_str());
+    data_engine.execute(DataCommand::Subscribe(SubscribeCommand::Bars(
+        SubscribeBars::new(
+            bar_type,
+            Some(client_id),
+            Some(venue),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ),
+    )));
+
+    data_engine.process_data(Data::Trade(TradeTick::new(
+        instrument_id,
+        Price::from("0.65000"),
+        Quantity::from("1000"),
+        AggressorSide::Buy,
+        TradeId::new("t1"),
+        UnixNanos::from(1_000),
+        UnixNanos::from(1_000),
+    )));
+
+    // 18:00 America/New_York on 1970-01-01 (EST)
+    let boundary = UnixNanos::from(23 * 3_600 * 1_000_000_000_u64);
+    let events = clock.borrow_mut().advance_time(boundary, true);
+    let handlers = clock.borrow().match_handlers(events);
+    for handler in handlers {
+        handler.callback.call(handler.event);
+    }
+
+    assert_eq!(
+        cache.borrow().bar(&bar_type).copied(),
+        Some(Bar::new(
+            bar_type,
+            Price::from("0.65000"),
+            Price::from("0.65000"),
+            Price::from("0.65000"),
+            Price::from("0.65000"),
+            Quantity::from("1000"),
+            boundary,
+            boundary,
+        ))
+    );
+}
+
+#[rstest]
+fn test_subscribe_range_inclusive_bars_discards_forming_bar_at_session_boundary(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+    let cache: Rc<RefCell<Cache>> = Rc::new(RefCell::new(Cache::default()));
+
+    let instrument_id = audusd_sim.id;
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
+        .unwrap();
+
+    let mut data_engine = DataEngine::new(
+        clock,
+        Rc::clone(&cache),
+        Some(with_new_york_session(DataEngineConfig::default())),
+    );
+    let test_clock: Rc<RefCell<VirtualClock>> = Rc::new(RefCell::new(VirtualClock::new()));
+    let recorder: Rc<RefCell<Vec<DataCommand>>> = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        test_clock,
+        Rc::clone(&cache),
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut data_engine,
+    );
+
+    let bar_type =
+        BarType::from(format!("{instrument_id}-10-RANGE_INCLUSIVE-LAST-INTERNAL").as_str());
+    data_engine.execute(DataCommand::Subscribe(SubscribeCommand::Bars(
+        SubscribeBars::new(
+            bar_type,
+            Some(client_id),
+            Some(venue),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ),
+    )));
+
+    let make_trade = |price: &str, ts: u64, trade_id: &str| {
+        TradeTick::new(
+            instrument_id,
+            Price::from(price),
+            Quantity::from("1000"),
+            AggressorSide::Buy,
+            TradeId::new(trade_id),
+            UnixNanos::from(ts),
+            UnixNanos::from(ts),
+        )
+    };
+
+    // 18:00 America/New_York on 1970-01-01 (EST)
+    let boundary = 23 * 3_600 * 1_000_000_000_u64;
+    data_engine.process_data(Data::Trade(make_trade("0.65000", 1_000, "t1")));
+    data_engine.process_data(Data::Trade(make_trade("0.65009", 2_000, "t2")));
+
+    // The boundary discards the forming bar: a range measured across it would complete here
+    data_engine.process_data(Data::Trade(make_trade("0.65010", boundary, "t3")));
+    assert!(cache.borrow().bar(&bar_type).is_none());
+
+    data_engine.process_data(Data::Trade(make_trade("0.65020", boundary + 1_000, "t4")));
+
+    assert_eq!(
+        cache.borrow().bar(&bar_type).copied(),
+        Some(Bar::new(
+            bar_type,
+            Price::from("0.65010"),
+            Price::from("0.65020"),
+            Price::from("0.65010"),
+            Price::from("0.65020"),
+            Quantity::from("2000"),
+            UnixNanos::from(boundary + 1_000),
+            UnixNanos::from(boundary + 1_000),
+        ))
+    );
+}
+
+#[derive(Debug, PartialEq)]
+enum Delivery {
+    Trade {
+        trade_id: TradeId,
+        cached_bar_ts: Option<UnixNanos>,
+    },
+    Bar(UnixNanos),
+}
+
+/// Subscribes trades and bars at the default priority, as an actor does, and records the order
+/// in which they are delivered with the cached bar seen by each trade.
+fn record_deliveries(
+    cache: &Rc<RefCell<Cache>>,
+    instrument_id: InstrumentId,
+    bar_type: BarType,
+) -> Rc<RefCell<Vec<Delivery>>> {
+    let deliveries = Rc::new(RefCell::new(Vec::new()));
+
+    let trade_deliveries = Rc::clone(&deliveries);
+    let trade_cache = Rc::clone(cache);
+    let trade_handler = TypedHandler::from(move |trade: &TradeTick| {
+        let cached_bar_ts = trade_cache.borrow().bar(&bar_type).map(|bar| bar.ts_event);
+        trade_deliveries.borrow_mut().push(Delivery::Trade {
+            trade_id: trade.trade_id,
+            cached_bar_ts,
+        });
+    });
+    let trades_topic = switchboard::get_trades_topic(instrument_id);
+    msgbus::subscribe_trades(trades_topic.into(), trade_handler, None);
+
+    let bar_deliveries = Rc::clone(&deliveries);
+    let bar_handler = TypedHandler::from(move |bar: &Bar| {
+        bar_deliveries
+            .borrow_mut()
+            .push(Delivery::Bar(bar.ts_event));
+    });
+    let bars_topic = switchboard::get_bars_topic(bar_type);
+    msgbus::subscribe_bars(bars_topic.into(), bar_handler, None);
+
+    deliveries
+}
+
+fn bar_test_engine(
+    audusd_sim: CurrencyPair,
+    client_id: ClientId,
+    venue: Venue,
+    config: DataEngineConfig,
+) -> (DataEngine, Rc<RefCell<Cache>>) {
+    let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+    let cache: Rc<RefCell<Cache>> = Rc::new(RefCell::new(Cache::default()));
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
+        .unwrap();
+
+    let mut data_engine = DataEngine::new(
+        clock,
+        Rc::clone(&cache),
+        Some(with_new_york_session(config)),
+    );
+    let test_clock: Rc<RefCell<VirtualClock>> = Rc::new(RefCell::new(VirtualClock::new()));
+    let recorder: Rc<RefCell<Vec<DataCommand>>> = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        test_clock,
+        Rc::clone(&cache),
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut data_engine,
+    );
+    (data_engine, cache)
+}
+
+fn subscribe_bars(
+    data_engine: &mut DataEngine,
+    bar_type: BarType,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    data_engine.execute(DataCommand::Subscribe(SubscribeCommand::Bars(
+        SubscribeBars::new(
+            bar_type,
+            Some(client_id),
+            Some(venue),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ),
+    )));
+}
+
+fn audusd_trade(instrument_id: InstrumentId, price: &str, ts: u64, trade_id: &str) -> TradeTick {
+    TradeTick::new(
+        instrument_id,
+        Price::from(price),
+        Quantity::from("1000"),
+        AggressorSide::Buy,
+        TradeId::new(trade_id),
+        UnixNanos::from(ts),
+        UnixNanos::from(ts),
+    )
+}
+
+fn delivered_trade(trade_id: &str, cached_bar_ts: Option<u64>) -> Delivery {
+    Delivery::Trade {
+        trade_id: TradeId::new(trade_id),
+        cached_bar_ts: cached_bar_ts.map(UnixNanos::from),
+    }
+}
+
+#[rstest]
+fn test_range_inclusive_bar_publishes_after_its_completing_trade(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let instrument_id = audusd_sim.id;
+    let (mut data_engine, cache) =
+        bar_test_engine(audusd_sim, client_id, venue, DataEngineConfig::default());
+    let bar_type =
+        BarType::from(format!("{instrument_id}-10-RANGE_INCLUSIVE-LAST-INTERNAL").as_str());
+    subscribe_bars(&mut data_engine, bar_type, client_id, venue);
+    let deliveries = record_deliveries(&cache, instrument_id, bar_type);
+
+    data_engine.process_data(Data::Trade(audusd_trade(
+        instrument_id,
+        "0.65000",
+        1_000,
+        "t1",
+    )));
+    data_engine.process_data(Data::Trade(audusd_trade(
+        instrument_id,
+        "0.65009",
+        2_000,
+        "t2",
+    )));
+    data_engine.process_data(Data::Trade(audusd_trade(
+        instrument_id,
+        "0.65011",
+        3_000,
+        "t3",
+    )));
+
+    assert_eq!(
+        *deliveries.borrow(),
+        vec![
+            delivered_trade("t1", None),
+            delivered_trade("t2", None),
+            delivered_trade("t3", None),
+            Delivery::Bar(UnixNanos::from(3_000)),
+        ]
+    );
+    assert_eq!(
+        cache.borrow().bar(&bar_type).copied(),
+        Some(Bar::new(
+            bar_type,
+            Price::from("0.65000"),
+            Price::from("0.65011"),
+            Price::from("0.65000"),
+            Price::from("0.65011"),
+            Quantity::from("3000"),
+            UnixNanos::from(3_000),
+            UnixNanos::from(3_000),
+        ))
+    );
+}
+
+#[rstest]
+fn test_range_bar_publishes_before_its_completing_trade(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let instrument_id = audusd_sim.id;
+    let (mut data_engine, cache) =
+        bar_test_engine(audusd_sim, client_id, venue, DataEngineConfig::default());
+    let bar_type = BarType::from(format!("{instrument_id}-10-RANGE-LAST-INTERNAL").as_str());
+    subscribe_bars(&mut data_engine, bar_type, client_id, venue);
+    let deliveries = record_deliveries(&cache, instrument_id, bar_type);
+
+    data_engine.process_data(Data::Trade(audusd_trade(
+        instrument_id,
+        "0.65000",
+        1_000,
+        "t1",
+    )));
+    data_engine.process_data(Data::Trade(audusd_trade(
+        instrument_id,
+        "0.65010",
+        2_000,
+        "t2",
+    )));
+    data_engine.process_data(Data::Trade(audusd_trade(
+        instrument_id,
+        "0.65011",
+        3_000,
+        "t3",
+    )));
+
+    assert_eq!(
+        *deliveries.borrow(),
+        vec![
+            delivered_trade("t1", None),
+            delivered_trade("t2", None),
+            Delivery::Bar(UnixNanos::from(3_000)),
+            delivered_trade("t3", Some(3_000)),
+        ]
+    );
+}
+
+#[rstest]
+#[case::disabled(None)]
+#[case::enabled(Some(150))]
+fn test_range_forming_bar_publication(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+    #[case] forming_bar_interval_ms: Option<u64>,
+) {
+    let _ = stub_msgbus;
+    let instrument_id = audusd_sim.id;
+    let config = DataEngineConfig::builder()
+        .maybe_forming_bar_interval_ms(forming_bar_interval_ms)
+        .build();
+    let (mut engine, cache) = bar_test_engine(audusd_sim, client_id, venue, config);
+    let bar_type = BarType::from(format!("{instrument_id}-10-RANGE-LAST-INTERNAL").as_str());
+    subscribe_bars(&mut engine, bar_type, client_id, venue);
+
+    let closed_topic = switchboard::get_bars_topic(bar_type);
+    let forming_topic = switchboard::get_bars_forming_topic(bar_type);
+    let deliveries = Rc::new(RefCell::new(Vec::new()));
+    for topic in [closed_topic, forming_topic] {
+        let deliveries = Rc::clone(&deliveries);
+        let handler =
+            TypedHandler::from(move |bar: &Bar| deliveries.borrow_mut().push((topic, *bar)));
+        msgbus::subscribe_bars(topic.into(), handler, None);
+    }
+
+    let price = Price::from("0.65000");
+    let high = Price::from("0.65010");
+    let close = Price::from("0.65005");
+    let overshoot = Price::from("0.65011");
+    let ns = |ms: u64| (1000 + ms) * NANOSECONDS_IN_MILLISECOND;
+    let enabled = forming_bar_interval_ms.is_some();
+
+    for (ms, price, id, snapshots) in [
+        (0, price, "open", 1),
+        (0, price, "intra", 1),
+        (50, high, "throttled", 1),
+        (160, close, "due", 2),
+    ] {
+        engine.process_data(Data::Trade(audusd_trade(
+            instrument_id,
+            &price.to_string(),
+            ns(ms),
+            id,
+        )));
+        assert_eq!(
+            deliveries.borrow().len(),
+            if enabled { snapshots } else { 0 }
+        );
+        assert_eq!(cache.borrow().bar_count(&bar_type), 0);
+    }
+
+    // The next trade closes the current bar and immediately opens a new one.
+    engine.process_data(Data::Trade(audusd_trade(
+        instrument_id,
+        "0.65011",
+        ns(170),
+        "roll",
+    )));
+    // This earlier timestamp is ignored while the new bar has exactly one update.
+    engine.process_data(Data::Trade(audusd_trade(
+        instrument_id,
+        "0.65009",
+        ns(165),
+        "stale",
+    )));
+
+    let snapshot = |open, high, low, close, volume: u64, ms| {
+        let timestamp = UnixNanos::from(ns(ms));
+        Bar::new(
+            bar_type,
+            open,
+            high,
+            low,
+            close,
+            Quantity::from(volume),
+            timestamp,
+            timestamp,
+        )
+    };
+    let completed = snapshot(price, high, price, close, 4000, 170);
+    let expected = if enabled {
+        vec![
+            (forming_topic, snapshot(price, price, price, price, 1000, 0)),
+            // A forming bar's `ts_event` is its first update's time, its `ts_init` its latest's
+            (
+                forming_topic,
+                Bar {
+                    ts_event: UnixNanos::from(ns(0)),
+                    ..snapshot(price, high, price, close, 4000, 160)
+                },
+            ),
+            (closed_topic, completed),
+            (
+                forming_topic,
+                snapshot(overshoot, overshoot, overshoot, overshoot, 1000, 170),
+            ),
+        ]
+    } else {
+        vec![(closed_topic, completed)]
+    };
+    assert_eq!(*deliveries.borrow(), expected);
+    assert_eq!(cache.borrow().bar_count(&bar_type), 1);
+    assert_eq!(cache.borrow().bar(&bar_type), Some(&completed));
+}
+
+#[rstest]
+fn test_volume_forming_bar_reopens_at_same_timestamp(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let instrument_id = audusd_sim.id;
+    let config = DataEngineConfig::builder()
+        .forming_bar_interval_ms(150)
+        .build();
+    let (mut engine, cache) = bar_test_engine(audusd_sim, client_id, venue, config);
+    let bar_type = BarType::from(format!("{instrument_id}-5000-VOLUME-LAST-INTERNAL").as_str());
+    subscribe_bars(&mut engine, bar_type, client_id, venue);
+
+    let (handler, snapshots) = get_typed_message_saving_handler::<Bar>(None);
+    let topic = switchboard::get_bars_forming_topic(bar_type);
+    msgbus::subscribe_bars(topic.into(), handler, None);
+
+    let ts = NANOSECONDS_IN_MILLISECOND;
+    let first = audusd_trade(instrument_id, "0.65000", ts, "first");
+    engine.process_data(Data::Trade(first));
+    assert_eq!(snapshots.get_messages().len(), 1);
+
+    // The next trade completes the bar and leaves the same OHLCV and timestamp in the new one.
+    let mut rollover = audusd_trade(instrument_id, "0.65000", ts, "rollover");
+    rollover.size = Quantity::from(5000);
+    engine.process_data(Data::Trade(rollover));
+
+    let snapshots = snapshots.get_messages();
+    assert_eq!(snapshots.len(), 2);
+    assert_eq!(snapshots[0], snapshots[1]);
+    assert_eq!(cache.borrow().bar_count(&bar_type), 1);
 }
 
 #[rstest]
@@ -2528,4 +3170,151 @@ fn test_bar_aggregation_rejects_invalid_time_parameters(
 
     assert_eq!(request_error.to_string(), expected);
     assert_eq!(subscribe_error.to_string(), expected);
+}
+
+#[derive(Debug)]
+struct RangeObserver {
+    core: nautilus_common::actor::DataActorCore,
+    seen: Rc<RefCell<Vec<String>>>,
+}
+
+nautilus_common::nautilus_actor!(RangeObserver);
+impl nautilus_common::actor::DataActor for RangeObserver {}
+
+#[rstest]
+#[case::exclusive("RANGE", ["t1", "t2", "bar", "t3"])]
+#[case::inclusive("RANGE_INCLUSIVE", ["t1", "t2", "t3", "bar"])]
+fn test_queued_range_close_orders_the_breaking_trade(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+    #[case] aggregation: &str,
+    #[case] expected: [&str; 4],
+) {
+    let _ = stub_msgbus;
+    let instrument = audusd_sim.id;
+    let (mut engine, cache) =
+        bar_test_engine(audusd_sim, client_id, venue, DataEngineConfig::default());
+    let bar_type = BarType::from(format!("{instrument}-10-{aggregation}-LAST-INTERNAL").as_str());
+    subscribe_bars(&mut engine, bar_type, client_id, venue);
+
+    let seen = queued_order(&mut engine, cache, bar_type, [1000, 2000, 3000]);
+
+    assert_eq!(seen, expected);
+}
+
+/// A time bar built from ticks, closed by the first tick after its close with its timer not yet
+/// run, reaches a queued recipient before that tick. A tick stamped on the close is in the bar.
+#[rstest]
+fn test_queued_time_close_precedes_the_tick_that_ends_the_bar(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    const SECOND: u64 = 1_000_000_000;
+    let _ = stub_msgbus;
+    let instrument = audusd_sim.id;
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    // Off the grid and past the epoch (a timer started at the epoch takes the clock's time as its
+    // start), so the bar open at the subscription closes at 11 s
+    let _ = clock
+        .borrow_mut()
+        .advance_time(UnixNanos::from(10 * SECOND + SECOND / 4), true);
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
+        .unwrap();
+    let mut engine = DataEngine::new(
+        Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
+        Rc::clone(&cache),
+        Some(DataEngineConfig::default()),
+    );
+    let recorder = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        clock,
+        Rc::clone(&cache),
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut engine,
+    );
+    let bar_type = BarType::from(format!("{instrument}-1-SECOND-LAST-INTERNAL").as_str());
+    subscribe_bars(&mut engine, bar_type, client_id, venue);
+
+    let seen = queued_order(
+        &mut engine,
+        cache,
+        bar_type,
+        [
+            10 * SECOND + SECOND / 2,
+            11 * SECOND,
+            11 * SECOND + SECOND / 2,
+        ],
+    );
+
+    assert_eq!(seen, ["t1", "t2", "bar", "t3"]);
+}
+
+/// Feeds three trades stamped `stamps` under queued callback delivery and returns the order in
+/// which one actor receives them and the closes of `bar_type`.
+fn queued_order(
+    engine: &mut DataEngine,
+    cache: Rc<RefCell<Cache>>,
+    bar_type: BarType,
+    stamps: [u64; 3],
+) -> Vec<String> {
+    use nautilus_common::{
+        actor::{
+            self, DataActor, DataActorConfig, DataActorCore,
+            data_actor::deliver,
+            registry::{deregister_actor, register_actor},
+        },
+        component::Component,
+    };
+
+    let instrument = bar_type.instrument_id();
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let mut observer = RangeObserver {
+        core: DataActorCore::new(DataActorConfig::default()),
+        seen: Rc::clone(&seen),
+    };
+    observer
+        .register(TraderId::test_default(), clock(), cache)
+        .unwrap();
+    observer.start().unwrap();
+    let id = observer.actor_id().inner();
+    register_actor(observer);
+    let _scope = actor::QueuedCallbackScope::enter();
+    msgbus::subscribe_trades(
+        switchboard::get_trades_topic(instrument).into(),
+        TypedHandler::from(move |trade: &TradeTick| {
+            assert!(deliver(id, trade, |actor: &mut RangeObserver, tick| {
+                actor.seen.borrow_mut().push(tick.trade_id.to_string());
+            }));
+        }),
+        None,
+    );
+    msgbus::subscribe_bars(
+        switchboard::get_bars_topic(bar_type).into(),
+        TypedHandler::from(move |bar: &Bar| {
+            assert!(deliver(id, bar, |actor: &mut RangeObserver, _| {
+                actor.seen.borrow_mut().push("bar".to_string());
+            }));
+        }),
+        None,
+    );
+    for ((price, trade), ts) in [("0.65000", "t1"), ("0.65009", "t2"), ("0.65011", "t3")]
+        .into_iter()
+        .zip(stamps)
+    {
+        engine.process_data(Data::Trade(audusd_trade(instrument, price, ts, trade)));
+    }
+    assert!(seen.borrow().is_empty());
+    while actor::drain_callbacks(1).unwrap() {}
+    deregister_actor(&id);
+    seen.take()
 }

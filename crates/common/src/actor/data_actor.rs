@@ -2787,6 +2787,14 @@ pub trait DataActor {
 
     /// Request historical [`QuoteTick`] data for the given `instrument_ids`.
     ///
+    /// With `params["bar_types"]` the engine also builds those bars from the quotes and adds
+    /// them to the cache, as for a trades request (see [`Self::request_trades`], also for
+    /// `update_subscriptions`): on the request's own clock, each close firing before the first
+    /// quote after it, and at an answer that completes with no failure reason, with no `limit`
+    /// or filter expression and not a bare response, the closes up to `min(end, the engine
+    /// clock's time when the request was dispatched)`. A part of its window that no source
+    /// covers fails the request, as for a trades request.
+    ///
     /// # Errors
     ///
     /// Returns an error if input parameters are invalid.
@@ -2819,6 +2827,214 @@ pub trait DataActor {
 
     /// Request historical [`TradeTick`] data for the given `instrument_ids`.
     ///
+    /// With `params["quotes"] = true` the data engine also answers the instrument's
+    /// [`QuoteTick`]s from the catalog that holds its trades (and from its client where that
+    /// catalog's files do not cover the window: below), merged with the trades in one time
+    /// order: by `ts_init`, a quote before a trade at an equal stamp. The answer arrives as typed
+    /// parts under the request's ID, one per run of quotes or of trades, in that order
+    /// (`on_historical_quotes`, `on_historical_trades`); the last part is a trades part, empty
+    /// when the order ends with quotes, and it completes the request. With `interleave` (below),
+    /// a run of quotes is also split where a bar goes out between two of its quotes. Without the parameter, or
+    /// with `false`, the request is answered as before.
+    ///
+    /// The engine refuses such a request before dispatching anything, with one terminal
+    /// envelope naming the reason, when: `quotes` is not a boolean; the client is external; the
+    /// request is a leg of a `RequestJoin`; it sets continuous-future, time-range, `schema` or
+    /// `skip_catalog_data` params; no catalog is registered, or the engine is built without
+    /// `streaming`; or it names more than one instrument.
+    ///
+    /// With `params["quotes_at"] = "unsided_trades"` as well, the answer keeps only the quotes a
+    /// reader of its unsided trades needs: for each trade without an aggressor (`NoAggressor`),
+    /// its instrument's last quote before it in the merged order (a quote at the trade's own
+    /// stamp included), once however many such trades follow that quote; and each instrument's
+    /// last quote of the answer. So a handler that reads the last quote it was given when such a
+    /// trade arrives reads the quote it reads without the parameter, and ends holding the same
+    /// last quote. Every trade is given as without it, in the same order; each quote kept goes
+    /// out at its place among them, so a run of trades is split only where one sits (or where a
+    /// part reaches its row count). A quote whose place falls in a part already sent goes out
+    /// before the next. The quotes left out also go to no cache and no aggregator. The engine
+    /// refuses such a request before dispatching anything, with one terminal envelope naming
+    /// the reason, when: the value is not `"unsided_trades"`; the request is not a trades
+    /// request that sets `quotes`; a bar type in its `bar_types` is not priced from `LAST`
+    /// (its builder reads every quote); or it has no `start` (its bar clock would start at the
+    /// answer's first record, which may be a quote it leaves out). Without the parameter every
+    /// quote is given.
+    ///
+    /// Coverage is the catalog's file intervals, not the rows they hold. Each part of the window
+    /// the catalog's trade files or its quote files do not cover is asked of the request's
+    /// client for both feeds, a trades request and a quotes request over that part; their rows
+    /// are merged with the catalog's in the same order, and the request completes once every
+    /// one of them has answered. When no catalog covers any of the window, the whole window is
+    /// such a part. Over such a part the catalog's rows are kept, and a client's rows of a feed
+    /// only where the catalog's files lack that feed, so no record is delivered twice. When no
+    /// client resolves, the request fails: its reason names the
+    /// first such part and the feeds the catalog lacks there, the records that exist are still
+    /// delivered, and no close fires after the last of them. A client that fails either ask
+    /// fails the request with its reason, the same way.
+    ///
+    /// With `params["bar_types"]`, and without `interleave`, the engine also builds those bars
+    /// and adds them to the cache; the requester is given the trades as before. The request's
+    /// own aggregators (for those kept with `update_subscriptions`, see below) compute as a
+    /// subscription's do, on a clock of their own that the engine drives as a backtest drives
+    /// its clock, from
+    /// the request's `start` (its first trade without one). Before each trade, every time bar
+    /// close and every `RANGE` daily boundary due strictly before it fires, in time order, so its
+    /// bar is in the cache before the trade is fed; a close at a trade's own instant fires after
+    /// every trade of that instant (a left-open bar; a trade stamped at a right-open bar's close
+    /// ends that bar first). A time bar built from another time bar of the request closes
+    /// after that source at one instant, so the source's bar is in it. A time-range pipeline
+    /// (`time_range_generator`) runs one such clock across its child requests. When the answer
+    /// completes with no failure reason and the request names no `limit`, the closes up to
+    /// `min(end, the engine clock's time when the request was dispatched)` (that time without an
+    /// `end`) fire after the last trade, none later; for a time-range pipeline once, after its
+    /// last child. An answer with a failure reason, a failed child, or a request with a `limit`
+    /// fires no close after its last trade.
+    ///
+    /// Those closes need an answer holding every record of its window, so such a request fails
+    /// when a part of its window has no source: a part no catalog file holds when no client
+    /// resolves, or the part after the last child of a time-range pipeline whose durations run
+    /// out before its end. The failure reason names the first such part, the records that
+    /// exist are still delivered, and no close fires after the last of them. A client's answer,
+    /// empty or not, is a source, and so is a completed answer with no records and no failure
+    /// reason. A request that names a `limit`, a filter expression (`filter_expr`) or a
+    /// time-range pipeline's `point_data` (whose children ask single instants), or that its
+    /// client answers with a bare response (`DataEngine::response`, which certifies no coverage;
+    /// for a time-range pipeline, to any of its child requests), closes nothing after its last
+    /// record; it completes with no failure reason.
+    ///
+    /// With `params["update_subscriptions"] = true` the request's aggregators are kept under
+    /// their bar types and outlive it. Such a request is refused while one of them runs, for a
+    /// subscription or for a request in flight; an existing one is reused, only its time zone
+    /// checked. They build in historical mode, each on a clock of its own whose timer its first
+    /// record starts, on a grid from that record: a close fires when a later record reaches the
+    /// aggregator, so a close at a record's own instant waits for a later record, and their bars
+    /// go to the cache (with `interleave`, to the answer: below). A time bar a later request
+    /// reuses keeps its clock, so the interval the previous request left forming closes in the
+    /// next answer, on the same grid. When the answer completes with no failure reason, each
+    /// aggregator fires the closes due through `min(end, the engine clock's time)` (that time
+    /// without an `end`) before the request ends; then a close at its last record's instant
+    /// fires. An aggregator stays idle in historical mode until a subscription to its bar type
+    /// takes it over: set up as a live subscription's, on the engine clock, its grid from the
+    /// engine clock's time. A subscription made while the answer is in flight is held back: its
+    /// live records are held and, at the request's end, fed to the aggregator still in
+    /// historical mode (their bars go to the cache), before it is taken over. An unsubscribe of
+    /// the bar type removes an idle kept aggregator.
+    ///
+    /// With `params["interleave"] = true` and `params["bar_types"]`, the engine answers the
+    /// trades together with the bars it builds from them, in the order a subscriber running
+    /// live would have been given them: typed parts under the request's ID, trades parts
+    /// (`on_historical_trades`) and bars parts (`on_historical_bars`), the last a trades part,
+    /// possibly empty, that completes the request. A bar a trade completes comes before that
+    /// trade, except a `RANGE_INCLUSIVE` bar, which contains its completing trade and comes
+    /// after it.
+    ///
+    /// The request's own aggregators compute as a subscription's do, on a clock of their own that
+    /// the engine drives as a backtest drives its clock (aggregators kept with
+    /// `update_subscriptions`: at the end of this paragraph). It starts at the request's `start` (at its first trade without one), so a
+    /// calendar grid such as a 2-DAY bar's is anchored there. Before each trade, every time bar
+    /// close and every `RANGE` daily boundary (at its configured origin offset) due strictly
+    /// before it fires, in time order, two at one instant in timer name order (`RANGE` before
+    /// time bars, time bars in bar type order), and its bar comes before the trade; a close at
+    /// a trade's own instant fires after every trade of that instant, so that trade is in the
+    /// closing bar (a left-open bar; a trade stamped at a right-open bar's close ends that bar
+    /// first and opens the next). With `quotes` the same step comes before each quote: the bars
+    /// due strictly before a quote come before it, each a part of its own, so a run of quotes is split
+    /// there, and a close at a quote's own instant fires after it. The quotes build no bar
+    /// (every bar type admitted is fed by trades): they only move the request's clock. When
+    /// the answer completes with no failure reason and the request names no `limit`, the
+    /// closes up to `min(end, the engine clock's time when the request was dispatched)` (that
+    /// time without an `end`) fire after the last trade (with `quotes`, after the last quote or
+    /// trade), each bar a part of its own, and none later. An answer with a failure reason, or
+    /// a request with a `limit`, fires no close after its last trade. As without `interleave`,
+    /// a part of the window that no source covers fails the request, its existing trades and
+    /// the bars before its last trade still delivered, the last trades part carrying the
+    /// reason; and a request with a filter expression, or answered by a bare response,
+    /// completes but closes nothing after its last record. Aggregators kept with
+    /// `update_subscriptions` (above) fire, before each trade (with `quotes`, each quote), the
+    /// closes due strictly before it, one aggregator after the other in the order below, and
+    /// their bars come before it, as above; a close at its own instant fires after it.
+    ///
+    /// Bars of different types that one trade completes come in the order live publishes them,
+    /// whatever the order of `bar_types`: in the string order of their bar types (the trades
+    /// topic calls their aggregators in handler ID order, `BarTradeHandler|<bar type>`), the
+    /// `RANGE_INCLUSIVE` ones after the trade in that same order (a trade completes no
+    /// left-open time bar). Each bar is a part of its own, in the order the aggregators
+    /// produced it, and enters the cache just before publication of its part. Synchronous
+    /// subscribers see bars through that part. Queued actor callbacks can see later bars in
+    /// the cache and should use the response itself for event-time data. Trades enter the cache as for
+    /// an ordinary trades request, when the engine receives the envelope holding them, before
+    /// its first part is delivered: a handler may find later trades of that envelope in the
+    /// cache (with `quotes`, later trades of the same run; the quotes of a quotes part enter the
+    /// cache just before it). Without `bar_types`, or with an empty list, the parameter is
+    /// not read, whatever its value, and changes nothing, on a request of any kind; without
+    /// the parameter, or with `false`, the request is answered as before.
+    ///
+    /// Only bars built directly from the request's own trades can be given in that order, so
+    /// the engine refuses an `interleave` request that asks bar types before dispatching
+    /// anything, with one terminal envelope naming the reason, when: `interleave` is not a
+    /// boolean; the request is not a trades request (a quotes or bars request that sets it);
+    /// the client is external; the request is already a leg of a `RequestJoin`; it sets
+    /// continuous-future or time-range params; it names more than one instrument; or a bar type
+    /// in `bar_types` is not fed by its trades: a composite (built from other bars, at any
+    /// depth), a bar type built from quotes (also with `quotes`), or one of another instrument.
+    /// The engine names the first such bar type. A `bar_types` that does not parse, or that
+    /// names an externally aggregated bar type, fails before dispatch with the error it gets
+    /// without `interleave`, unless a refusal above comes first. A `RequestJoin` naming an
+    /// admitted `interleave` request that is already dispatched is refused instead, with one
+    /// terminal envelope for the join naming the request; the request is not joined and is
+    /// answered as described here. Only `RequestJoin` is checked: the engine's low-level
+    /// pipeline registration (`new_request_pipeline`, `register_request_pipeline_leg`) must not
+    /// be given the ID of a request that set `interleave`. A client's direct answer and a
+    /// catalog's answer with any client gaps are served; with `quotes`, the quotes parts go out in
+    /// the merged order between the trades and bars parts.
+    ///
+    /// With `params["hold_live"] = true` on such a request (`interleave`, `bar_types` and
+    /// `update_subscriptions`) on a live clock, the engine holds every live trade and quote of
+    /// its instrument from the moment it receives the request, in arrival order, before its
+    /// cache and any topic: no handler, indicator or bar builder sees them (instrument status is
+    /// not held). When the answer completes with no failure reason it is admitted when, with a
+    /// trade held, its last trade's exchange time (`PARAMS_LAST_TRADE_EXCHANGE_TS`) is at or
+    /// after the first held trade's `ts_event`; or, with none held, when the request gave the
+    /// venue's close (`params["hold_live_close"]`, UNIX nanoseconds, for a closed session) and
+    /// the answer's `end` is at or after it or the answer was not clamped
+    /// (`PARAMS_AVAILABLE_END`). Otherwise it is refused: the request fails with a reason
+    /// naming the answer's real end, the first held trade and the held counts. An admitted
+    /// answer's trades go out as without the parameter; then one trades part with no records
+    /// and `PARAMS_LIVE_TAIL`, which does not complete the request (`on_data_response` sees it
+    /// with `completed() == false`); then the held trades whose `ts_event` is after that exchange
+    /// time and every held quote, in arrival order, as further trades, quotes and bars parts
+    /// built as the answer's are (the kept builders still in historical mode); then the closes
+    /// due through the engine clock's time; then the terminal part. Each part after the first
+    /// marked one carries `PARAMS_LIVE_TAIL` too. Live data then flows as always. A request
+    /// that fails, or whose answer is refused, drops what was held. The engine refuses such a
+    /// request before dispatching anything, with one terminal envelope naming the reason, when:
+    /// `hold_live` is not a boolean; the engine's clock is virtual; the request does not set
+    /// `interleave`, `bar_types` and `update_subscriptions`; `hold_live_close` is not an
+    /// integer; without `hold_live_close` it sets `update_catalog`; or its instrument is held
+    /// for another request, or has a live trades or quotes subscription in the engine.
+    ///
+    /// Without `hold_live_close` (an open session), the engine holds as above and plans the
+    /// request at once, but sends its client legs only when the hold receives its first live
+    /// record, a trade or a quote; there is no deadline. Each leg reads on past the request's
+    /// `end` to its source's own "caught up" event, so the answer can end later, where the
+    /// earliest of its legs reaches; it then first sends one trades part with no records
+    /// carrying that end as `PARAMS_PLANNED_END`, which does not complete the request. When its
+    /// legs report that end (`PARAMS_REPLAY_END`), a trade held is required to be reached only
+    /// when it was received by the answer's end; with none so received and some record held,
+    /// the answer is admitted on the order of the legs' gate. Its quotes then run to that end
+    /// too, so a held quote is delivered only when it arrived after the last held trade the cut
+    /// dropped, or, with none dropped, when it was received after that end. An answer whose
+    /// legs report no such end is admitted and delivered as above. When its trades carry the
+    /// exchange's time (`ts_event_source` or `client_ts_event_source` is `"exchange"`), the
+    /// trades at its last trade's exchange time come from one side only: the held trades there
+    /// when their total size is larger than the answer's there, which are then not delivered;
+    /// otherwise the answer's, as above.
+    ///
+    /// Limits: live, the order of a timer and a trade at the same instant is not defined. Bars
+    /// never delivered do not reach the cache. A failure with no answer delivers no bar: its
+    /// clean-up completes none. With `quotes` and `update_subscriptions` the same split of a run
+    /// of quotes applies.
+    ///
     /// # Errors
     ///
     /// Returns an error if input parameters are invalid.
@@ -2850,6 +3066,17 @@ pub trait DataActor {
     }
 
     /// Request historical [`Bar`] data for the given `bar_types`.
+    ///
+    /// With `params["bar_types"]` the engine also builds those bars from the requested bars and
+    /// adds them to the cache, as for a trades request (see [`Self::request_trades`], also for
+    /// `update_subscriptions`): on the request's own clock, a close at a bar's stamp
+    /// firing after that bar, so the bar is in it. A continuous-future request
+    /// (`continuous_future_transitions`) runs one such clock across its segments; a segment
+    /// change only sets the price adjustment applied to the records fed after it, so a bar open
+    /// at the change continues; the closes up to its end fire once, when its last segment
+    /// completes with no failure reason. As for a trades request, a `limit`, a filter
+    /// expression or a bare response (to the request, or to one of its segments' child
+    /// requests) leaves nothing closed after its last record.
     ///
     /// With `update_subscriptions` set in `params`, live bars of the requested time bar types wait
     /// until the request completes and then follow its completion hook.

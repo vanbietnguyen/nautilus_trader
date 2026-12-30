@@ -39,7 +39,7 @@ use std::{
 
 use ahash::AHashMap;
 use datafusion::arrow::{
-    array::{ArrayRef, BooleanArray, DictionaryArray},
+    array::{ArrayRef, AsArray, BooleanArray, DictionaryArray, StringArray},
     compute::{concat_batches, filter_record_batch, not},
     datatypes::{DataType, Field, Int32Type, Schema, SchemaRef},
     error::ArrowError,
@@ -142,6 +142,31 @@ pub(crate) fn staged_metadata_data_type() -> DataType {
 
 pub(crate) fn staged_metadata_array<'a>(values: impl IntoIterator<Item = &'a str>) -> ArrayRef {
     Arc::new(values.into_iter().collect::<DictionaryArray<Int32Type>>())
+}
+
+// Joins staged batches into the one a write holds. Arrow keeps the dictionary of every batch it
+// joins, so small batches would each repeat their metadata.
+fn concat_staged_batches(
+    schema: &SchemaRef,
+    batches: &[RecordBatch],
+) -> Result<RecordBatch, ArrowError> {
+    let (schema, columns, _) = concat_batches(schema, batches)?.into_parts();
+    let columns = columns
+        .into_iter()
+        .map(|column| -> ArrayRef {
+            let strings = column
+                .as_dictionary_opt::<Int32Type>()
+                .and_then(|dictionary| dictionary.downcast_dict::<StringArray>());
+
+            match strings {
+                Some(strings) => {
+                    Arc::new(strings.into_iter().collect::<DictionaryArray<Int32Type>>())
+                }
+                None => column,
+            }
+        })
+        .collect();
+    RecordBatch::try_new(schema, columns)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -629,7 +654,7 @@ impl FeatherFile {
             return Ok(());
         }
 
-        let batch = concat_batches(&self.schema, &self.buffer)?;
+        let batch = concat_staged_batches(&self.schema, &self.buffer)?;
         self.buffer.clear();
         self.buffer_rows = 0;
         self.buffer_bytes = 0;
@@ -649,7 +674,7 @@ impl FeatherFile {
             return Ok(());
         }
 
-        let batch = concat_batches(&self.schema, &newest.batches[newest.written..])?;
+        let batch = concat_staged_batches(&self.schema, &newest.batches[newest.written..])?;
         newest.batches.truncate(newest.written);
         newest.unwritten_bytes = 0;
 
@@ -4084,6 +4109,41 @@ mod tests {
             .write_data(Data::BookDeltas(Box::new(deltas)))
             .unwrap();
         writer.flush().unwrap();
+    }
+
+    #[rstest]
+    fn test_joined_batches_hold_their_metadata_once() {
+        let temp_dir = TempDir::new().unwrap();
+        let mut writer = FeatherWriter::new(
+            temp_dir.path().to_path_buf(),
+            WriterClock::Test(Arc::new(AtomicU64::new(0))),
+            RotationConfig::NoRotation,
+            None,
+            None,
+        );
+
+        // With more rows than batches, Arrow does not merge the batches' dictionaries itself
+        for ts in 1..=4 {
+            writer
+                .write_batch(vec![quote_at(ts), quote_at(ts)])
+                .unwrap();
+        }
+
+        writer.close().unwrap();
+
+        let path = feather_files(temp_dir.path(), FEATHER_EXTENSION).remove(0);
+        let batches = StreamReader::try_new(File::open(&path).unwrap(), None).unwrap();
+
+        for batch in batches {
+            let batch = batch.unwrap();
+            let metadata = batch
+                .column_by_name(NAUTILUS_ARROW_METADATA_JSON_COLUMN)
+                .unwrap()
+                .as_dictionary::<Int32Type>();
+            assert_eq!(metadata.values().len(), 1);
+        }
+
+        assert_eq!(read_quotes(&path).len(), 8);
     }
 
     #[rstest]

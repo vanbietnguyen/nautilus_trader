@@ -184,7 +184,10 @@ pub fn get_bar_interval(bar_type: &BarType) -> SignedDuration {
         BarAggregation::Second => SignedDuration::from_secs(step),
         BarAggregation::Minute => SignedDuration::from_mins(step),
         BarAggregation::Hour => SignedDuration::from_hours(step),
-        BarAggregation::Day => duration_days(step),
+        BarAggregation::Day
+        | BarAggregation::SessionNewYork
+        | BarAggregation::SessionLondon
+        | BarAggregation::SessionAsia => duration_days(step),
         BarAggregation::Week => {
             duration_days(step.checked_mul(7).expect("`step` overflows i64 days"))
         }
@@ -263,14 +266,18 @@ pub fn get_time_bar_bounds(
     };
 
     match spec.aggregation {
-        BarAggregation::Day | BarAggregation::Week => {
-            let (span, days_per_period) = if spec.aggregation == BarAggregation::Day {
-                (Span::new().try_days(step).expect("valid day step"), step)
-            } else {
+        BarAggregation::Day
+        | BarAggregation::Week
+        | BarAggregation::SessionNewYork
+        | BarAggregation::SessionLondon
+        | BarAggregation::SessionAsia => {
+            let (span, days_per_period) = if spec.aggregation == BarAggregation::Week {
                 (
                     Span::new().try_weeks(step).expect("valid week step"),
                     step * 7,
                 )
+            } else {
+                (Span::new().try_days(step).expect("valid day step"), step)
             };
 
             let date = if spec.aggregation == BarAggregation::Week {
@@ -444,7 +451,10 @@ fn try_time_interval(step: usize, aggregation: BarAggregation) -> anyhow::Result
         BarAggregation::Hour => SignedDuration::try_from_hours(step_i64).ok_or_else(|| {
             invalid_interval_step(step, aggregation, "step exceeds signed duration range")
         })?,
-        BarAggregation::Day => try_scaled_days(step, aggregation, step_i64, 1)?,
+        BarAggregation::Day
+        | BarAggregation::SessionNewYork
+        | BarAggregation::SessionLondon
+        | BarAggregation::SessionAsia => try_scaled_days(step, aggregation, step_i64, 1)?,
         BarAggregation::Week => try_scaled_days(step, aggregation, step_i64, 7)?,
         BarAggregation::Month => try_scaled_days(step, aggregation, step_i64, 30)?,
         BarAggregation::Year => try_scaled_days(step, aggregation, step_i64, 365)?,
@@ -577,6 +587,15 @@ impl BarSpecification {
             // BAR_SPEC_12_MONTH_LAST constant and OKX yearly candles depend on it
             BarAggregation::Month => Self::validate_periodic_step(step, aggregation, 12, true)?,
             BarAggregation::Day | BarAggregation::Week | BarAggregation::Year => {}
+            BarAggregation::SessionNewYork
+            | BarAggregation::SessionLondon
+            | BarAggregation::SessionAsia => {
+                anyhow::ensure!(
+                    step == 1,
+                    "Invalid step in bar_type.spec.step: {step} for aggregation={aggregation}. \
+                     A session bar covers one day.",
+                );
+            }
             _ => return Ok(()),
         }
 
@@ -638,7 +657,10 @@ impl BarSpecification {
             BarAggregation::Second => SignedDuration::from_secs(step),
             BarAggregation::Minute => SignedDuration::from_mins(step),
             BarAggregation::Hour => SignedDuration::from_hours(step),
-            BarAggregation::Day => duration_days(step),
+            BarAggregation::Day
+            | BarAggregation::SessionNewYork
+            | BarAggregation::SessionLondon
+            | BarAggregation::SessionAsia => duration_days(step),
             BarAggregation::Week => {
                 duration_days(step.checked_mul(7).expect("`step` overflows i64 days"))
             }
@@ -666,6 +688,9 @@ impl BarSpecification {
     ///  - [`BarAggregation::Week`]
     ///  - [`BarAggregation::Month`]
     ///  - [`BarAggregation::Year`]
+    ///  - [`BarAggregation::SessionNewYork`]
+    ///  - [`BarAggregation::SessionLondon`]
+    ///  - [`BarAggregation::SessionAsia`]
     #[must_use]
     pub fn is_time_aggregated(&self) -> bool {
         matches!(
@@ -678,6 +703,9 @@ impl BarSpecification {
                 | BarAggregation::Week
                 | BarAggregation::Month
                 | BarAggregation::Year
+                | BarAggregation::SessionNewYork
+                | BarAggregation::SessionLondon
+                | BarAggregation::SessionAsia
         )
     }
 
@@ -1510,6 +1538,7 @@ mod tests {
 
     use nautilus_core::serialization::msgpack::{FromMsgPack, ToMsgPack};
     use rstest::rstest;
+    use strum::IntoEnumIterator;
 
     use super::*;
     use crate::{
@@ -1907,6 +1936,21 @@ mod tests {
         5,
         "Invalid step in bar_type.spec.step: 5 for aggregation=MONTH. step must evenly divide 12"
     )]
+    #[case(
+        BarAggregation::SessionNewYork,
+        2,
+        "Invalid step in bar_type.spec.step: 2 for aggregation=SESSION_NEW_YORK. A session bar"
+    )]
+    #[case(
+        BarAggregation::SessionLondon,
+        5,
+        "Invalid step in bar_type.spec.step: 5 for aggregation=SESSION_LONDON. A session bar"
+    )]
+    #[case(
+        BarAggregation::SessionAsia,
+        7,
+        "Invalid step in bar_type.spec.step: 7 for aggregation=SESSION_ASIA. A session bar"
+    )]
     fn test_bar_specification_new_checked_invalid_periodic_step(
         #[case] aggregation: BarAggregation,
         #[case] step: usize,
@@ -1931,6 +1975,8 @@ mod tests {
     #[case(BarAggregation::ValueImbalance)]
     #[case(BarAggregation::ValueRuns)]
     #[case(BarAggregation::Renko)]
+    #[case(BarAggregation::Range)]
+    #[case(BarAggregation::RangeInclusive)]
     fn test_bar_specification_new_checked_allows_non_periodic_steps(
         #[case] aggregation: BarAggregation,
     ) {
@@ -2299,6 +2345,89 @@ mod tests {
         );
         assert_eq!(bar_type.aggregation_source(), AggregationSource::External);
         assert_eq!(bar_type, BarType::from(input));
+    }
+
+    #[rstest]
+    fn test_bar_type_parse_range() {
+        let input = "MNQZ5.XCME-40-RANGE-LAST-INTERNAL";
+        let bar_type = BarType::from(input);
+
+        assert_eq!(
+            bar_type.spec(),
+            BarSpecification::new(40, BarAggregation::Range, PriceType::Last)
+        );
+        assert_eq!(bar_type.aggregation_source(), AggregationSource::Internal);
+        assert!(!bar_type.spec().is_time_aggregated());
+        assert_eq!(bar_type.to_string(), input);
+    }
+
+    /// The compiler names no function that has yet to learn a new aggregation.
+    #[rstest]
+    fn test_every_time_aggregation_is_known_to_every_interval_function() {
+        let sessions = [
+            BarAggregation::SessionNewYork,
+            BarAggregation::SessionLondon,
+            BarAggregation::SessionAsia,
+        ];
+        let timed: Vec<_> = BarAggregation::iter()
+            .filter(|aggregation| {
+                BarSpecification::new(1, *aggregation, PriceType::Last).is_time_aggregated()
+            })
+            .collect();
+        let fixed = [
+            BarAggregation::Millisecond,
+            BarAggregation::Second,
+            BarAggregation::Minute,
+            BarAggregation::Hour,
+            BarAggregation::Day,
+            BarAggregation::Week,
+            BarAggregation::Month,
+            BarAggregation::Year,
+        ];
+        assert_eq!(timed, [&fixed[..], &sessions[..]].concat());
+
+        let zone = TimeZone::get("America/New_York").unwrap();
+        let now: Timestamp = "2026-03-08T16:00:00Z".parse().unwrap();
+        let read = |aggregation| {
+            let spec = BarSpecification::new(1, aggregation, PriceType::Last);
+            let bar_type = BarType::new(
+                InstrumentId::from("MNQM6.GLBX"),
+                spec,
+                AggregationSource::Internal,
+            );
+            let interval = get_bar_interval(&bar_type);
+            assert_eq!(spec.timedelta(), interval);
+            assert_eq!(try_time_interval(1, aggregation).unwrap(), interval);
+            let bounds = get_time_bar_bounds(now, &bar_type, None, &zone, None);
+            assert!(bounds.0 < bounds.1);
+            assert!((bounds.1..bounds.2).contains(&now));
+            assert_eq!(BarType::from(bar_type.to_string()), bar_type);
+            (interval, bounds)
+        };
+
+        for aggregation in timed {
+            read(aggregation);
+        }
+
+        for session in sessions {
+            assert!(session.is_session());
+            assert_eq!(read(session), read(BarAggregation::Day));
+        }
+        assert!(!fixed.iter().any(|aggregation| aggregation.is_session()));
+    }
+
+    #[rstest]
+    fn test_bar_type_parse_range_inclusive() {
+        let input = "MNQZ5.XCME-40-RANGE_INCLUSIVE-LAST-INTERNAL";
+        let bar_type = BarType::from(input);
+
+        assert_eq!(
+            bar_type.spec(),
+            BarSpecification::new(40, BarAggregation::RangeInclusive, PriceType::Last)
+        );
+        assert_eq!(bar_type.aggregation_source(), AggregationSource::Internal);
+        assert!(!bar_type.spec().is_time_aggregated());
+        assert_eq!(bar_type.to_string(), input);
     }
 
     #[rstest]

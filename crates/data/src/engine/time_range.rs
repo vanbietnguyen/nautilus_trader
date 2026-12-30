@@ -28,13 +28,16 @@ use serde_json::Value;
 use super::streaming::PARAM_FROM_DAY_START;
 use super::{
     DataEngine, datetime_to_unix_nanos,
-    requests::{remove_request_bar_aggregation_params, request_params},
+    requests::{remove_request_bar_aggregation_params, request_params, uncovered_window_reason},
     responses::{parent_response_params, response_data_count},
 };
 
 pub(super) const TIME_RANGE_GENERATOR: &str = "time_range_generator";
 const TIME_RANGE_DURATIONS_SECONDS: &str = "durations_seconds";
-const TIME_RANGE_POINT_DATA: &str = "point_data";
+pub(super) const TIME_RANGE_POINT_DATA: &str = "point_data";
+/// Why the part of a parent's window after its last child window has no source.
+const PIPELINE_ENDED_SHORT: &str =
+    "its time-range pipeline ended before it, its durations having run out";
 
 #[derive(Clone, Debug)]
 pub(super) struct TimeRangePipelineState {
@@ -226,7 +229,7 @@ impl DataEngine {
             self.abort_time_range_pipeline(parent_id);
 
             if let Some(response) = envelope.response() {
-                self.process_request_bar_aggregation_response(parent_id, response, false);
+                self.process_request_bar_aggregation_response(parent_id, response, false, None);
             }
 
             self.cleanup_request_bar_aggregators(&parent_id);
@@ -309,7 +312,7 @@ impl DataEngine {
         }
 
         self.handle_response_payload(resp);
-        self.process_request_bar_aggregation_response(parent_id, resp, false);
+        self.process_request_bar_aggregation_response(parent_id, resp, false, None);
 
         let mut intermediate =
             DataResponseEnvelope::new(resp.clone(), false, Some(*envelope.correlation_id()))
@@ -352,7 +355,19 @@ impl DataEngine {
             log::error!("Cannot emit empty time-range response for parent {parent_id}");
             return;
         };
-        self.response(response);
+
+        // A parent that builds bars and whose children ended before its end fails, closing nothing
+        if self.request_replays.contains_key(&parent_id)
+            && let Some((start, end)) = state.generator.uncovered()
+        {
+            let reason = uncovered_window_reason(start, end, PIPELINE_ENDED_SHORT);
+            self.process_response_envelope(
+                DataResponseEnvelope::new(response, true, None).with_failure(reason),
+            );
+            return;
+        }
+
+        self.payload_response(response);
     }
 }
 
@@ -425,6 +440,14 @@ impl DefaultTimeRangeGenerator {
             start_ns: request_start_ns,
             end_ns,
         })
+    }
+
+    /// Returns the part of the window after the last child window, when the generator stopped
+    /// before the end (its durations ran out): from where the next child would start to the end.
+    fn uncovered(&self) -> Option<(UnixNanos, UnixNanos)> {
+        let offset = DurationNanos::new(u64::from(self.iteration_index > 0 && !self.point_data));
+        let start = self.prev_request_end_ns.saturating_add(offset);
+        (start <= self.last_end_ns).then_some((start, self.last_end_ns))
     }
 
     fn can_yield_initial_window(&self) -> bool {

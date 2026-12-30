@@ -45,6 +45,37 @@ pub const PARAMS_IS_PARENT: &str = "is_parent";
 
 /// Params key for the contract transitions of a continuous future bar request or subscription.
 pub const PARAMS_CONTINUOUS_FUTURE_TRANSITIONS: &str = "continuous_future_transitions";
+/// Params key of a response whose source had data only up to an earlier end than the request's.
+///
+/// Its value is the source's available end in UNIX nanoseconds, which the source excludes; the
+/// response's `end` is then the instant before it, the last its records can cover. A response
+/// without it ends where its request did.
+pub const PARAMS_AVAILABLE_END: &str = "available_end";
+
+/// Params key of a trades or quotes response whose source read its records on to the source's
+/// own "caught up" event rather than stopping at the request's end.
+///
+/// Its value, in UNIX nanoseconds on the source's clock, is the instant its records reach,
+/// inclusive: it can be later than the request's end, whose `end` the response keeps. A Databento
+/// leg asked with `hold_live_to_completion` reports the later of its last record's `ts_recv` and
+/// its replay's completion time.
+pub const PARAMS_REPLAY_END: &str = "replay_end";
+
+/// Params key of a trades response carrying the exchange time, in UNIX nanoseconds, of the last
+/// trade its source decoded: the time the venue stamped, where the trades' own `ts_event` can be
+/// another (a Databento trade's is the capture server's receive time).
+pub const PARAMS_LAST_TRADE_EXCHANGE_TS: &str = "last_trade_exchange_ts";
+
+/// Params key, `true`, of the parts of a `hold_live` trades request's answer that carry its live
+/// tail: the first such part holds no records and does not complete the request, and every part
+/// after it carries the key too (see `DataActor::request_trades`).
+pub const PARAMS_LIVE_TAIL: &str = "live_tail";
+
+/// Params key of the first part of the answer of a `hold_live` trades request in an open session
+/// whose answer ends after its `end`: where the answer really ends, in UNIX nanoseconds (the
+/// earliest [`PARAMS_REPLAY_END`] of its client legs). That part holds no records and does not
+/// complete the request.
+pub const PARAMS_PLANNED_END: &str = "planned_end";
 
 // Re-exports
 pub use identifiers::{

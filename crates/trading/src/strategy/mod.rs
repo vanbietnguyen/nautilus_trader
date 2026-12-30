@@ -251,8 +251,8 @@ pub trait Strategy: DataActor {
 
     /// Modifies an order.
     ///
-    /// For algorithm orders, the native strategy uses the cached execution client when
-    /// `client_id` is omitted. After dispatch, modifications go through risk even if the
+    /// When `client_id` is omitted, the native strategy routes the command to the execution
+    /// client cached for the order. After dispatch, modifications go through risk even if the
     /// execution client has yet to acknowledge the order.
     ///
     /// A supplied `quantity`, `price`, or `trigger_price` counts as an update if it differs from
@@ -314,6 +314,8 @@ pub trait Strategy: DataActor {
     }
 
     /// Cancels an order.
+    ///
+    /// When `client_id` is `None`, the command is routed to the client cached for the order.
     ///
     /// # Errors
     ///
@@ -548,6 +550,9 @@ pub trait Strategy: DataActor {
     /// Quantities round down to a multiple of the instrument's size increment.
     /// Any remaining dust stays in the position; no order is submitted for dust alone.
     ///
+    /// When `client_id` is `None`, the closing order is routed to the client cached for the
+    /// position's opening order.
+    ///
     /// # Errors
     ///
     /// Returns an error if:
@@ -586,6 +591,9 @@ pub trait Strategy: DataActor {
     ///
     /// Quantities round down to a multiple of the instrument's size increment.
     /// Positions with only dust remain open without an order.
+    ///
+    /// When `client_id` is `None`, the closing order is routed to the client cached for the
+    /// position's opening order.
     ///
     /// # Errors
     ///
@@ -2362,6 +2370,11 @@ where
             .maybe_tags(tags)
             .call()?;
 
+        let client_id = client_id.or_else(|| {
+            core.cache_ref()
+                .client_id(&position.opening_order_id)
+                .copied()
+        });
         self.submit_order(order, Some(position.id), client_id, params)
     }
 
@@ -2403,13 +2416,24 @@ where
 
         let positions_data: Vec<_> = positions_open
             .iter()
-            .map(|p| (p.id, p.instrument_id, p.side, p.quantity, p.is_closed()))
+            .map(|p| {
+                (
+                    p.id,
+                    p.instrument_id,
+                    p.side,
+                    p.quantity,
+                    p.is_closed(),
+                    client_id.or_else(|| cache.client_id(&p.opening_order_id).copied()),
+                )
+            })
             .collect();
         drop(positions_open);
 
         drop(cache);
 
-        for (pos_id, pos_instrument_id, pos_side, pos_quantity, is_closed) in positions_data {
+        for (pos_id, pos_instrument_id, pos_side, pos_quantity, is_closed, client_id) in
+            positions_data
+        {
             if is_closed {
                 continue;
             }
@@ -3407,11 +3431,7 @@ fn order_for_command(
     let algo_id = order.exec_algorithm_id();
     let local_algo_id =
         algo_id.filter(|_| order.is_active_local() && !cache.is_order_dispatched(&client_order_id));
-    let client_id = if algo_id.is_some() {
-        client_id.or_else(|| cache.client_id(&client_order_id).copied())
-    } else {
-        client_id
-    };
+    let client_id = client_id.or_else(|| cache.client_id(&client_order_id).copied());
 
     Ok((order, local_algo_id, client_id))
 }
@@ -11355,5 +11375,291 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    fn add_order_to_cache_with_client(
+        strategy: &TestStrategy,
+        order: &OrderAny,
+        client_id: ClientId,
+    ) {
+        strategy
+            .core
+            .cache_rc()
+            .borrow_mut()
+            .add_order(order.clone(), None, Some(client_id), true)
+            .unwrap();
+    }
+
+    fn register_command_recorder(
+        endpoint: msgbus::MStr<msgbus::Endpoint>,
+        name: &str,
+    ) -> TypedIntoMessageSavingHandler<TradingCommand> {
+        let (handler, messages): (_, TypedIntoMessageSavingHandler<TradingCommand>) =
+            get_typed_into_message_saving_handler(Some(Ustr::from(name)));
+        msgbus::register_trading_command_endpoint(endpoint, handler);
+        messages
+    }
+
+    fn limit_order(
+        client_order_id: ClientOrderId,
+        side: OrderSide,
+        price: &str,
+        contingency: Option<(ContingencyType, Vec<ClientOrderId>)>,
+    ) -> OrderAny {
+        let mut builder = OrderTestBuilder::new(OrderType::Limit);
+        builder
+            .trader_id(TraderId::from("TRADER-001"))
+            .strategy_id(StrategyId::from("TEST-001"))
+            .instrument_id(InstrumentId::from("BTCUSDT.BINANCE"))
+            .client_order_id(client_order_id)
+            .side(side)
+            .price(Price::from(price))
+            .quantity(Quantity::from(100_000))
+            .submit(true);
+
+        if let Some((contingency_type, linked_order_ids)) = contingency {
+            builder
+                .contingency_type(contingency_type)
+                .linked_order_ids(linked_order_ids);
+        }
+        builder.build()
+    }
+
+    fn fill_event(order: &OrderAny, last_qty: Quantity, trade_id: &str) -> OrderEventAny {
+        OrderEventAny::Filled(
+            OrderFilledSpec::builder()
+                .trader_id(order.trader_id())
+                .strategy_id(order.strategy_id())
+                .instrument_id(order.instrument_id())
+                .client_order_id(order.client_order_id())
+                .venue_order_id(VenueOrderId::from("V-CACHED-CLIENT"))
+                .account_id(AccountId::from("ACCOUNT-001"))
+                .trade_id(TradeId::from(trade_id))
+                .order_side(order.order_side())
+                .order_type(order.order_type())
+                .last_qty(last_qty)
+                .last_px(order.price().unwrap())
+                .liquidity_side(LiquiditySide::Maker)
+                .build(),
+        )
+    }
+
+    fn create_contingent_managed_strategy() -> TestStrategy {
+        TestStrategy::new(StrategyConfig {
+            strategy_id: Some(StrategyId::from("TEST-001")),
+            order_id_tag: Some("001".to_string()),
+            manage_contingent_orders: true,
+            ..Default::default()
+        })
+    }
+
+    #[rstest]
+    fn test_contingent_cancel_routes_by_cached_client() {
+        let mut strategy = create_contingent_managed_strategy();
+        register_strategy(&mut strategy);
+        start_strategy(&mut strategy);
+        let exec_messages = register_command_recorder(
+            MessagingSwitchboard::exec_engine_queue_execute(),
+            "ExecEngine.queue_execute",
+        );
+        let broker = ClientId::from("BROKER-A");
+        let parent_id = ClientOrderId::from("O-OCO-PARENT");
+        let sibling_id = ClientOrderId::from("O-OCO-SIBLING");
+        let linked = vec![parent_id, sibling_id];
+        let parent = limit_order(
+            parent_id,
+            OrderSide::Buy,
+            "50000.0",
+            Some((ContingencyType::Oco, linked.clone())),
+        );
+        let sibling = limit_order(
+            sibling_id,
+            OrderSide::Sell,
+            "51000.0",
+            Some((ContingencyType::Oco, linked)),
+        );
+        add_order_to_cache_with_client(&strategy, &parent, broker);
+        add_order_to_cache_with_client(&strategy, &sibling, broker);
+        let event = fill_event(&parent, parent.quantity(), "T-OCO-PARENT");
+        strategy
+            .core
+            .cache_rc()
+            .borrow_mut()
+            .update_order(&event)
+            .unwrap();
+
+        strategy.handle_order_event(event);
+
+        assert!(matches!(
+            exec_messages.get_messages().as_slice(),
+            [TradingCommand::CancelOrder(command)]
+                if command.client_order_id == sibling_id && command.client_id == Some(broker)
+        ));
+    }
+
+    #[rstest]
+    fn test_contingent_modify_routes_by_cached_client() {
+        let mut strategy = create_contingent_managed_strategy();
+        register_strategy(&mut strategy);
+        start_strategy(&mut strategy);
+        let risk_messages = register_command_recorder(
+            MessagingSwitchboard::risk_engine_queue_execute(),
+            "RiskEngine.queue_execute",
+        );
+        let broker = ClientId::from("BROKER-A");
+        let take_profit_id = ClientOrderId::from("O-OUO-TP");
+        let stop_id = ClientOrderId::from("O-OUO-SL");
+        let linked = vec![take_profit_id, stop_id];
+        let take_profit = limit_order(
+            take_profit_id,
+            OrderSide::Sell,
+            "51000.0",
+            Some((ContingencyType::Ouo, linked.clone())),
+        );
+        let stop = limit_order(
+            stop_id,
+            OrderSide::Sell,
+            "52000.0",
+            Some((ContingencyType::Ouo, linked)),
+        );
+        add_order_to_cache_with_client(&strategy, &take_profit, broker);
+        add_order_to_cache_with_client(&strategy, &stop, broker);
+        let event = fill_event(&take_profit, Quantity::from(40_000), "T-OUO-TP");
+        strategy
+            .core
+            .cache_rc()
+            .borrow_mut()
+            .update_order(&event)
+            .unwrap();
+
+        strategy.handle_order_event(event);
+
+        assert!(matches!(
+            risk_messages.get_messages().as_slice(),
+            [TradingCommand::ModifyOrder(command)]
+                if command.client_order_id == stop_id
+                    && command.quantity == Some(Quantity::from(60_000))
+                    && command.client_id == Some(broker)
+        ));
+    }
+
+    #[rstest]
+    #[case::explicit_client_kept(Some("BROKER-B"), Some("BROKER-A"), Some("BROKER-B"))]
+    #[case::cached_client_used(None, Some("BROKER-A"), Some("BROKER-A"))]
+    #[case::no_cached_client(None, None, None)]
+    fn test_cancel_order_client_resolution(
+        #[case] requested: Option<&str>,
+        #[case] cached: Option<&str>,
+        #[case] expected: Option<&str>,
+    ) {
+        let mut strategy = create_test_strategy();
+        register_strategy(&mut strategy);
+        start_strategy(&mut strategy);
+        let exec_messages = register_command_recorder(
+            MessagingSwitchboard::exec_engine_queue_execute(),
+            "ExecEngine.queue_execute",
+        );
+        let order = limit_order(
+            ClientOrderId::from("O-CANCEL-ROUTE"),
+            OrderSide::Buy,
+            "50000.0",
+            None,
+        );
+        match cached {
+            Some(cached) => {
+                add_order_to_cache_with_client(&strategy, &order, ClientId::from(cached));
+            }
+            None => add_order_to_cache(&strategy, &order),
+        }
+
+        strategy
+            .cancel_order(order.client_order_id(), requested.map(ClientId::from), None)
+            .unwrap();
+
+        let expected = expected.map(ClientId::from);
+        assert!(matches!(
+            exec_messages.get_messages().as_slice(),
+            [TradingCommand::CancelOrder(command)] if command.client_id == expected
+        ));
+    }
+
+    #[rstest]
+    fn test_market_exit_close_order_routes_by_position_opening_client() {
+        let mut strategy = create_test_strategy();
+        let _clock = register_gtd_strategy(&mut strategy);
+        start_strategy(&mut strategy);
+        let risk_messages = register_command_recorder(
+            MessagingSwitchboard::risk_engine_queue_execute(),
+            "RiskEngine.queue_execute",
+        );
+        let broker = ClientId::from("BROKER-A");
+        let instrument = InstrumentAny::CurrencyPair(currency_pair_btcusdt());
+        let opening = OrderTestBuilder::new(OrderType::Market)
+            .trader_id(TraderId::from("TRADER-001"))
+            .strategy_id(StrategyId::from("TEST-001"))
+            .instrument_id(InstrumentId::from("BTCUSDT.BINANCE"))
+            .client_order_id(ClientOrderId::from("O-OPENING"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("1.000000"))
+            .submit(true)
+            .build();
+        add_order_to_cache_with_client(&strategy, &opening, broker);
+        let fill = TestOrderEventStubs::filled(
+            &opening,
+            &instrument,
+            None,
+            Some(PositionId::from("P-OPENING")),
+            Some(Price::from("50000.00")),
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        let position = {
+            let cache_rc = strategy.core.cache_rc();
+            let mut cache = cache_rc.borrow_mut();
+            cache.add_instrument(instrument.clone()).unwrap();
+            cache.update_order(&fill).unwrap();
+            let OrderEventAny::Filled(fill) = fill else {
+                unreachable!("stub returns a fill");
+            };
+            let position = Position::new(&instrument, fill);
+            cache.add_position(&position, OmsType::Netting).unwrap();
+            position
+        };
+
+        strategy.market_exit().unwrap();
+        let close_order_id = match risk_messages.get_messages().as_slice() {
+            [TradingCommand::SubmitOrder(command)] => command.client_order_id,
+            other => panic!("expected one close order, was {other:?}"),
+        };
+        // The first close order must leave the active-local state before the check re-submits
+        let rejected = make_rejected(close_order_id);
+        strategy
+            .core
+            .cache_rc()
+            .borrow_mut()
+            .update_order(&rejected)
+            .unwrap();
+        strategy.handle_order_event(rejected);
+
+        strategy.check_market_exit(TimeEvent::new(
+            Ustr::from("MARKET_EXIT_CHECK:TEST-001"),
+            UUID4::new(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+        ));
+
+        let messages = risk_messages.get_messages();
+        assert_eq!(messages.len(), 2, "market exit close then check re-submit");
+        for message in &messages {
+            assert!(matches!(
+                message,
+                TradingCommand::SubmitOrder(command)
+                    if command.position_id == Some(position.id)
+                        && command.client_id == Some(broker)
+            ));
+        }
     }
 }

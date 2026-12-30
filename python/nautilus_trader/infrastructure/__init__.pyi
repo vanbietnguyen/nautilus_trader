@@ -111,6 +111,8 @@ class RedisMessageBusConfig:
     def max_delay(self) -> int: ...
     @property
     def factor(self) -> int: ...
+    @property
+    def depth_pubsub(self) -> bool: ...
     def __new__(
         cls,
         host: str | None = None,
@@ -124,6 +126,7 @@ class RedisMessageBusConfig:
         exponent_base: int | None = None,
         max_delay: int | None = None,
         factor: int | None = None,
+        depth_pubsub: bool | None = None,
     ) -> RedisMessageBusConfig: ...
 
 @typing.final

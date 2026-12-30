@@ -1161,8 +1161,9 @@ impl NautilusKernel {
     ///
     /// # Errors
     ///
-    /// Returns an error if trader shutdown, state collection, component disposal, or closing the
-    /// streaming writer fails. The kernel attempts the remaining cleanup before returning.
+    /// Returns an error if trader shutdown, state collection, component disposal, closing the
+    /// cache database, or closing the streaming writer fails. The kernel attempts the remaining
+    /// cleanup before returning.
     pub fn try_dispose(&mut self) -> anyhow::Result<()> {
         disarm_shutdown_on_error();
         log::info!("Disposing");
@@ -1233,10 +1234,14 @@ impl NautilusKernel {
         self.exec_engine.borrow_mut().dispose();
         self.risk_engine.borrow_mut().dispose();
         self.order_emulator.dispose();
-        self.cache.borrow_mut().dispose();
+        let closed = self.cache.borrow_mut().try_dispose();
         get_message_bus().borrow_mut().dispose();
 
         log::info!("Disposed");
+
+        if let Err(e) = closed {
+            errors.push(format!("Failed to close database during dispose: {e:#}"));
+        }
 
         for error in &errors {
             log::error!("{error}");
@@ -2383,6 +2388,23 @@ mod lifecycle_tests {
                 "strategy.update:FORCED-STRATEGY-001",
                 "database.close",
             ]
+        );
+    }
+
+    #[rstest]
+    fn test_try_dispose_returns_a_failed_cache_database_close() {
+        let (database, control) = TestCacheDatabaseControl::create();
+        control.set_fail_close(true);
+        let mut kernel = NautilusKernelBuilder::default()
+            .with_cache_database(Box::new(database))
+            .build()
+            .unwrap();
+
+        let error = kernel.try_dispose().unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Failed to close database during dispose: database close failed"
         );
     }
 

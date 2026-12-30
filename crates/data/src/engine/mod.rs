@@ -36,6 +36,7 @@ mod commands;
 mod dispatch;
 mod futures;
 mod handlers;
+mod live_tail;
 mod option_chain;
 mod registry;
 mod requests;
@@ -65,14 +66,19 @@ use ::futures::future::join_all;
 use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
 pub use bar::BarAggregatorSubscription;
-use bar::{BarAggregationSubscription, BarAggregatorKey, BarAggregatorWarmup, bar_aggregator_key};
+use bar::{
+    BarAggregationSubscription, BarAggregatorKey, BarAggregatorWarmup, InterleavedRequest,
+    RequestReplay, bar_aggregator_key,
+};
 use book::{
     BookDeltasKey, BookSnapshotInfos, BookSnapshotKey, BookSnapshotSource, BookSnapshotter,
     BookSubscription, BookSubscriptionOwner, BookUpdater, RequestBookEvents,
 };
 pub(crate) use commands::{DeferredCommand, DeferredCommandQueue};
 use config::DataEngineConfig;
-use dispatch::{log_error_on_cache_insert, process_engine_bar};
+use dispatch::{
+    log_error_on_cache_insert, process_engine_bar, process_engine_bar_closed_before_update,
+};
 use futures::{ContinuousFutureRoller, ContinuousFutureSubscriptionState, datetime_to_unix_nanos};
 use handlers::{
     BAR_AGGREGATOR_PRIORITY, BarBarHandler, BarQuoteHandler, BarTradeHandler, SpreadQuoteHandler,
@@ -87,14 +93,14 @@ use nautilus_common::{
     messages::data::{
         BarsResponse, BookDeltasResponse, BookDepthResponse, CustomDataResponse, DataCommand,
         DataRequestFailed, DataResponse, DataResponseEnvelope, IdentifierCountError,
-        OptionChainReferencePriceResponse, PARAMS_IS_PARENT, QuoteRouting, RequestBars,
-        RequestCommand, RequestJoin, RequestOptionChainReferencePrice, RequestQuotes,
+        OptionChainReferencePriceResponse, PARAMS_IS_PARENT, QuoteRouting, QuotesResponse,
+        RequestBars, RequestCommand, RequestJoin, RequestOptionChainReferencePrice, RequestQuotes,
         RequestTrades, SubscribeBars, SubscribeBookDeltas, SubscribeBookDepth, SubscribeCommand,
         SubscribeOptionChain, SubscribeOptionGreeks, SubscribeQuotes, SubscribeTrades,
-        UnsubscribeBars, UnsubscribeBookDeltas, UnsubscribeBookDepth, UnsubscribeBookSnapshots,
-        UnsubscribeCommand, UnsubscribeOptionChain, UnsubscribeOptionGreeks, UnsubscribeQuotes,
-        UnsubscribeTrades, ensure_routable_bar_types, ensure_routable_instrument_ids,
-        is_parent_subscription, quote_routing,
+        TradesResponse, UnsubscribeBars, UnsubscribeBookDeltas, UnsubscribeBookDepth,
+        UnsubscribeBookSnapshots, UnsubscribeCommand, UnsubscribeOptionChain,
+        UnsubscribeOptionGreeks, UnsubscribeQuotes, UnsubscribeTrades, ensure_routable_bar_types,
+        ensure_routable_instrument_ids, is_parent_subscription, quote_routing,
     },
     msgbus::{
         self, BusPayloadType, ShareableMessageHandler, TypedHandler, TypedIntoHandler,
@@ -113,7 +119,7 @@ use nautilus_core::{
 use nautilus_model::defi::DefiData;
 use nautilus_model::{
     data::{
-        Bar, BarType, CustomData, Data, DataRef, DataType, FundingRateUpdate, HasTsInit,
+        Bar, BarType, CustomData, Data, DataBatch, DataRef, DataType, FundingRateUpdate, HasTsInit,
         IndexPriceUpdate, InstrumentClose, InstrumentStatus, MarkPriceUpdate, OrderBookDelta,
         OrderBookDeltas, OrderBookDepth, QuoteTick, TradeTick,
         option_chain::{OptionGreeks, StrikeRange},
@@ -130,20 +136,24 @@ use nautilus_model::{
 use option_chain::{
     OptionChainBootstrapper, OptionChainGreeksBootstrap, PendingOptionChainRequest,
 };
+#[cfg(not(feature = "streaming"))]
+use requests::QUOTES_REFUSED;
 use requests::{
     ContinuousFutureRequest, ContinuousFutureRequestState, ContinuousFutureSegment,
-    ContinuousFutureSource, RequestBarAggregation, continuous_future_request_from_bars,
-    continuous_future_subscription_from_bars, has_continuous_future_params,
-    request_bar_aggregation_from_params, request_params,
+    ContinuousFutureSource, RequestBarAggregation, admit_quotes_at, carries_quotes,
+    continuous_future_request_from_bars, continuous_future_subscription_from_bars,
+    has_continuous_future_params, quotes_at, request_bar_aggregation_from_params, request_params,
+    sets_quotes,
 };
 use responses::{
-    append_failure, log_if_empty_response, parent_request_window, rebind_response_correlation,
-    rebuild_pipeline_response, same_instrument, sort_series,
+    PlacedSource, QuoteRuns, TradesRealEnd, append_failure, leg_sources, log_if_empty_response,
+    parent_request_window, rebind_response_correlation, rebuild_pipeline_response, same_instrument,
+    sort_series, take_merge_rows,
 };
 use serde_json::Value;
 use spread_quote::SpreadQuoteState;
 #[cfg(feature = "streaming")]
-use streaming::{BacktestCatalogReads, CatalogMap};
+use streaming::{BacktestCatalogReads, CatalogLegSessions, CatalogMap};
 use synthetic::SyntheticFeeds;
 use time_range::{
     TimeRangePipelineState, has_time_range_pipeline_params, is_time_range_pipeline_variant,
@@ -157,10 +167,11 @@ use crate::defi::engine as _;
 use crate::engine::pool::PoolUpdater;
 use crate::{
     aggregation::{
-        BarAggregator, RenkoBarAggregator, SpreadQuoteAggregator, TickBarAggregator,
-        TickImbalanceBarAggregator, TickRunsBarAggregator, TimeBarAggregator, ValueBarAggregator,
-        ValueImbalanceBarAggregator, ValueRunsBarAggregator, VolumeBarAggregator,
-        VolumeImbalanceBarAggregator, VolumeRunsBarAggregator,
+        BarAggregator, RangeBarAggregator, RangeInclusiveBarAggregator, RenkoBarAggregator,
+        SpreadQuoteAggregator, TickBarAggregator, TickImbalanceBarAggregator,
+        TickRunsBarAggregator, TimeBarAggregator, ValueBarAggregator, ValueImbalanceBarAggregator,
+        ValueRunsBarAggregator, VolumeBarAggregator, VolumeImbalanceBarAggregator,
+        VolumeRunsBarAggregator,
     },
     client::DataClientAdapter,
     option_chains::OptionChainManager,
@@ -169,6 +180,34 @@ use crate::{
         split_unsubscribe,
     },
 };
+
+/// Yield to the runner before an alternating history or live seam can saturate the
+/// callback dispatcher. A merge keeps its open runs, so this does not split parts.
+const REPLAY_TURN: usize = 4096;
+
+#[derive(Debug)]
+enum PipelineAnswer {
+    Ready(Box<DataResponseEnvelope>),
+    Merge(Box<MergedAnswer>),
+}
+
+impl PipelineAnswer {
+    fn ready(answer: DataResponseEnvelope) -> Self {
+        Self::Ready(Box::new(answer))
+    }
+}
+
+#[derive(Debug)]
+struct MergedAnswer {
+    runs: QuoteRuns,
+    trades: TradesResponse,
+    quotes: QuotesResponse,
+    last_sent: Option<TradeTick>,
+    real_end: TradesRealEnd,
+    failure: Option<String>,
+    #[cfg(feature = "streaming")]
+    write_backs: Vec<(DataResponse, RequestCommand)>,
+}
 
 /// Provides a high-performance `DataEngine` for all environments.
 #[derive(Debug)]
@@ -217,7 +256,20 @@ pub struct DataEngine {
         AHashMap<OptionSeriesId, IndexMap<UUID4, Rc<RefCell<OptionChainManager>>>>,
     option_chain_instrument_index: AHashMap<InstrumentId, OptionSeriesId>,
     option_chain_instruments_expired: AHashSet<InstrumentId>,
+    registered: std::rc::Weak<RefCell<Self>>,
+    merging: AHashMap<UUID4, MergedAnswer>,
+    releasing: AHashMap<InstrumentId, live_tail::Releasing>,
     deferred_cmd_queue: DeferredCommandQueue,
+    /// `RANGE_INCLUSIVE` bars completed while their completing update is being delivered,
+    /// published once that delivery returns.
+    deferred_bars: Rc<RefCell<VecDeque<Bar>>>,
+    /// Each interleaving request's own state, until its bars and its one terminal are out.
+    interleaved_requests: AHashMap<UUID4, InterleavedRequest>,
+    /// The replay of each request (for a pipeline, its parent) whose aggregators are its own,
+    /// until they are cleaned up.
+    request_replays: AHashMap<UUID4, RequestReplay>,
+    /// The live data held for each `hold_live` request, by its instrument, until its answer ends.
+    live_holds: AHashMap<InstrumentId, live_tail::LiveHold>,
     option_chain_bootstrapper: Option<Rc<OptionChainBootstrapper>>,
     pending_option_chain_requests: IndexMap<UUID4, PendingOptionChainRequest>,
     option_chain_greeks_bootstraps: AHashMap<(OptionSeriesId, UUID4), OptionChainGreeksBootstrap>,
@@ -231,6 +283,18 @@ pub struct DataEngine {
     response_count: u64,
     #[cfg(feature = "streaming")]
     catalogs: CatalogMap,
+    /// The intervals where the catalog lacks the feed of each client leg of a `quotes` request
+    /// (by leg ID), from its dispatch until its terminal: its rows are kept only inside them.
+    #[cfg(feature = "streaming")]
+    client_feed_missing: AHashMap<UUID4, Vec<(u64, u64)>>,
+    /// The open catalog sessions of each `quotes` request's catalog leg, keyed by the request,
+    /// for as long as its slots: taken when they are, dropped by `reset` or `dispose`.
+    #[cfg(feature = "streaming")]
+    catalog_leg_sessions: AHashMap<UUID4, CatalogLegSessions>,
+    /// The client legs of each `hold_live` request of an open session (keyed by the request) kept
+    /// back until its hold's first live record: sent then, or ended unsent with the request.
+    #[cfg(feature = "streaming")]
+    gated_client_legs: AHashMap<UUID4, Vec<streaming::RequestLeg>>,
     #[cfg(feature = "streaming")]
     backtest_catalog_reads: BacktestCatalogReads,
     #[cfg(feature = "defi")]
@@ -301,7 +365,14 @@ impl DataEngine {
             option_chain_managers: AHashMap::new(),
             option_chain_instrument_index: AHashMap::new(),
             option_chain_instruments_expired: AHashSet::new(),
+            registered: std::rc::Weak::new(),
+            merging: AHashMap::new(),
+            releasing: AHashMap::new(),
             deferred_cmd_queue: Rc::new(RefCell::new(VecDeque::new())),
+            deferred_bars: Rc::new(RefCell::new(VecDeque::new())),
+            interleaved_requests: AHashMap::new(),
+            live_holds: AHashMap::new(),
+            request_replays: AHashMap::new(),
             option_chain_bootstrapper: None,
             pending_option_chain_requests: IndexMap::new(),
             option_chain_greeks_bootstraps: AHashMap::new(),
@@ -315,6 +386,12 @@ impl DataEngine {
             response_count: 0,
             #[cfg(feature = "streaming")]
             catalogs: CatalogMap::new(),
+            #[cfg(feature = "streaming")]
+            client_feed_missing: AHashMap::new(),
+            #[cfg(feature = "streaming")]
+            catalog_leg_sessions: AHashMap::new(),
+            #[cfg(feature = "streaming")]
+            gated_client_legs: AHashMap::new(),
             #[cfg(feature = "streaming")]
             backtest_catalog_reads: BacktestCatalogReads::default(),
             #[cfg(feature = "defi")]
@@ -354,6 +431,7 @@ impl DataEngine {
     ///
     /// Sets external market-data ingress eligibility from the cache's external data-client registrations.
     pub fn register_msgbus_handlers(engine: &Rc<RefCell<Self>>) {
+        engine.borrow_mut().registered = Rc::downgrade(engine);
         let weak = WeakCell::from(Rc::downgrade(engine));
         engine.borrow_mut().continuous_future_roller =
             Some(Rc::new(ContinuousFutureRoller::new(engine)));
@@ -491,7 +569,9 @@ impl DataEngine {
             // Request-scoped or historical aggregators run on private clocks;
             // re-arming them here would perturb an in-flight request's timer state
             let is_subscription = request_id.is_none() && !aggregator.borrow().is_historical();
-            if is_subscription && aggregator.borrow().bar_type().spec().is_time_aggregated() {
+            let spec = aggregator.borrow().bar_type().spec();
+            let has_timer = spec.is_time_aggregated() || spec.aggregation == BarAggregation::Range;
+            if is_subscription && has_timer {
                 aggregator
                     .borrow_mut()
                     .start_timer(Some(Rc::clone(aggregator)));
@@ -506,7 +586,8 @@ impl DataEngine {
         }
     }
 
-    /// Stops all registered data clients and bar aggregator timers.
+    /// Stops all registered data clients and engine bar timers. Historical and replay
+    /// builders retain their private timers until the request releases them.
     ///
     /// Blocks new physical subscriptions until [`Self::start`] or [`Self::reset`].
     /// Data processing, subscription ownership, and unsubscribes remain enabled.
@@ -521,8 +602,11 @@ impl DataEngine {
             }
         }
 
-        for aggregator in self.bar_aggregators.values() {
-            aggregator.borrow_mut().stop();
+        // Responses can span Stop, and their private clocks still separate the incoming intervals
+        for (key, aggregator) in &self.bar_aggregators {
+            if !self.is_replay_driven(key) && !aggregator.borrow().is_historical() {
+                aggregator.borrow_mut().stop();
+            }
         }
 
         for state in self.spread_quote_states.values() {
@@ -584,12 +668,24 @@ impl DataEngine {
         self.cancel_backtest_catalog_reads();
 
         self.request_bar_aggregations.clear();
+        self.interleaved_requests.clear();
+        self.live_holds.clear();
+        self.merging.clear();
+        self.releasing.clear();
+        self.request_replays.clear();
+        self.bar_aggregators_pending_stop.clear();
         self.request_book_events.clear();
         self.inflight_requests.clear();
         self.request_pipeline_parent_request.clear();
         self.request_pipeline_n_components.clear();
         self.request_pipeline_parent_request_id.clear();
         self.request_pipeline_responses.clear();
+        #[cfg(feature = "streaming")]
+        self.client_feed_missing.clear();
+        #[cfg(feature = "streaming")]
+        self.catalog_leg_sessions.clear();
+        #[cfg(feature = "streaming")]
+        self.gated_client_legs.clear();
         self.time_range_pipeline_requests.clear();
         self.time_range_pipeline_parent_request_id.clear();
         self.parent_join_request_id.clear();
@@ -640,6 +736,7 @@ impl DataEngine {
                 log::error!("Error stopping bar aggregator during dispose for {bar_type}: {e}");
             }
         }
+        self.clear_request_state();
 
         self.subscriptions_external.clear();
 
@@ -1694,6 +1791,25 @@ impl DataEngine {
         Self::validate_request(&req)?;
         #[cfg(feature = "streaming")]
         self.validate_catalog_update(&req)?;
+        #[cfg(feature = "streaming")]
+        Self::admit_client_leg_params(&req)?;
+        // An `interleave` request is admitted on its whole route before any of it runs
+        self.admit_interleave(&req)?;
+        // So is a request that sets `quotes_at`
+        admit_quotes_at(&req)?;
+        // A `hold_live` request is admitted last, as it starts holding its live data
+        self.admit_live_hold(&req)?;
+
+        // A `quotes` request is admitted on its whole route and plan before any of it runs
+        if carries_quotes(&req) {
+            #[cfg(feature = "streaming")]
+            return self.execute_quotes_request(req);
+            #[cfg(not(feature = "streaming"))]
+            anyhow::bail!(
+                "{QUOTES_REFUSED}: this build has no catalogs (no `streaming` feature), so its \
+                 plan has no catalog leg"
+            );
+        }
 
         // Skip requests for external clients
         if let Some(cid) = req.client_id()
@@ -1784,8 +1900,8 @@ impl DataEngine {
             }
         }
 
-        self.inflight_requests
-            .insert(*req.request_id(), req.clone());
+        let request_id = *req.request_id();
+        self.inflight_requests.insert(request_id, req.clone());
         let client_id = req.client_id().copied();
         let venue = req.venue().copied();
         let Some(client) = self.get_client(client_id.as_ref(), venue.as_ref()) else {
@@ -1821,6 +1937,7 @@ impl DataEngine {
             e.context(context)
         })?;
 
+        self.record_interleaved_client(request_id, resolved_client_id);
         Ok(resolved_client_id)
     }
 
@@ -1911,6 +2028,10 @@ impl DataEngine {
 
         self.data_count += 1;
 
+        if self.hold_live_data(&data) {
+            return;
+        }
+
         match data {
             DataRef::Instrument(instrument) => self.handle_instrument_live(instrument),
             DataRef::BookDelta(delta) => {
@@ -1975,6 +2096,8 @@ impl DataEngine {
             )]
             other => log_defi_data_dropped(other),
         }
+
+        self.publish_deferred_bars();
     }
 
     /// Processes a `Data` instance through the pipeline bus path.
@@ -2026,8 +2149,19 @@ impl DataEngine {
     /// Processes a payload-only reply as a completed request.
     ///
     /// Payload-only replies do not certify coverage for catalog write-back. Use
-    /// [`Self::response_envelope`] to report explicit source completion.
-    pub fn response(&mut self, mut resp: DataResponse) {
+    /// [`Self::response_envelope`] to report explicit source completion. Nor do they certify
+    /// that they hold every record of the window: a request that builds bars on a replay of its
+    /// own, or a time-range or continuous-future pipeline one of whose children is answered this
+    /// way, closes nothing after its last record. A leg of a request's plan answered this way is
+    /// a source as any other answer.
+    pub fn response(&mut self, resp: DataResponse) {
+        self.mark_bare_response(*resp.correlation_id());
+        self.payload_response(resp);
+    }
+
+    /// Completes the request of `resp`, a payload-only reply or one the engine made, with `resp`
+    /// as its one completed answer.
+    fn payload_response(&mut self, mut resp: DataResponse) {
         resp.trim_to_bounds();
         let envelope = DataResponseEnvelope::new(resp, true, None);
         self.process_response(envelope, false);
@@ -2042,7 +2176,7 @@ impl DataEngine {
         );
 
         let envelope = if let Some(mut response) = failure.response {
-            response.trim_to_bounds();
+            live_tail::trim_to_reach(&mut response);
             DataResponseEnvelope::new(response, true, None)
                 .with_correlation_id(failure.request_id)
                 .with_failure(failure.reason)
@@ -2056,7 +2190,7 @@ impl DataEngine {
     /// Processes an adapter envelope, retaining intermediate request handlers.
     pub fn response_envelope(&mut self, mut envelope: DataResponseEnvelope) {
         if let Some(response) = envelope.response_mut() {
-            response.trim_to_bounds();
+            live_tail::trim_to_reach(response);
         }
 
         self.process_response_envelope(envelope);
@@ -2121,7 +2255,7 @@ impl DataEngine {
                     && envelope.completed()
                     && envelope.failure_reason().is_none() =>
             {
-                match self.update_catalog_from_response(response, request) {
+                match self.update_catalog_on_arrival(envelope.correlation_id(), response, request) {
                     Ok(()) => envelope,
                     Err(e) => envelope.with_failure(e.to_string()),
                 }
@@ -2133,10 +2267,39 @@ impl DataEngine {
             self.retain_split_instrument_request(request);
         }
 
+        // A leg of a `quotes` request whose pipeline it finishes yields the merged answer's
+        // closing trades part (see `prepare_quote_parts`)
+        let merged_answer = self
+            .request_pipeline_parent_request_id
+            .get(envelope.correlation_id())
+            .and_then(|(parent_id, _)| self.request_pipeline_parent_request.get(parent_id))
+            .is_some_and(sets_quotes);
+
+        // A leg that fails while its request's client legs wait for its hold's first live record
+        // ends the request: the hold is dropped and those legs are not sent (see `live_tail`)
+        #[cfg(feature = "streaming")]
+        let failed_before_gate = self
+            .request_pipeline_parent_request_id
+            .get(envelope.correlation_id())
+            .map(|&(parent_id, _)| parent_id)
+            .filter(|parent_id| {
+                envelope.completed()
+                    && envelope.failure_reason().is_some()
+                    && self.has_gated_client_legs(*parent_id)
+            });
+
         let Some(envelope) = self.handle_request_pipeline_response(envelope) else {
+            #[cfg(feature = "streaming")]
+            if let Some(parent_id) = failed_before_gate {
+                self.drop_live_hold(parent_id);
+            }
             return;
         };
 
+        self.route_pipeline_answer(envelope, merged_answer);
+    }
+
+    fn route_pipeline_answer(&mut self, envelope: DataResponseEnvelope, merged_answer: bool) {
         if self
             .request_pipeline_parent_request_id
             .contains_key(envelope.correlation_id())
@@ -2156,7 +2319,7 @@ impl DataEngine {
             return;
         };
 
-        self.route_response_payload(resp, envelope);
+        self.route_response_payload(resp, envelope, merged_answer);
     }
 
     fn retain_split_instrument_request(&mut self, mut request: RequestCommand) {
@@ -2214,15 +2377,33 @@ impl DataEngine {
             return;
         }
 
-        if envelope.failure_reason().is_none() {
-            self.complete_request_history(envelope.correlation_id());
+        let request_id = *envelope.correlation_id();
+        if self.interleaved_requests.contains_key(&request_id) {
+            let failure = envelope.failure_reason().map(str::to_owned);
+            self.finish_interleaved(request_id, failure, None);
+            return;
         }
 
-        self.cleanup_request_bar_aggregators(envelope.correlation_id());
+        // A payload-free terminal with no failure reason is a successful answer with no records
+        let succeeded = envelope.failure_reason().is_none();
+        if succeeded {
+            self.complete_request_history(&request_id);
+            self.end_replay_coverage(request_id);
+        }
+        self.release_request_bar_aggregators(&request_id, succeeded);
+
         self.deliver_response_envelope(envelope);
     }
 
-    fn route_response_payload(&mut self, resp: DataResponse, mut envelope: DataResponseEnvelope) {
+    /// Routes `resp`, the payload of `envelope`; `merged_answer` when it is the closing trades
+    /// part of a merged `quotes` answer, which is empty when the merge ended on quotes (its
+    /// trades went out as earlier parts) and is then not warned of.
+    fn route_response_payload(
+        &mut self,
+        resp: DataResponse,
+        mut envelope: DataResponseEnvelope,
+        merged_answer: bool,
+    ) {
         let resp = rebind_response_correlation(resp, *envelope.correlation_id());
         if log::log_enabled!(log::Level::Debug) {
             let correlation_id = resp.correlation_id();
@@ -2249,20 +2430,47 @@ impl DataEngine {
             return;
         }
 
-        if !self.handle_response_payload(&resp) {
+        let empty_merged_close =
+            merged_answer && matches!(&resp, DataResponse::Trades(r) if r.data.is_empty());
+        if empty_merged_close {
+            log::debug!(
+                "Received the empty closing trades part of the merged answer {}",
+                resp.correlation_id(),
+            );
+        } else if let DataResponse::Trades(trades) = &resp
+            && self.holds_back_answer(trades.correlation_id)
+        {
+            // Its trades are cached as they are released (see `live_tail`)
+            log_if_empty_response(
+                &trades.data,
+                &format_args!("{:?}", trades.instrument_ids),
+                &trades.correlation_id,
+            );
+        } else if !self.handle_response_payload(&resp) {
             return;
         }
 
-        if envelope.completed() && envelope.failure_reason().is_none() {
-            self.complete_request_history(resp.correlation_id());
+        if let DataResponse::Trades(trades) = &resp {
+            self.end_request_bar_aggregation_at_real_end(trades);
+        }
+
+        if let DataResponse::Trades(trades) = &resp
+            && let Some(state) = self
+                .request_bar_aggregations
+                .get(&trades.correlation_id)
+                .filter(|state| state.interleave)
+                .cloned()
+        {
+            self.respond_interleaved_trades(trades, &state, &envelope);
+            return;
         }
 
         self.process_request_bar_aggregation_response(
             *envelope.correlation_id(),
             &resp,
             envelope.completed(),
+            envelope.failure_reason(),
         );
-
         if self.handle_book_deltas_envelope(&mut envelope) {
             self.deliver_response_envelope(&envelope);
         }
@@ -2321,7 +2529,7 @@ impl DataEngine {
                 }
             }
             DataResponse::OptionChainReferencePrice(r) => {
-                self.process_request_bar_aggregation_response(correlation_id, resp, true);
+                self.process_request_bar_aggregation_response(correlation_id, resp, true, None);
                 self.handle_option_chain_reference_price_response(&correlation_id, r);
                 return false;
             }
@@ -2369,6 +2577,11 @@ impl DataEngine {
             return Some(envelope);
         };
 
+        #[cfg(feature = "streaming")]
+        {
+            envelope = self.keep_client_feed_rows(envelope);
+        }
+
         let completed = envelope.completed();
         if completed && let Some(reason) = self.complete_request_book_events(&leg_id) {
             envelope = append_failure(envelope, reason);
@@ -2397,6 +2610,60 @@ impl DataEngine {
         let slots = self.request_pipeline_responses.remove(&parent_id)?;
         self.request_pipeline_n_components.remove(&parent_id);
         let parent = self.request_pipeline_parent_request.remove(&parent_id);
+        self.finish_request_pipeline(parent_id, parent.as_ref(), slots)
+    }
+
+    /// Rebuilds a pipeline's answer from the envelopes its legs' slots hold, into one completed
+    /// envelope, whose reason is the reasons the legs carry. A `quotes` request's client legs'
+    /// write-backs that waited for its catalog leg's sessions run once the answer is built,
+    /// before its terminal is sent, and a failed one fails the terminal.
+    fn finish_request_pipeline(
+        &mut self,
+        parent_id: UUID4,
+        parent: Option<&RequestCommand>,
+        slots: Vec<Option<Vec<DataResponseEnvelope>>>,
+    ) -> Option<DataResponseEnvelope> {
+        // A `quotes` request's catalog leg's open sessions leave the engine first, before
+        // anything is sent; any return that does not merge them drops them
+        #[cfg(feature = "streaming")]
+        let (catalog_leg, write_backs) = match self.catalog_leg_sessions.remove(&parent_id) {
+            Some(mut sessions) => {
+                let write_backs = sessions.take_write_backs();
+                (Some(sessions.placed(&slots)), write_backs)
+            }
+            None => (None, Vec::new()),
+        };
+        #[cfg(not(feature = "streaming"))]
+        let catalog_leg = None;
+
+        match self.answer_request_pipeline(parent_id, parent, slots, catalog_leg) {
+            PipelineAnswer::Merge(merge) => {
+                #[cfg(feature = "streaming")]
+                let merge = MergedAnswer {
+                    write_backs,
+                    ..*merge
+                };
+                #[cfg(not(feature = "streaming"))]
+                let merge = *merge;
+                self.pump_merge(merge)
+            }
+            PipelineAnswer::Ready(answer) => {
+                let answer = *answer;
+                #[cfg(feature = "streaming")]
+                let answer = self.write_back_deferred(answer, write_backs);
+                Some(answer)
+            }
+        }
+    }
+
+    // The body of `finish_request_pipeline`, given the catalog leg's sessions it took
+    fn answer_request_pipeline(
+        &mut self,
+        parent_id: UUID4,
+        parent: Option<&RequestCommand>,
+        slots: Vec<Option<Vec<DataResponseEnvelope>>>,
+        catalog_leg: Option<(PlacedSource, PlacedSource)>,
+    ) -> PipelineAnswer {
         let failures = slots
             .iter()
             .flatten()
@@ -2412,25 +2679,51 @@ impl DataEngine {
             .collect::<Vec<_>>();
 
         if legs.is_empty() {
-            return Some(DataResponseEnvelope::terminal(parent_id, failure_reason));
+            return PipelineAnswer::ready(DataResponseEnvelope::terminal(
+                parent_id,
+                failure_reason,
+            ));
         }
 
-        let (parent_start, parent_end) = parent_request_window(parent.as_ref());
+        // An open session's held request ends where the earliest of its legs reaches, which can
+        // be after its `end`: its rows are bounded there (see `live_tail`)
+        let held_parent = self.held_answer_parent(parent_id, parent, &legs);
+        let parent = held_parent.as_ref().or(parent);
+
+        // The quotes a `quotes` request's catalog and client legs answered go out with its trades
+        let (quotes, mut legs) = if parent.is_some_and(sets_quotes) {
+            legs.into_iter()
+                .partition(|leg| matches!(leg, DataResponse::Quotes(_)))
+        } else {
+            (Vec::new(), legs)
+        };
+        // With quotes, each trades leg's rows go to the merge, and the rebuild makes the identity;
+        // where the answer really ends is read from the legs before their rows are taken
+        let real_end = TradesRealEnd::of(&legs);
+        let trade_rows = if quotes.is_empty() {
+            Vec::new()
+        } else {
+            take_merge_rows(&mut legs)
+        };
+
+        let (parent_start, parent_end) = parent_request_window(parent);
 
         if let Some(replay_failures) =
-            self.emit_partitioned_book_responses(parent_id, parent.as_ref(), &legs)
+            self.emit_partitioned_book_responses(parent_id, parent, &legs)
         {
             let terminal = DataResponseEnvelope::terminal(parent_id, failure_reason);
-            return Some(replay_failures.into_iter().fold(terminal, append_failure));
+            return PipelineAnswer::ready(
+                replay_failures.into_iter().fold(terminal, append_failure),
+            );
         }
 
-        let rebuilt = rebuild_pipeline_response(parent_id, parent.as_ref(), legs);
+        let rebuilt = rebuild_pipeline_response(parent_id, parent, legs);
 
         let Some(mut rebuilt) = rebuilt else {
             let reason = failure_reason
                 .unwrap_or_else(|| "Request pipeline could not rebuild its response".to_owned());
 
-            return Some(DataResponseEnvelope::terminal(parent_id, Some(reason)));
+            return PipelineAnswer::ready(DataResponseEnvelope::terminal(parent_id, Some(reason)));
         };
 
         // A book without its snapshot is unusable, so the request fails with no payload
@@ -2439,22 +2732,206 @@ impl DataEngine {
             && let Err(e) = self.book_deltas_snapshot_replay(r)
         {
             let terminal = DataResponseEnvelope::terminal(parent_id, failure_reason);
-            return Some(append_failure(terminal, e.to_string()));
+            return PipelineAnswer::ready(append_failure(terminal, e.to_string()));
         }
 
         // Client definitions can have a newer ts_init than the requested history
-        if !matches!(parent, Some(RequestCommand::Instrument(_)))
-            && (parent_start.is_some() || parent_end.is_some())
-        {
+        let trim = !matches!(parent, Some(RequestCommand::Instrument(_)))
+            && (parent_start.is_some() || parent_end.is_some());
+
+        if trim {
             rebuilt.trim_to_bounds();
         }
 
+        if !quotes.is_empty()
+            && let DataResponse::Trades(trades) = &rebuilt
+        {
+            let parts = (trade_rows, quotes, catalog_leg);
+            match Self::prepare_quote_parts(parent, trades, parts, trim, real_end) {
+                Ok(mut merge) => {
+                    merge.failure = failure_reason;
+                    return PipelineAnswer::Merge(Box::new(merge));
+                }
+                Err(e) => {
+                    let mut reasons =
+                        vec![format!("Cannot answer the quotes with the trades: {e}")];
+                    reasons.extend(failure_reason);
+                    return PipelineAnswer::ready(DataResponseEnvelope::terminal(
+                        parent_id,
+                        Some(reasons.join("; ")),
+                    ));
+                }
+            }
+        }
+
         let result = DataResponseEnvelope::new(rebuilt, true, None);
-        Some(if let Some(reason) = failure_reason {
+        PipelineAnswer::ready(if let Some(reason) = failure_reason {
             result.with_failure(reason)
         } else {
             result
         })
+    }
+
+    /// Prepares the cursor for a merged answer. `pump_merge` delivers its parts and terminal.
+    ///
+    /// `trades` is the answer's identity, rebuilt from its trades legs with their rows taken out
+    /// into `trade_rows`; the quotes legs' rows are taken out the same way before their identity
+    /// is rebuilt. Each leg's rows are one source of the merge, narrowed to its feed's window
+    /// when `trim` is set (see [`QuoteRuns`]). The catalog leg answered its slot with
+    /// no rows: its open sessions, `catalog_leg` (its quotes, then its trades), are its sources,
+    /// each at its slot's place in its feed's order and narrowed to the request's window when
+    /// they were opened (see `streaming::CatalogLegSessions`).
+    ///
+    /// The parts take the ordinary route: trades parts feed the request's aggregators (through
+    /// the interleaved path when the request interleaves); quotes parts reach only its
+    /// non-`LAST` aggregators. When the request interleaves with its own replay, a run of
+    /// quotes is split where a close is due between two of its quotes, and the bars go out
+    /// there (see [`Self::send_interleaved_quotes`]). Each part is one envelope through the
+    /// response route and one handler call, and the parts number the runs of quotes plus the
+    /// runs of trades (plus, when interleaving, the splits and the bars): about twice the runs
+    /// of trades, so a window whose quotes and trades alternate tick by tick sends about two
+    /// parts per trade. A run is cut at 10,000 rows as well, at the end of a stamp (see
+    /// [`QuoteRuns`]), so a longer run of one type is several parts. With
+    /// `quotes_at = "unsided_trades"` (admitted by `admit_quotes_at`) the merge sends only the
+    /// quotes the request's unsided trades read and each instrument's last, each at its place, so
+    /// the parts number about the runs of trades cut at 10,000 rows plus twice those quotes.
+    ///
+    /// Memory, per request (the parts are new buffers, not views of the answer): the catalog
+    /// leg holds no rows of its window; each of its sessions holds the chunk it is read from
+    /// (10,000 rows, extended through every row of its last stamp) and its own read-ahead, and
+    /// a further chunk is read only when the merge reaches the end of the one before. Its client
+    /// legs' answers of the parts the catalog does not cover are held whole until the pipeline
+    /// completes, each leg's source keeping views of its rows (a sorted copy if they come
+    /// unsorted). [`QuoteRuns`] copies each run into its part and sends it as it is
+    /// cut, so one part of 10,000 rows (more only where its last stamp's rows carry it past) is
+    /// held at a time (a split run is copied once more, stretch by stretch, as it is sent), and
+    /// queued runners yield between batches, retaining the open run across turns.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the quotes cannot be rebuilt or a leg's source cannot be made (no
+    /// part is sent then) or the replay of quotes and trades fails, a session's read included
+    /// (the parts sent before it stay sent).
+    fn prepare_quote_parts(
+        parent: Option<&RequestCommand>,
+        trades: &TradesResponse,
+        (trade_rows, mut quotes, catalog_leg): (
+            Vec<DataBatch>,
+            Vec<DataResponse>,
+            Option<(PlacedSource, PlacedSource)>,
+        ),
+        trim: bool,
+        real_end: TradesRealEnd,
+    ) -> anyhow::Result<MergedAnswer> {
+        let quote_rows = take_merge_rows(&mut quotes);
+
+        let Some(quotes) = rebuild_pipeline_response(trades.correlation_id, parent, quotes) else {
+            anyhow::bail!("the quotes of its legs could not be rebuilt");
+        };
+
+        let DataResponse::Quotes(quotes) = quotes else {
+            anyhow::bail!("its quotes were rebuilt as {}", quotes.kind());
+        };
+
+        // Each leg's rows are narrowed to its feed's window, as the rebuilt answer is trimmed
+        let window = |start, end| if trim { (start, end) } else { (None, None) };
+        let (start, end) = window(quotes.start, quotes.end);
+        let mut quote_sources = leg_sources(quote_rows, start, end)?;
+        let (start, end) = window(trades.start, trades.end);
+        let mut trade_sources = leg_sources(trade_rows, start, end)?;
+
+        // The catalog leg's sessions are read in its slot's place, before its own empty rows
+        if let Some(((quotes_at, catalog_quotes), (trades_at, catalog_trades))) = catalog_leg {
+            quote_sources.insert(quotes_at, catalog_quotes);
+            trade_sources.insert(trades_at, catalog_trades);
+        }
+
+        Ok(MergedAnswer {
+            runs: QuoteRuns::new(quote_sources, trade_sources, quotes_at(parent))?,
+            trades: trades.clone(),
+            quotes,
+            last_sent: None,
+            real_end,
+            failure: None,
+            #[cfg(feature = "streaming")]
+            write_backs: Vec::new(),
+        })
+    }
+
+    fn replay_budget(&self) -> usize {
+        if nautilus_common::actor::callbacks_queued() && self.registered.strong_count() != 0 {
+            REPLAY_TURN
+        } else {
+            usize::MAX
+        }
+    }
+
+    // Only a weak engine reference and key enter the callback queue. The engine owns the
+    // cursor until completion or reset. Resume after the previous parts have been delivered.
+    fn pump_merge(&mut self, mut merge: MergedAnswer) -> Option<DataResponseEnvelope> {
+        let id = merge.trades.correlation_id;
+        let result =
+            merge.runs.pump(
+                &merge.quotes,
+                &merge.trades,
+                self.replay_budget(),
+                |part| match part {
+                    DataResponse::Quotes(run) => {
+                        if let Some(run) = self.hold_back_answer_quotes(run) {
+                            self.send_interleaved_quotes(&merge.trades, run);
+                        }
+                    }
+                    part => {
+                        if let DataResponse::Trades(run) = &part {
+                            merge.last_sent = run.data.last().copied().or(merge.last_sent);
+                        }
+                        self.process_response_envelope(DataResponseEnvelope::new(
+                            part, false, None,
+                        ));
+                    }
+                },
+            );
+        let answer = match result {
+            Ok(None) => {
+                self.merging.insert(id, merge);
+                nautilus_common::actor::queue_replay_batch(
+                    (std::rc::Weak::clone(&self.registered), id),
+                    |(engine, id)| {
+                        if let Some(engine) = engine.upgrade() {
+                            let Ok(mut engine) = engine.try_borrow_mut() else {
+                                return false;
+                            };
+                            if let Some(merge) = engine.merging.remove(id)
+                                && let Some(answer) = engine.pump_merge(merge)
+                            {
+                                engine.route_pipeline_answer(answer, true);
+                            }
+                        }
+                        true
+                    },
+                );
+                return None;
+            }
+            Ok(Some(mut last)) => {
+                let last_trade = last.data.last().copied().or(merge.last_sent);
+                last.params = merge
+                    .real_end
+                    .with_params(last.params.take(), last_trade.as_ref());
+                DataResponseEnvelope::new(DataResponse::Trades(last), true, None)
+            }
+            Err(e) => DataResponseEnvelope::terminal(
+                id,
+                Some(format!("Cannot answer the quotes with the trades: {e}")),
+            ),
+        };
+        drop(merge.runs);
+        let answer = match merge.failure {
+            Some(reason) => append_failure(answer, reason),
+            None => answer,
+        };
+        #[cfg(feature = "streaming")]
+        let answer = self.write_back_deferred(answer, merge.write_backs);
+        Some(answer)
     }
 
     // Returns the snapshot replay failures of the legs it withheld, or `None` when the legs
@@ -2522,6 +2999,9 @@ impl DataEngine {
     }
 
     fn handle_request_join(&mut self, req: RequestJoin) -> anyhow::Result<()> {
+        // Before any leg is adopted, on every route of the join
+        self.admit_join_legs(req.request_id, &req.request_ids)?;
+
         if has_time_range_pipeline_params(req.params.as_ref()) {
             return self.execute_time_range_pipeline_request(RequestCommand::Join(req));
         }

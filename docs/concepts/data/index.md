@@ -109,6 +109,8 @@ NautilusTrader supports these aggregation methods:
 | `VALUE_IMBALANCE`  | Buy/sell imbalance of notional trade value.               | Threshold   |
 | `VALUE_RUNS`       | Sequential buy/sell runs of notional trade value.         | Information |
 | `RENKO`            | Fixed price movements, with brick size measured in ticks. | Price       |
+| `RANGE`            | Fixed price range (high minus low), measured in ticks.    | Price       |
+| `RANGE_INCLUSIVE`  | Fixed price range in ticks, completing trade included.    | Price       |
 | `MILLISECOND`      | Time intervals with millisecond granularity.              | Time        |
 | `SECOND`           | Time intervals with second granularity.                   | Time        |
 | `MINUTE`           | Time intervals with minute granularity.                   | Time        |
@@ -117,10 +119,17 @@ NautilusTrader supports these aggregation methods:
 | `WEEK`             | Time intervals with week granularity.                     | Time        |
 | `MONTH`            | Time intervals with month granularity.                    | Time        |
 | `YEAR`             | Time intervals with year granularity.                     | Time        |
+| `SESSION_NEW_YORK` | One bar a day of New York's session.                      | Time        |
+| `SESSION_LONDON`   | One bar a day of London's session.                        | Time        |
+| `SESSION_ASIA`     | One bar a day of Asia's session.                          | Time        |
 
-The threshold, information, and time categories follow the `BarSpecification` predicates. `RENKO`
-is price-driven and has no matching predicate. The broader information-driven concept below
-includes both imbalance and runs bars.
+The threshold, information, and time categories follow the `BarSpecification` predicates. `RENKO`,
+`RANGE`, and `RANGE_INCLUSIVE` are price-driven and have no matching predicate. The broader
+information-driven concept below includes both imbalance and runs bars.
+
+A session bar takes its hours from `time_bars_session_windows` in the data engine configuration,
+and one without hours there is refused. The hours apply to bars built from ticks; one built from
+other bars is not cut to them.
 
 ### Information-driven bars
 
@@ -491,8 +500,9 @@ config = DataEngineConfig(
   Other timers at that timestamp, including strategy timers, also run after the rows. Keep all
   rows with the same `ts_init` in the same streaming batch.
 - **Live subscriptions** assign ticks by `ts_init`. A tick from a later interval can close a
-  due bar before the timer is dispatched. Actors and strategies can receive that tick's callback
-  and see it in the cache before the bar callback. After a bar closes, ticks from that interval
+  due bar before the timer is dispatched. Actors and strategies receive the callback of a bar
+  built from ticks before that tick's callback, and already see the tick in the cache; a bar
+  built from other bars can follow the tick's callback. After a bar closes, ticks from that interval
   still reach subscribers but are excluded from aggregation. This includes a tick stamped at
   the close for `LEFT_OPEN`. For `RIGHT_OPEN`, a tick stamped at the close belongs to the next bar.
 

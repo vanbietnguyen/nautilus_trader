@@ -29,6 +29,7 @@ use nautilus_model::{
 };
 
 use super::{
+    expiration::{DatabentoDecodeConfig, TsEventSource},
     primitives::{
         decode_price_field, decode_quantity, parse_aggressor_side, parse_book_action,
         parse_optional_bool, parse_order_side, parse_status_reason, parse_status_trading_event,
@@ -231,7 +232,7 @@ struct QueuedMboDelta {
 /// Preserves source order while retaining each instrument's unresolved tail until its raw
 /// `F_LAST` boundary can be attached.
 #[derive(Debug, Default)]
-pub(crate) struct MboDeltaBuffer {
+pub struct MboDeltaBuffer {
     queue: VecDeque<QueuedMboDelta>,
     tail: Option<(InstrumentId, u64)>,
     tails: AHashMap<InstrumentId, u64>,
@@ -242,7 +243,11 @@ pub(crate) struct MboDeltaBuffer {
 
 impl MboDeltaBuffer {
     /// Queues a record's delta, splitting a CME modify that lost its place into a delete and an add.
-    pub(crate) fn push(
+    ///
+    /// # Panics
+    ///
+    /// Panics if more than `u64::MAX` deltas are queued.
+    pub fn push(
         &mut self,
         msg: &dbn::MboMsg,
         instrument_id: InstrumentId,
@@ -283,7 +288,12 @@ impl MboDeltaBuffer {
         }
     }
 
-    pub(crate) fn pop_ready(&mut self) -> Option<OrderBookDelta> {
+    /// Returns the next delta in source order, or `None` while its boundary is unresolved.
+    ///
+    /// # Panics
+    ///
+    /// Panics if more than `u64::MAX` deltas are taken.
+    pub fn pop_ready(&mut self) -> Option<OrderBookDelta> {
         if !self.queue.front().is_some_and(|queued| queued.ready) {
             return None;
         }
@@ -292,7 +302,8 @@ impl MboDeltaBuffer {
         self.queue.pop_front().map(|queued| queued.delta)
     }
 
-    pub(crate) fn finish(&mut self) {
+    /// Releases every queued delta at the end of the source.
+    pub fn finish(&mut self) {
         self.tail = None;
         self.tails.clear();
 
@@ -902,6 +913,57 @@ pub fn decode_record(
     };
 
     Ok(result)
+}
+
+/// Decodes a market data record like [`decode_record`], applying `config`.
+///
+/// With [`TsEventSource::Exchange`] the decoded quotes, trades, book deltas and book depth carry the
+/// record header `ts_event` (exchange matching-engine time) as `ts_event` instead of `ts_recv`.
+/// `ts_init` is unchanged (the given `ts_init`, else `ts_recv`), and bars keep their bar-time
+/// stamping. A header `ts_event` of `UNDEF_TIMESTAMP` leaves the record on `ts_recv`.
+/// A `config` of `None` behaves as [`decode_record`].
+///
+/// # Errors
+///
+/// Returns an error if decoding the record type fails or encounters unsupported message.
+pub fn decode_record_with_config(
+    record: &dbn::RecordRef,
+    instrument_id: InstrumentId,
+    price_precision: u8,
+    ts_init: Option<UnixNanos>,
+    include_trades: bool,
+    bars_timestamp_on_close: bool,
+    config: Option<&DatabentoDecodeConfig>,
+) -> anyhow::Result<(Option<Data>, Option<Data>)> {
+    let (first, second) = decode_record(
+        record,
+        instrument_id,
+        price_precision,
+        ts_init,
+        include_trades,
+        bars_timestamp_on_close,
+    )?;
+
+    let exchange_ts = config
+        .filter(|config| config.ts_event_source == TsEventSource::Exchange)
+        .map(|_| record.header().ts_event)
+        .filter(|ts| *ts != dbn::UNDEF_TIMESTAMP);
+    let Some(ts) = exchange_ts else {
+        return Ok((first, second));
+    };
+
+    let ts_event = UnixNanos::from(ts);
+    let restamp = |mut data: Data| {
+        match &mut data {
+            Data::Quote(quote) => quote.ts_event = ts_event,
+            Data::Trade(trade) => trade.ts_event = ts_event,
+            Data::BookDelta(delta) => delta.ts_event = ts_event,
+            Data::BookDepth(depth) => depth.ts_event = ts_event,
+            _ => {}
+        }
+        data
+    };
+    Ok((first.map(restamp), second.map(restamp)))
 }
 
 const fn determine_timestamp(ts_init: Option<UnixNanos>, msg_timestamp: UnixNanos) -> UnixNanos {

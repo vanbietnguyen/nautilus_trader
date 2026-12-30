@@ -13,7 +13,10 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    fmt::{Debug, Formatter},
+};
 
 use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
@@ -22,10 +25,10 @@ use jiff::Timestamp;
 use nautilus_common::messages::data::{
     BarsResponse, BookDeltasResponse, BookDepthResponse, CustomDataResponse, DataRequestFailed,
     DataResponse, DataResponseEnvelope, FundingRatesResponse, InstrumentResponse,
-    InstrumentsResponse, QuotesResponse, RequestBars, RequestBookDeltas, RequestBookDepth,
-    RequestCommand, RequestCustomData, RequestFundingRates, RequestInstrument, RequestInstruments,
-    RequestQuotes, RequestTrades, SubscribeBars, SubscribeCommand, SubscribeCustomData,
-    SubscribeQuotes, SubscribeTrades, TradesResponse,
+    InstrumentsResponse, PARAMS_AVAILABLE_END, QuotesResponse, RequestBars, RequestBookDeltas,
+    RequestBookDepth, RequestCommand, RequestCustomData, RequestFundingRates, RequestInstrument,
+    RequestInstruments, RequestQuotes, RequestTrades, SubscribeBars, SubscribeCommand,
+    SubscribeCustomData, SubscribeQuotes, SubscribeTrades, TradesResponse,
 };
 use nautilus_core::{
     Params, UUID4, UnixNanos,
@@ -39,25 +42,53 @@ use nautilus_model::{
     identifiers::{ClientId, InstrumentId, Venue},
     instruments::{Instrument, InstrumentAny},
 };
-use nautilus_persistence::catalog::{
-    traits::{CatalogInstrumentQuery, CatalogQuery, DataCatalog},
-    worker::{CatalogReadTimeout, CatalogWorker},
+use nautilus_persistence::{
+    backend::parquet::catalog::QUERY_OPTIMIZE_FILE_LOADING,
+    catalog::{
+        session::DataBatchQueryResult,
+        traits::{CatalogInstrumentQuery, CatalogQuery, DataCatalog},
+        worker::{CatalogReadTimeout, CatalogWorker},
+    },
 };
 use serde_json::Value;
 use ustr::Ustr;
 
 use super::{
     DataEngine,
-    requests::{request_dates, request_params},
-    responses::datetime_to_unix_nanos_or_zero,
+    live_tail::HOLD_LIVE_TO_COMPLETION,
+    requests::{
+        FILTER_EXPR, QUOTES_REFUSED, has_continuous_future_params, request_dates, request_params,
+        sets_quotes, uncovered_window_reason,
+    },
+    responses::{
+        PlacedSource, WindowSource, append_failure, datetime_to_unix_nanos_or_zero,
+        parent_request_window,
+    },
+    time_range::has_time_range_pipeline_params,
 };
+use crate::replay::ReplaySource;
 
 const PARAM_SKIP_CATALOG_DATA: &str = "skip_catalog_data";
 pub(super) const PARAM_UPDATE_CATALOG: &str = "update_catalog";
 const PARAM_FORCE_INSTRUMENT_UPDATE: &str = "force_instrument_update";
 const PARAM_SUBSCRIPTION_NAME: &str = "subscription_name";
+/// Params key of a quotes or trades request: the `schema` each of its client legs carries, so its
+/// plan keeps its catalog leg (a `schema` sends the whole request to its client).
+const PARAM_CLIENT_SCHEMA: &str = "client_schema";
+/// Params key of a quotes or trades request, `"exchange"`: each of its client legs carries
+/// `ts_event_source` = `"exchange"`, a client's own param (Databento's history client then stamps
+/// each tick's `ts_event` with the exchange's time, as a catalog converted with that option does;
+/// only `ts_event` is aligned, `ts_init` stays the client's). Its catalog leg ignores it.
+const PARAM_CLIENT_TS_EVENT_SOURCE: &str = "client_ts_event_source";
+// The client legs' params a request's client-leg params set: (the request's key, the leg's key)
+const CLIENT_LEG_PARAMS: [(&str, &str); 2] = [
+    (PARAM_CLIENT_SCHEMA, "schema"),
+    (PARAM_CLIENT_TS_EVENT_SOURCE, "ts_event_source"),
+];
 pub(super) const PARAM_FROM_DAY_START: &str = "from_day_start";
 const CATALOG_CLIENT_ID: &str = "CATALOG";
+/// Why a part of the window of a request that builds bars has no source.
+const NO_SOURCE: &str = "no catalog file holds it and no client resolves";
 
 pub(crate) type CatalogMap = AHashMap<Ustr, DataCatalog>;
 
@@ -235,6 +266,30 @@ impl DataEngine {
         Ok(())
     }
 
+    /// Admits a request that sets `client_schema` or `client_ts_event_source`, or refuses it when
+    /// `client_schema` is not a string or `client_ts_event_source` is not `"exchange"`.
+    pub(super) fn admit_client_leg_params(request: &RequestCommand) -> anyhow::Result<()> {
+        let params = request_params(request);
+        if let Some(value) = params.and_then(|params| params.get(PARAM_CLIENT_SCHEMA))
+            && !value.is_string()
+        {
+            anyhow::bail!(
+                "Cannot plan the client legs of a request: `client_schema` must be a string"
+            );
+        }
+
+        if let Some(value) = params.and_then(|params| params.get(PARAM_CLIENT_TS_EVENT_SOURCE))
+            && value.as_str() != Some("exchange")
+        {
+            anyhow::bail!(
+                "Cannot plan the client legs of a request: `client_ts_event_source` must be \
+                 \"exchange\""
+            );
+        }
+
+        Ok(())
+    }
+
     /// Writes `response` back to a catalog when `request` asks for it (`update_catalog`).
     /// `validate_catalog_update` has accepted the request.
     ///
@@ -306,6 +361,56 @@ impl DataEngine {
             anyhow::bail!(failures.join("; "));
         }
         Ok(())
+    }
+
+    /// Writes the answer `response` of the request `request`, which `leg_id` names, back to a
+    /// catalog on its arrival (see [`Self::update_catalog_from_response`]), unless it answers a
+    /// leg of a `quotes` request whose catalog leg holds open sessions: a write-back can rename
+    /// a file such a session has listed and not yet opened (an empty answer extends the name of
+    /// the file next to it), so it then waits with the sessions until they have been read (see
+    /// [`Self::write_back_deferred`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a write-back run on arrival fails.
+    pub(super) fn update_catalog_on_arrival(
+        &mut self,
+        leg_id: &UUID4,
+        response: &DataResponse,
+        request: &RequestCommand,
+    ) -> anyhow::Result<()> {
+        let sessions = self
+            .request_pipeline_parent_request_id
+            .get(leg_id)
+            .and_then(|(parent_id, _)| self.catalog_leg_sessions.get_mut(parent_id));
+
+        if let Some(sessions) = sessions {
+            sessions
+                .write_backs
+                .push((response.clone(), request.clone()));
+            return Ok(());
+        }
+
+        self.update_catalog_from_response(response, request)
+    }
+
+    /// Runs the write-backs of a `quotes` request's client legs that waited for its catalog
+    /// leg's sessions (see [`Self::update_catalog_on_arrival`]), in their arrival order, once
+    /// the sessions have been read and dropped and before `answer`, the request's terminal, is
+    /// sent. A write-back that fails fails `answer` with its reason, as a failed leg does.
+    pub(super) fn write_back_deferred(
+        &mut self,
+        answer: DataResponseEnvelope,
+        write_backs: Vec<(DataResponse, RequestCommand)>,
+    ) -> DataResponseEnvelope {
+        write_backs
+            .into_iter()
+            .fold(answer, |answer, (response, request)| {
+                match self.update_catalog_from_response(&response, &request) {
+                    Ok(()) => answer,
+                    Err(e) => append_failure(answer, e.to_string()),
+                }
+            })
     }
 
     fn write_response_batch(
@@ -448,13 +553,39 @@ impl DataEngine {
             return self.dispatch_request_to_client(req).map(|_| ());
         };
 
+        let plan = self.plan_date_range_request(&req, &key)?;
+        self.dispatch_request_plan(req, plan)
+    }
+
+    /// Returns the plan of a date-range request for the one identifier `key`: one catalog leg
+    /// from the first catalog that covers part of the window (unless `skip_catalog_data`), plus
+    /// one client leg per interval it misses when a client resolves. A client's answer, empty or
+    /// not, is a source. When none resolves, a request that builds bars on a replay (see
+    /// [`Self::builds_bars_on_a_replay`]) gets a payload-free leg naming the first missed
+    /// interval, so its answer fails and closes nothing after its last record; any other request
+    /// is answered by its catalog leg alone, as before.
+    ///
+    /// A trades request that sets `quotes` misses every part of its window the catalog's trade
+    /// files or its quote files do not cover (their union, adjacent parts joined); with no
+    /// catalog covering any of the window (and no `skip_catalog_data`), the whole window for
+    /// both feeds. Within each such part its client is asked each feed only where the catalog
+    /// lacks that feed: trades legs, then quotes legs, each keeping its rows only there (see
+    /// [`RequestLeg::ClientFeed`]), so no row of a feed the catalog holds is asked, delivered
+    /// or written back (`update_catalog`) again; the pipeline merges their rows with the
+    /// catalog leg's by `ts_init`. When no client resolves, a payload-free leg names the first
+    /// such part and the feeds the catalog lacks there, whether or not the request builds bars.
+    fn plan_date_range_request(
+        &mut self,
+        req: &RequestCommand,
+        key: &RequestCatalogKey,
+    ) -> anyhow::Result<Vec<RequestLeg>> {
         let now_ns = self.clock.borrow().timestamp_ns();
         let now_dt = now_ns.to_datetime_utc();
-        let query_past_data = request_params(&req)
+        let query_past_data = request_params(req)
             .and_then(|p| p.get(PARAM_SUBSCRIPTION_NAME))
             .is_none();
 
-        let (start, end) = request_dates(&req);
+        let (start, end) = request_dates(req);
         let (start_dt, end_dt) = bound_request_dates(start, end, now_dt, query_past_data);
         let start_ns = datetime_to_unix_nanos_or_zero(start_dt);
         let end_ns = datetime_to_unix_nanos_or_zero(end_dt);
@@ -465,16 +596,16 @@ impl DataEngine {
             );
         }
 
-        let skip_catalog_data = request_params(&req)
+        let skip_catalog_data = request_params(req)
             .and_then(|p| p.get_bool(PARAM_SKIP_CATALOG_DATA))
             .unwrap_or(false);
-        let catalog_start_dt = catalog_request_start(&req, start_dt);
+        let catalog_start_dt = catalog_request_start(req, start_dt);
 
         let coverage = if skip_catalog_data {
             None
         } else {
             self.catalog_coverage_for_request(
-                &key,
+                key,
                 start_ns.as_u64(),
                 end_ns.as_u64(),
                 datetime_to_unix_nanos_or_zero(catalog_start_dt).as_u64(),
@@ -486,6 +617,30 @@ impl DataEngine {
             None => (None, vec![(start_ns.as_u64(), end_ns.as_u64())]),
         };
 
+        // A `quotes` request's client parts are where the catalog lacks either feed: with no
+        // catalog leg, the whole window for both
+        let quotes_missing = match winning_catalog {
+            _ if !sets_quotes(req) || skip_catalog_data => None,
+            Some(name) => {
+                let quotes_key =
+                    RequestCatalogKey::new(NautilusDataType::QuoteTick, key.identifier.clone());
+                Some(catalog_missing_intervals(
+                    self.catalogs
+                        .get_mut(&name)
+                        .expect("selected catalog is registered"),
+                    start_ns.as_u64(),
+                    end_ns.as_u64(),
+                    &quotes_key,
+                )?)
+            }
+            None => Some(vec![(start_ns.as_u64(), end_ns.as_u64())]),
+        };
+        let mut trades_missing = Vec::new();
+        if let Some(quotes_missing) = &quotes_missing {
+            trades_missing = std::mem::take(&mut missing_intervals);
+            missing_intervals = union_of_intervals(&trades_missing, quotes_missing);
+        }
+
         let client_id = req.client_id().copied();
         let venue = req.venue().copied();
         let has_client = self
@@ -493,33 +648,95 @@ impl DataEngine {
             .is_some();
 
         self.record_unfetched(
-            &req,
+            req,
             !has_client
                 && missing_intervals
                     .iter()
                     .any(|&(_, end)| end == end_ns.as_u64()),
         );
+        let mut plan = Vec::new();
+        let mut uncovered = None;
 
         if !has_client {
+            if let Some(quotes_missing) = &quotes_missing
+                && let Some(&part) = missing_intervals.first()
+            {
+                uncovered = Some(RequestLeg::Terminal {
+                    request_id: UUID4::new(),
+                    reason: uncovered_part_reason(part, &trades_missing, quotes_missing),
+                });
+            } else if self.builds_bars_on_a_replay(req)
+                && let Some(&(start, end)) = missing_intervals.first()
+            {
+                uncovered = Some(RequestLeg::Terminal {
+                    request_id: UUID4::new(),
+                    reason: uncovered_window_reason(start.into(), end.into(), NO_SOURCE),
+                });
+            }
             missing_intervals.clear();
         }
 
-        let mut plan = Vec::new();
-
         if let Some(catalog) = winning_catalog {
             let request =
-                with_dates_for_pipeline(&req, Some(catalog_start_dt), Some(end_dt), now_ns);
+                with_dates_for_pipeline(req, Some(catalog_start_dt), Some(end_dt), now_ns);
             plan.push(RequestLeg::Catalog { request, catalog });
         }
 
-        for (start, end) in missing_intervals {
+        // An open session's held request asks its client legs to read on to their source's
+        // completion, and keeps a feed's rows past its end (see `live_tail`)
+        let held_open = self.holds_open_session(*req.request_id());
+        let leg_request = |(start, end): (u64, u64)| {
             let start = UnixNanos::from(start).to_datetime_utc();
             let end = UnixNanos::from(end).to_datetime_utc();
-            let request = with_dates_for_pipeline(&req, Some(start), Some(end), now_ns);
-            plan.push(RequestLeg::Client(request));
+            let leg = with_client_leg_params(with_dates_for_pipeline(
+                req,
+                Some(start),
+                Some(end),
+                now_ns,
+            ));
+            if held_open {
+                with_param(leg, HOLD_LIVE_TO_COMPLETION, Value::Bool(true))
+            } else {
+                leg
+            }
+        };
+        let kept_rows = |missing: &[(u64, u64)]| {
+            let mut missing = missing.to_vec();
+            if held_open
+                && let Some(last) = missing.last_mut()
+                && last.1 == end_ns.as_u64()
+            {
+                last.1 = u64::MAX;
+            }
+            missing
+        };
+        for part in missing_intervals {
+            let Some(quotes_missing) = &quotes_missing else {
+                plan.push(RequestLeg::Client(leg_request(part)));
+                continue;
+            };
+
+            // Each feed is asked only over its own gaps in the part, so no client row is one the
+            // catalog holds, delivered or written back
+            for interval in intervals_within(&trades_missing, part) {
+                plan.push(RequestLeg::ClientFeed {
+                    request: leg_request(interval),
+                    missing: kept_rows(&trades_missing),
+                });
+            }
+            for interval in intervals_within(quotes_missing, part) {
+                plan.extend(client_quotes_leg(&leg_request(interval)).map(|request| {
+                    RequestLeg::ClientFeed {
+                        request,
+                        missing: kept_rows(quotes_missing),
+                    }
+                }));
+            }
         }
 
-        self.dispatch_request_plan(req, plan)
+        plan.extend(uncovered);
+
+        Ok(plan)
     }
 
     fn dispatch_batch_catalog_request(&mut self, parent: RequestCommand) -> anyhow::Result<()> {
@@ -569,6 +786,8 @@ impl DataEngine {
             }
         }
 
+        let mut uncovered = None;
+
         for ((start, end), ids) in clients {
             let member = with_request_instrument_ids(&parent, ids);
             let client_id = member.client_id().copied();
@@ -582,14 +801,26 @@ impl DataEngine {
                     self.record_unfetched(&member, true);
                 }
 
+                // A request that builds bars fails over the first missed interval, as one for
+                // a single instrument does (see `plan_date_range_request`)
+                if self.builds_bars_on_a_replay(&parent)
+                    && uncovered.is_none_or(|(first, _)| start < first)
+                {
+                    uncovered = Some((start, end));
+                }
                 continue;
             }
 
             let start = UnixNanos::from(start).to_datetime_utc();
             let end = UnixNanos::from(end).to_datetime_utc();
             let request = with_dates_for_pipeline(&member, Some(start), Some(end), now_ns);
-            plan.push(RequestLeg::Client(request));
+            plan.push(RequestLeg::Client(with_client_leg_params(request)));
         }
+
+        plan.extend(uncovered.map(|(start, end)| RequestLeg::Terminal {
+            request_id: UUID4::new(),
+            reason: uncovered_window_reason(start.into(), end.into(), NO_SOURCE),
+        }));
 
         self.dispatch_request_plan(parent, plan)
     }
@@ -669,6 +900,157 @@ impl DataEngine {
         Ok(None)
     }
 
+    /// Executes a trades request that carries `quotes`: admitted on its whole route and plan
+    /// ([`Self::admit_quotes`]), then its aggregators are prepared and its plan is dispatched
+    /// through the request pipeline.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the request is refused, its aggregators cannot be prepared, or its
+    /// plan cannot be dispatched; nothing of a refused request was dispatched.
+    pub(super) fn execute_quotes_request(&mut self, req: RequestCommand) -> anyhow::Result<()> {
+        let plan = self.admit_quotes(&req)?;
+        let request_id = *req.request_id();
+        self.prepare_request_bar_aggregators(&req)?;
+        let result = self.dispatch_request_plan(req, plan);
+        if result.is_err() {
+            self.cleanup_request_bar_aggregators(&request_id);
+        }
+        result
+    }
+
+    /// Returns the plan of a trades request that carries `quotes` when every leg of it carries
+    /// the instrument's quotes, before anything of the request is dispatched.
+    ///
+    /// It sees the request's whole route in the engine's routing order: its client, the
+    /// pipeline it is a leg of, the pipeline it nests itself in, its catalogs, its `schema`, its
+    /// instruments, and then the legs of its plan. The one admitted shape is a
+    /// single-instrument date-range request whose plan has one catalog leg over the whole
+    /// window, from the catalog that won on trades coverage, and for each part of the window
+    /// that catalog does not cover in either feed a trades and a quotes leg its client serves;
+    /// or, when no catalog covers any of the window, a trades and a quotes leg over the whole
+    /// window (see [`Self::plan_date_range_request`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The `quotes` param is not a boolean.
+    /// - Its client is external (this engine would answer nothing).
+    /// - It is a leg of a `RequestJoin` (whose rebuilt answer holds one data type).
+    /// - It sets continuous-future or time-range pipeline params (the pipeline answers child
+    ///   requests, not one time order).
+    /// - Its plan has no catalog leg (no catalog registered, a `schema` or `skip_catalog_data`).
+    /// - It does not name exactly one instrument (a batch).
+    /// - Its plan cannot be made.
+    ///
+    /// The error names the first such reason on the route.
+    fn admit_quotes(&mut self, req: &RequestCommand) -> anyhow::Result<Vec<RequestLeg>> {
+        let RequestCommand::Trades(cmd) = req else {
+            anyhow::bail!("{QUOTES_REFUSED}: only a trades request can set `quotes`");
+        };
+
+        anyhow::ensure!(
+            sets_quotes(req),
+            "{QUOTES_REFUSED}: `quotes` must be a boolean"
+        );
+
+        if let Some(client_id) = req.client_id()
+            && self.is_external_client(*client_id)
+        {
+            anyhow::bail!(
+                "{QUOTES_REFUSED}: its client {client_id} is external, so this engine answers \
+                 nothing"
+            );
+        }
+
+        if let Some(&(pipeline_id, _)) = self
+            .request_pipeline_parent_request_id
+            .get(req.request_id())
+        {
+            let join_id = self
+                .parent_join_request_id
+                .get(&pipeline_id)
+                .copied()
+                .unwrap_or(pipeline_id);
+            anyhow::bail!(
+                "{QUOTES_REFUSED}: it is a leg of the request join {join_id}, whose answer is \
+                 rebuilt as one data type"
+            );
+        }
+
+        let params = request_params(req);
+        if has_continuous_future_params(params) {
+            anyhow::bail!(
+                "{QUOTES_REFUSED}: its continuous-future params nest it in a continuous-future \
+                 pipeline, which answers bars only"
+            );
+        }
+
+        if has_time_range_pipeline_params(params) {
+            anyhow::bail!(
+                "{QUOTES_REFUSED}: its `time_range_generator` nests it in a time-range \
+                 pipeline, which answers each child window apart"
+            );
+        }
+
+        if !self.catalogs_registered() {
+            anyhow::bail!(
+                "{QUOTES_REFUSED}: no catalog is registered, so its plan has no catalog leg"
+            );
+        }
+
+        if request_has_schema(req) {
+            anyhow::bail!(
+                "{QUOTES_REFUSED}: its `schema` sends it to its client, so its plan has no \
+                 catalog leg"
+            );
+        }
+
+        if cmd.instrument_ids.len() != 1 {
+            anyhow::bail!(
+                "{QUOTES_REFUSED}: it must name exactly one instrument (batches are \
+                 refused), received {}",
+                cmd.instrument_ids.len(),
+            );
+        }
+        let Some(key) = request_identifier(req) else {
+            anyhow::bail!("{QUOTES_REFUSED}: its plan has no catalog leg");
+        };
+        let plan = self.plan_date_range_request(req, &key)?;
+        // With `skip_catalog_data` it has no catalog leg; with no catalog covering any of
+        // the window its client serves it whole (see `plan_date_range_request`)
+        if request_params(req)
+            .and_then(|p| p.get_bool(PARAM_SKIP_CATALOG_DATA))
+            .unwrap_or(false)
+        {
+            anyhow::bail!("{QUOTES_REFUSED}: its plan has no catalog leg");
+        }
+
+        Ok(plan)
+    }
+
+    /// Keeps the rows of `envelope`, an answer to a client leg of a `quotes` request for one
+    /// feed (see [`RequestLeg::ClientFeed`]), only inside the intervals where the catalog lacks
+    /// that feed; the leg's terminal ends its entry. Any other envelope is returned as it is.
+    pub(super) fn keep_client_feed_rows(
+        &mut self,
+        mut envelope: DataResponseEnvelope,
+    ) -> DataResponseEnvelope {
+        let leg_id = *envelope.correlation_id();
+        let Some(missing) = self.client_feed_missing.get(&leg_id) else {
+            return envelope;
+        };
+
+        if let Some(response) = envelope.response_mut() {
+            keep_rows_in_intervals(response, missing);
+        }
+
+        if envelope.completed() {
+            self.client_feed_missing.remove(&leg_id);
+        }
+        envelope
+    }
+
     fn dispatch_request_plan(
         &mut self,
         parent: RequestCommand,
@@ -688,7 +1070,7 @@ impl DataEngine {
                 None,
                 now,
             )?;
-            self.response(response);
+            self.payload_response(response);
             return Ok(());
         }
 
@@ -704,29 +1086,114 @@ impl DataEngine {
             self.register_request_pipeline_leg(leg.request_id(), parent_id);
         }
 
-        for leg in plan {
-            let request_id = leg.request_id();
-            let result = match leg {
-                RequestLeg::Catalog { request, catalog } => {
-                    self.dispatch_catalog_leg(request, catalog, worker_eligible)
-                }
-                RequestLeg::Client(request) => self.dispatch_request_to_client(request).map(|_| ()),
-                RequestLeg::Response(response) => {
-                    self.response(response);
-                    Ok(())
-                }
-            };
-
-            if let Err(e) = result {
-                self.request_failed(DataRequestFailed {
-                    request_id,
-                    reason: e.to_string(),
-                    response: None,
-                });
-            }
+        for leg in self.gate_client_legs(parent_id, plan) {
+            self.dispatch_plan_leg(leg, worker_eligible);
         }
 
         Ok(())
+    }
+
+    /// Returns the legs of `plan`, the plan of `parent_id`, to send now. When `parent_id` holds
+    /// an open session and has held no live record yet, its client legs (those its client
+    /// serves) are kept back, registered with its pipeline, until its hold's first live record
+    /// (see [`Self::send_gated_client_legs`]); its other legs go now, before them.
+    fn gate_client_legs(&mut self, parent_id: UUID4, plan: Vec<RequestLeg>) -> Vec<RequestLeg> {
+        if !self.awaits_first_live_record(parent_id) {
+            return plan;
+        }
+
+        let (gated, now): (Vec<_>, Vec<_>) = plan
+            .into_iter()
+            .partition(|leg| matches!(leg, RequestLeg::Client(_) | RequestLeg::ClientFeed { .. }));
+        if !gated.is_empty() {
+            log::info!(
+                "Holding back the {} client legs of the request {parent_id} until its hold's \
+                 first live record",
+                gated.len(),
+            );
+            self.gated_client_legs.insert(parent_id, gated);
+        }
+        now
+    }
+
+    /// Sends the client legs of `parent_id` kept back for its hold's first live record (see
+    /// [`Self::gate_client_legs`]), in their plan's order.
+    pub(super) fn send_gated_client_legs(&mut self, parent_id: UUID4) {
+        let Some(legs) = self.gated_client_legs.remove(&parent_id) else {
+            return;
+        };
+
+        log::info!(
+            "Sending the {} client legs of the request {parent_id} at its hold's first live record",
+            legs.len(),
+        );
+        for leg in legs {
+            self.dispatch_plan_leg(leg, false);
+        }
+    }
+
+    /// Ends the client legs of `parent_id` kept back for its hold's first live record, unsent:
+    /// each completes with no payload, the first carrying the reason, so its pipeline ends the
+    /// request with a failure through the engine's ordinary path.
+    pub(super) fn end_gated_client_legs(&mut self, parent_id: UUID4) {
+        let Some(legs) = self.gated_client_legs.remove(&parent_id) else {
+            return;
+        };
+
+        let mut reason = Some(format!(
+            "Did not send the {} client legs of the request {parent_id}: it ended before its \
+             hold's first live record",
+            legs.len(),
+        ));
+        for leg in legs {
+            self.process_response_envelope(DataResponseEnvelope::terminal(
+                leg.request_id(),
+                reason.take(),
+            ));
+        }
+    }
+
+    /// Whether `parent_id` has client legs kept back for its hold's first live record.
+    pub(super) fn has_gated_client_legs(&self, parent_id: UUID4) -> bool {
+        self.gated_client_legs.contains_key(&parent_id)
+    }
+
+    // Sends `leg` of a plan; a leg that cannot be sent fails as its source's failure would
+    fn dispatch_plan_leg(&mut self, leg: RequestLeg, worker_eligible: bool) {
+        let request_id = leg.request_id();
+
+        let result = match leg {
+            RequestLeg::Catalog { request, catalog } if sets_quotes(&request) => {
+                self.open_catalog_leg_sessions(&request, catalog)
+            }
+            RequestLeg::Catalog { request, catalog } => {
+                self.dispatch_catalog_leg(request, catalog, worker_eligible)
+            }
+            RequestLeg::Client(request) => self.dispatch_request_to_client(request).map(|_| ()),
+            RequestLeg::ClientFeed { request, missing } => {
+                self.client_feed_missing.insert(request_id, missing);
+                self.dispatch_request_to_client(request).map(|_| ())
+            }
+            RequestLeg::Response(response) => {
+                self.payload_response(response);
+                Ok(())
+            }
+            RequestLeg::Terminal { request_id, reason } => {
+                self.process_response_envelope(DataResponseEnvelope::terminal(
+                    request_id,
+                    Some(reason),
+                ));
+                Ok(())
+            }
+        };
+
+        if let Err(e) = result {
+            self.request_failed(DataRequestFailed {
+                request_id,
+                reason: e.to_string(),
+                response: None,
+            });
+        }
     }
 
     /// Enables worker-backed reads while the backtest can settle catalog replies.
@@ -841,7 +1308,7 @@ impl DataEngine {
         }
 
         let response = self.query_catalog_leg(&leg, catalog, context)?;
-        self.response(response);
+        self.payload_response(response);
         Ok(())
     }
 
@@ -1038,7 +1505,8 @@ impl DataEngine {
                     catalog.query_batch(
                         &CatalogQuery::new(NautilusDataType::OrderBookDepth)
                             .with_identifiers(Some(vec![cmd.single_instrument_id()?.to_string()]))
-                            .with_range(Some(start_ns), Some(end_ns)),
+                            .with_range(Some(start_ns), Some(end_ns))
+                            .with_params(Some(per_file_params())),
                     )?,
                 )?;
                 build_book_depth_catalog_response(
@@ -1054,6 +1522,104 @@ impl DataEngine {
                 anyhow::bail!("query_catalog_leg called with non-catalog-eligible variant {leg:?}")
             }
         }
+    }
+
+    /// Opens the catalog sessions of `leg`, a trades catalog leg that sets `quotes`, and answers
+    /// its slot with their identity and no rows: the rows are read as the pipeline's answer is
+    /// sent (see [`CatalogLegSessions`]).
+    ///
+    /// It opens two per-file sessions of the instrument in `catalog_name` over the leg's window,
+    /// its trades then its quotes, with `optimize_file_loading` false: each lists its files now
+    /// and opens each file as it is reached, so a file a client leg writes back before the
+    /// answer is sent is not read. Each becomes a source narrowed to the parent's window (see
+    /// [`WindowSource`]) that reads its first chunk now, so a file unreadable when the request
+    /// is sent fails the leg before any part. The sources are kept under the parent before the
+    /// slot is answered, since answering it may complete the pipeline in the same call; then
+    /// the leg's quotes go into its slot and its trades complete it, each with the identity
+    /// [`Self::query_catalog_leg`] gives a catalog leg's answer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `leg` is not a trades leg of a pipeline, or a session cannot be opened
+    /// or its first chunk read. The leg then fails, and the sessions opened are dropped.
+    fn open_catalog_leg_sessions(
+        &mut self,
+        leg: &RequestCommand,
+        catalog_name: Ustr,
+    ) -> anyhow::Result<()> {
+        let RequestCommand::Trades(cmd) = leg else {
+            anyhow::bail!("open_catalog_leg_sessions called with a non-trades leg {leg:?}");
+        };
+        let &(parent_id, slot) = self
+            .request_pipeline_parent_request_id
+            .get(&cmd.request_id)
+            .context("a catalog leg is registered with its pipeline before it is sent")?;
+
+        let (start, end) = request_dates(leg);
+        let start_ns = start
+            .map(datetime_to_unix_nanos_or_zero)
+            .expect("catalog leg has bounded start");
+        let end_ns = end
+            .map(datetime_to_unix_nanos_or_zero)
+            .expect("catalog leg has bounded end");
+        let ts_init = self.clock.borrow().timestamp_ns();
+        let client_id = leg.client_id().copied();
+        let venue = leg.venue().copied();
+        let used_client_id = self
+            .get_client(client_id.as_ref(), venue.as_ref())
+            .map(|value| value.client_id());
+
+        let identifier = cmd.single_instrument_id()?.to_string();
+        let (start, end) =
+            parent_request_window(self.request_pipeline_parent_request.get(&parent_id));
+        let catalog = self.catalogs.get_mut(&catalog_name).ok_or_else(|| {
+            anyhow::anyhow!("Catalog {catalog_name} disappeared between intervals query and read")
+        })?;
+
+        let query = |data_type| {
+            CatalogQuery::new(data_type)
+                .with_identifiers(Some(vec![identifier.clone()]))
+                .with_range(Some(start_ns), Some(end_ns))
+                .with_params(Some(per_file_params()))
+        };
+        let trades = catalog.query_batch_session(&query(NautilusDataType::TradeTick), None)?;
+        let quotes = catalog.query_batch_session(&query(NautilusDataType::QuoteTick), None)?;
+        let trades = WindowSource::new(session_chunks(trades), start, end)?;
+        let quotes = WindowSource::new(session_chunks(quotes), start, end)?;
+
+        self.catalog_leg_sessions.insert(
+            parent_id,
+            CatalogLegSessions {
+                slot,
+                quotes: Box::new(quotes),
+                trades: Box::new(trades),
+                write_backs: Vec::new(),
+            },
+        );
+
+        let quotes = DataResponse::Quotes(QuotesResponse::new(
+            cmd.request_id,
+            resolve_response_client_id(cmd.client_id, used_client_id),
+            cmd.instrument_ids.clone(),
+            Vec::new(),
+            Some(start_ns),
+            Some(end_ns),
+            ts_init,
+            Some(catalog_response_params(cmd.params.as_ref())),
+        ));
+        let trades = build_trades_catalog_response(
+            cmd,
+            Vec::<TradeTick>::new().into(),
+            start_ns,
+            end_ns,
+            used_client_id,
+            ts_init,
+        );
+
+        // The leg's quotes go into its slot first; its trades complete it
+        self.response_envelope(DataResponseEnvelope::new(quotes, false, None));
+        self.payload_response(trades);
+        Ok(())
     }
 
     fn dispatch_instrument_catalog_request(&mut self, req: RequestCommand) -> anyhow::Result<()> {
@@ -1118,7 +1684,7 @@ impl DataEngine {
                 )));
                 self.inflight_requests
                     .insert(cmd.request_id, RequestCommand::Instrument(cmd));
-                self.response(response);
+                self.payload_response(response);
                 return Ok(());
             }
         }
@@ -1255,7 +1821,7 @@ impl DataEngine {
         ));
         self.inflight_requests
             .insert(cmd.request_id, RequestCommand::Instruments(cmd));
-        self.response(response);
+        self.payload_response(response);
         Ok(())
     }
 }
@@ -1265,17 +1831,26 @@ struct RequestCatalogKey {
     identifier: Option<String>,
 }
 
+// The stretch a response covers: its request's, ending at the response's own end when its
+// source's data ended before the request's (it carries `PARAMS_AVAILABLE_END`)
 fn response_write_bounds(
     request: &RequestCommand,
     response: &DataResponse,
 ) -> (Option<UnixNanos>, Option<UnixNanos>) {
     let (start, end) = request_dates(request);
+    let real_end = response
+        .params()
+        .is_some_and(|params| params.contains_key(PARAMS_AVAILABLE_END))
+        .then(|| response.end())
+        .flatten();
 
     (
         start
             .map(datetime_to_unix_nanos_or_zero)
             .or(response.start()),
-        end.map(datetime_to_unix_nanos_or_zero).or(response.end()),
+        real_end
+            .or_else(|| end.map(datetime_to_unix_nanos_or_zero))
+            .or(response.end()),
     )
 }
 
@@ -1381,21 +1956,196 @@ struct CatalogCoverage {
     missing: Vec<(u64, u64)>,
 }
 
-enum RequestLeg {
+/// The open catalog sessions of a `quotes` request's catalog leg, each a source of its merged
+/// answer that holds the chunk it reads (see [`DataEngine::open_catalog_leg_sessions`]). They
+/// are kept under the request from the leg's dispatch for as long as its slots: its completion
+/// or expiry takes them before anything is sent, and a `reset` or `dispose` drops them, with
+/// the write-backs waiting on them unwritten.
+pub(super) struct CatalogLegSessions {
+    /// The leg's slot among its request's.
+    slot: usize,
+    quotes: Box<dyn ReplaySource>,
+    trades: Box<dyn ReplaySource>,
+    /// The answers of the request's client legs to write back once the sessions have been read,
+    /// each with its leg's request, in arrival order (see
+    /// [`DataEngine::update_catalog_on_arrival`]).
+    write_backs: Vec<(DataResponse, RequestCommand)>,
+}
+
+impl CatalogLegSessions {
+    /// Takes the client legs' write-backs waiting on the sessions.
+    pub(super) fn take_write_backs(&mut self) -> Vec<(DataResponse, RequestCommand)> {
+        std::mem::take(&mut self.write_backs)
+    }
+
+    /// Returns its quotes and its trades sources, each placed in its feed's slot order: after
+    /// the responses of that feed `slots` hold before its slot.
+    pub(super) fn placed(
+        self,
+        slots: &[Option<Vec<DataResponseEnvelope>>],
+    ) -> (PlacedSource, PlacedSource) {
+        let before = slots[..self.slot]
+            .iter()
+            .flatten()
+            .flatten()
+            .filter_map(DataResponseEnvelope::response);
+        let (quotes, trades) = before.fold((0, 0), |(quotes, trades), response| match response {
+            DataResponse::Quotes(_) => (quotes + 1, trades),
+            DataResponse::Trades(_) => (quotes, trades + 1),
+            _ => (quotes, trades),
+        });
+
+        ((quotes, self.quotes), (trades, self.trades))
+    }
+}
+
+impl Debug for CatalogLegSessions {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct(stringify!(CatalogLegSessions))
+            .field("slot", &self.slot)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The chunks of a catalog session, in order.
+fn session_chunks(
+    mut session: DataBatchQueryResult,
+) -> impl Iterator<Item = anyhow::Result<DataBatch>> {
+    std::iter::from_fn(move || session.next_batch().transpose())
+}
+
+#[derive(Debug)]
+pub(super) enum RequestLeg {
     Catalog {
         request: RequestCommand,
         catalog: Ustr,
     },
     Client(RequestCommand),
+    /// A client leg of a `quotes` request for one feed, over an interval where the catalog lacks
+    /// that feed: its rows are kept only inside `missing`, the intervals (inclusive, in order)
+    /// where the catalog lacks this feed, so a row the client stamps outside them is not
+    /// delivered (see [`DataEngine::keep_client_feed_rows`]).
+    ClientFeed {
+        request: RequestCommand,
+        missing: Vec<(u64, u64)>,
+    },
     Response(DataResponse),
+    /// A payload-free leg that completes at once with `reason`, carried into the parent's
+    /// failure reason.
+    Terminal {
+        request_id: UUID4,
+        reason: String,
+    },
 }
 
 impl RequestLeg {
     fn request_id(&self) -> UUID4 {
         match self {
-            Self::Catalog { request, .. } | Self::Client(request) => *request.request_id(),
+            Self::Catalog { request, .. }
+            | Self::Client(request)
+            | Self::ClientFeed { request, .. } => *request.request_id(),
             Self::Response(response) => *response.correlation_id(),
+            Self::Terminal { request_id, .. } => *request_id,
         }
+    }
+}
+
+/// Returns `left` and `right`, two lists of inclusive intervals each in order, as one list in
+/// order, overlapping or adjacent intervals joined.
+fn union_of_intervals(left: &[(u64, u64)], right: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut intervals = [left, right].concat();
+    intervals.sort_unstable();
+    let mut union: Vec<(u64, u64)> = Vec::with_capacity(intervals.len());
+
+    for (start, end) in intervals {
+        match union.last_mut() {
+            Some(last) if start <= last.1.saturating_add(1) => last.1 = last.1.max(end),
+            _ => union.push((start, end)),
+        }
+    }
+    union
+}
+
+/// Returns the parts of `intervals` (inclusive, in order) inside `part`, in order.
+fn intervals_within(intervals: &[(u64, u64)], (start, end): (u64, u64)) -> Vec<(u64, u64)> {
+    intervals
+        .iter()
+        .filter(|&&(first, last)| first <= end && start <= last)
+        .map(|&(first, last)| (first.max(start), last.min(end)))
+        .collect()
+}
+
+/// Returns the failure reason of a `quotes` request whose window's `part` no catalog file covers
+/// and no client resolves, naming the feeds whose missed intervals (`trades_missing`,
+/// `quotes_missing`) meet it.
+fn uncovered_part_reason(
+    (start, end): (u64, u64),
+    trades_missing: &[(u64, u64)],
+    quotes_missing: &[(u64, u64)],
+) -> String {
+    let meets = |missing: &[(u64, u64)]| {
+        missing
+            .iter()
+            .any(|&(first, last)| first <= end && start <= last)
+    };
+    let feeds = match (meets(trades_missing), meets(quotes_missing)) {
+        (true, true) => "trades and quotes",
+        (true, false) => "trades",
+        _ => "quotes",
+    };
+    uncovered_window_reason(
+        start.into(),
+        end.into(),
+        &format!("no catalog file holds its {feeds} and no client resolves"),
+    )
+}
+
+/// Returns the quotes leg that goes with the client leg `trades` of a `quotes` request: the same
+/// instruments, window, limit, client and parameters, under an ID of its own. `None` when `trades`
+/// is not a trades request.
+fn client_quotes_leg(trades: &RequestCommand) -> Option<RequestCommand> {
+    let RequestCommand::Trades(cmd) = trades else {
+        return None;
+    };
+    Some(RequestCommand::Quotes(RequestQuotes {
+        instrument_ids: cmd.instrument_ids.clone(),
+        start: cmd.start,
+        end: cmd.end,
+        limit: cmd.limit,
+        client_id: cmd.client_id,
+        request_id: UUID4::new(),
+        ts_init: cmd.ts_init,
+        params: cmd.params.clone(),
+    }))
+}
+
+/// Keeps the quotes or trades of `response` whose `ts_init` falls in one of `intervals`
+/// (inclusive, in order); any other response is left as it is.
+fn keep_rows_in_intervals(response: &mut DataResponse, intervals: &[(u64, u64)]) {
+    let inside = |ts_init: UnixNanos| {
+        let after = intervals.partition_point(|&(first, _)| first <= ts_init.as_u64());
+        after > 0 && ts_init.as_u64() <= intervals[after - 1].1
+    };
+    match response {
+        DataResponse::Quotes(response) => {
+            response.data = response
+                .data
+                .iter()
+                .filter(|quote| inside(quote.ts_init))
+                .copied()
+                .collect::<Vec<_>>()
+                .into();
+        }
+        DataResponse::Trades(response) => {
+            response.data = response
+                .data
+                .iter()
+                .filter(|trade| inside(trade.ts_init))
+                .copied()
+                .collect::<Vec<_>>()
+                .into();
+        }
+        _ => {}
     }
 }
 
@@ -1486,6 +2236,17 @@ fn catalog_missing_intervals(
         key.catalog_data_type(),
         key.identifier.as_deref(),
     )
+}
+
+/// Returns the catalog query params that read each file as its own table, as it is reached.
+///
+/// Read as one table, an instrument's folder costs memory out of proportion to a short range: a day
+/// of 200-level depth requested a quarter hour at a time held 2 GB that way and 0.2 GB per file.
+fn per_file_params() -> Params {
+    Params::new(IndexMap::from([(
+        QUERY_OPTIMIZE_FILE_LOADING.to_owned(),
+        Value::Bool(false),
+    )]))
 }
 
 fn tick_catalog_query(
@@ -1599,6 +2360,60 @@ fn request_limit(request: &RequestCommand) -> Option<std::num::NonZeroUsize> {
     }
 }
 
+/// Returns `request`, a client leg, carrying `schema` = its `client_schema` and
+/// `ts_event_source` = its `client_ts_event_source` when it is a quotes or trades request that
+/// sets them (its quotes leg copies its params: see [`client_quotes_leg`]).
+fn with_client_leg_params(request: RequestCommand) -> RequestCommand {
+    let Some(params) = request_params(&request) else {
+        return request;
+    };
+    let mut leg_params: Option<IndexMap<String, Value>> = None;
+    for &(key, leg_key) in &CLIENT_LEG_PARAMS {
+        if let Some(value) = params.get(key) {
+            leg_params
+                .get_or_insert_with(|| IndexMap::clone(params))
+                .insert(leg_key.to_owned(), value.clone());
+        }
+    }
+    let Some(leg_params) = leg_params else {
+        return request;
+    };
+    let leg_params = Some(Params::new(leg_params));
+
+    match request {
+        RequestCommand::Trades(mut cmd) => {
+            cmd.params = leg_params;
+            RequestCommand::Trades(cmd)
+        }
+        RequestCommand::Quotes(mut cmd) => {
+            cmd.params = leg_params;
+            RequestCommand::Quotes(cmd)
+        }
+        request => request,
+    }
+}
+
+/// Returns `request`, a trades or quotes client leg, with its param `key` set to `value`.
+fn with_param(request: RequestCommand, key: &str, value: Value) -> RequestCommand {
+    let with = |params: Option<Params>| {
+        let mut params = params.map_or_default(|params| IndexMap::clone(&params));
+        params.insert(key.to_owned(), value);
+        Some(Params::new(params))
+    };
+
+    match request {
+        RequestCommand::Trades(mut cmd) => {
+            cmd.params = with(cmd.params);
+            RequestCommand::Trades(cmd)
+        }
+        RequestCommand::Quotes(mut cmd) => {
+            cmd.params = with(cmd.params);
+            RequestCommand::Quotes(cmd)
+        }
+        request => request,
+    }
+}
+
 fn request_has_schema(request: &RequestCommand) -> bool {
     matches!(
         request,
@@ -1667,7 +2482,7 @@ fn response_instrument_ids(
 
 fn request_filter_expr(params: Option<&Params>) -> Option<String> {
     params
-        .and_then(|params| params.get_str("filter_expr"))
+        .and_then(|params| params.get_str(FILTER_EXPR))
         .filter(|filter_expr| !filter_expr.is_empty())
         .map(ToString::to_string)
 }

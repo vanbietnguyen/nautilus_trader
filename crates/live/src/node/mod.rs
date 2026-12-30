@@ -181,6 +181,12 @@ pub use state::{LiveNodeHandle, NodeRunMode, NodeState};
 const DISPATCHES_PER_YIELD: usize = 64;
 const MAX_TRADING_STATE_SYNC_STEPS: usize = 8;
 
+/// The refusal of a start after an exit of the node closed its message bus way out.
+///
+/// The way out is not made again: a new one would restart its stream's numbers under the same
+/// program start.
+const EXTERNAL_EGRESS_CLOSED: &str = "Message bus way out was closed by an earlier exit of this node; build a new node to start again";
+
 static NODE_PROCESS_OWNED: AtomicBool = AtomicBool::new(false);
 
 type StreamProcessorCallback = dyn Fn(&dyn Any, &serde_json::Value) -> anyhow::Result<()> + 'static;
@@ -215,6 +221,8 @@ pub struct LiveNode {
     external_msgbus: Option<ExternalMessageBusIngress>,
     stream_processors: Vec<StreamProcessor>,
     shutdown_deadline: Option<dst::time::Instant>,
+    /// Whether an exit of this node closed the message bus way out, which is not made again.
+    external_egress_closed: bool,
     #[cfg(feature = "plugin")]
     plugins: plugin::NodePlugins,
 
@@ -268,6 +276,7 @@ impl LiveNode {
             external_msgbus,
             stream_processors: Vec::new(),
             shutdown_deadline: None,
+            external_egress_closed: false,
             #[cfg(feature = "plugin")]
             plugins: plugin::NodePlugins,
             _process_owner: process_owner,
@@ -477,17 +486,50 @@ impl LiveNode {
     /// - This thread has queued callback delivery selected at entry. The check runs before any
     ///   startup step, because this method runs no event loop to deliver the callbacks.
     /// - The node is already running.
+    /// - An earlier exit closed the message bus egress.
     /// - Startup fails.
     pub async fn start(&mut self) -> anyhow::Result<()> {
         anyhow::ensure!(
             !actor::callbacks_queued(),
             "Queued callback delivery is selected but LiveNode::start() does not run an event loop to deliver callbacks; use LiveNode::run()"
         );
+        if self.external_egress_closed {
+            anyhow::bail!(EXTERNAL_EGRESS_CLOSED);
+        }
 
         if self.state().is_running() {
             anyhow::bail!("Already running");
         }
 
+        let start_result = self.start_standalone().await;
+
+        if self.state().is_running() {
+            return start_result;
+        }
+
+        let start_result = self.send_failed_start_records(start_result);
+        self.close_external_egress(start_result).await
+    }
+
+    /// Dispatches the client events a failed start left in the retained runner when the message
+    /// bus has a way out. This exit closes that way out and the node then refuses another start,
+    /// so nothing else would send them. Without a way out they stay queued for the next start.
+    fn send_failed_start_records(
+        &mut self,
+        start_result: anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let has_way_out = msgbus::get_message_bus().borrow().has_backing;
+        if !has_way_out || self.runner.is_none() {
+            return start_result;
+        }
+
+        Self::shutdown_result(
+            self.drain_startup_channels(DrainMode::EventsOnly),
+            start_result,
+        )
+    }
+
+    async fn start_standalone(&mut self) -> anyhow::Result<()> {
         if self.external_msgbus.is_some() {
             log::warn!(
                 "External message bus ingress is configured but LiveNode::start() does not service it; use LiveNode::run()"
@@ -514,6 +556,16 @@ impl LiveNode {
             anyhow::bail!("Not running");
         }
 
+        let stop_result = self.stop_node().await;
+
+        if self.state().is_running() {
+            return stop_result;
+        }
+
+        self.close_external_egress(stop_result).await
+    }
+
+    async fn stop_node(&mut self) -> anyhow::Result<()> {
         self.handle.set_shutting_down();
         self.sync_trading_state();
 
@@ -1110,8 +1162,13 @@ impl LiveNode {
     /// # Errors
     ///
     /// Returns an error if the node fails to start, encounters a runtime error, or shuts down
-    /// with retained submissions unresolved at the end of `delay_post_stop`.
+    /// with retained submissions unresolved at the end of `delay_post_stop`, or if an earlier
+    /// exit of this node closed its message bus way out.
     pub async fn run_with_mode(&mut self, mode: NodeRunMode) -> anyhow::Result<()> {
+        if self.external_egress_closed {
+            anyhow::bail!(EXTERNAL_EGRESS_CLOSED);
+        }
+
         if self.state().is_running() {
             anyhow::bail!("Already running");
         }
@@ -1124,7 +1181,13 @@ impl LiveNode {
         let owns_signals = mode.owns_signals() && !self.kernel.is_event_store_replay_configured();
         let stop_signal = wait_for_stop_signal(owns_signals, self.handle.clone());
         let _delivery = QueuedCallbackScope::enter();
-        self.run_loop(stop_signal, owns_signals).await
+        let run_result = self.run_loop(stop_signal, owns_signals).await;
+
+        if self.state().is_running() {
+            return run_result;
+        }
+
+        self.close_external_egress(run_result).await
     }
 
     async fn run_loop(
@@ -1305,13 +1368,7 @@ impl LiveNode {
             .abort_reason()
             .or_else(|| self.startup_abort_reason())
         {
-            self.abort_startup(reason, Ok(())).await?;
-
-            if integrated {
-                self.drain_aborted_startup();
-            }
-
-            return Ok(());
+            return self.abort_live_startup(reason, Ok(()), integrated).await;
         }
 
         let Some(result) =
@@ -1410,11 +1467,15 @@ impl LiveNode {
         }
     }
 
-    fn drain_startup_channels(&mut self) -> Result<(), actor::CallbackDispatchError> {
+    fn drain_startup_channels(
+        &mut self,
+        mode: DrainMode,
+    ) -> Result<(), actor::CallbackDispatchError> {
         let mut receivers = RunnerReceivers::for_startup(&mut self.runner, &self.handle);
         Self::drain_receivers(
             &mut receivers,
             self.pending.exec_evts.drain(..),
+            mode,
             |event| {
                 self.exec_manager
                     .dispatch_exec_event(event, &self.kernel.exec_engine);
@@ -1800,9 +1861,8 @@ impl LiveNode {
                             self.process_external_msgbus_message(&message);
                         }
                         None => {
-                            log::info!("External message bus ingress closed");
                             external_msgbus_rx = None;
-                            self.close_external_ingress();
+                            self.end_external_ingress();
                         }
                     }
 
@@ -2053,11 +2113,27 @@ impl LiveNode {
     }
 
     fn finish_external_ingress_connection(&mut self, startup: Option<&StartupIngress>) {
-        if startup.is_some_and(|ingress| ingress.receiver.is_none())
-            && let Some(mut ingress) = self.external_msgbus.take_if(|ingress| !ingress.is_closed())
-        {
-            ingress.close();
+        if startup.is_some_and(|ingress| ingress.receiver.is_none()) {
+            self.end_external_ingress();
         }
+    }
+
+    /// Closes the external ingress after its receiver ended, with one line: at error level when
+    /// the node had not stopped its read, which then ended unexpectedly, and at info level when it
+    /// had.
+    fn end_external_ingress(&mut self) {
+        let Some(external_ingress) = self.external_msgbus.as_ref() else {
+            return;
+        };
+
+        if external_ingress.is_closed() {
+            log::info!("External message bus ingress closed");
+        } else {
+            log::error!(
+                "External message bus ingress read ended unexpectedly: inbound messages are no longer received"
+            );
+        }
+        self.close_external_ingress();
     }
 
     fn close_external_ingress(&mut self) {
@@ -2336,7 +2412,7 @@ impl LiveNode {
         self.pending.system_commands.clear();
         let result = self.abort_after_trader_start_failure(e).await;
         if integrated {
-            Self::shutdown_result(self.drain_startup_channels(), result)
+            Self::shutdown_result(self.drain_startup_channels(DrainMode::All), result)
         } else {
             result
         }
@@ -2439,13 +2515,28 @@ impl LiveNode {
         startup: anyhow::Result<()>,
         integrated: bool,
     ) -> anyhow::Result<()> {
+        let stop_requested = startup.is_ok();
         let result = self.abort_startup(reason, startup).await;
 
-        if integrated {
-            self.drain_aborted_startup();
+        if !integrated {
+            return result;
         }
 
-        result
+        if !stop_requested {
+            self.drain_aborted_startup();
+            return result;
+        }
+
+        // Keep final client records even when the disconnect fails. Do not run commands
+        // or fire timers against clients that failed to disconnect during startup abort.
+        let mode = if result.is_err() {
+            DrainMode::EventsOnly
+        } else {
+            DrainMode::All
+        };
+        self.pending.system_events.clear();
+        self.pending.system_commands.clear();
+        Self::shutdown_result(self.drain_startup_channels(mode), result)
     }
 
     fn drain_aborted_startup(&mut self) {
@@ -2494,7 +2585,7 @@ impl LiveNode {
 
         let final_dispatch = residual_result.and_then(|_| {
             if integrated {
-                self.drain_startup_channels()
+                self.drain_startup_channels(DrainMode::All)
             } else {
                 self.drain_runner_pending();
                 Ok(())
@@ -2725,14 +2816,41 @@ impl LiveNode {
         }
     }
 
+    /// Closes the message bus way out, awaiting its close, and returns `stop_result`.
+    ///
+    /// `start`, `stop` and `run_with_mode` each call this once at their exit when they leave the
+    /// node not running, after their last dispatch, so what the clients sent while they
+    /// disconnected reaches the way out before it closes (a failed `start` dispatches the
+    /// clients' events alone, see [`Self::send_failed_start_records`]). The bus is borrowed only
+    /// to begin the close, so the node's thread runs other tasks while the close is awaited. When
+    /// the bus had a way out to close, the node remembers it and refuses to start again.
+    async fn close_external_egress(
+        &mut self,
+        stop_result: anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let close = msgbus::get_message_bus().borrow_mut().begin_close();
+
+        if let Some(close) = close {
+            self.external_egress_closed = true;
+            close.await;
+        }
+        stop_result
+    }
+
     fn drain_final_channels(
         receivers: &mut RunnerReceivers<'_>,
         dispatch: impl FnMut(ExecutionEvent),
     ) -> Result<(), actor::CallbackDispatchError> {
-        Self::drain_receivers(receivers, std::iter::empty(), dispatch, || {
-            while drain_callback_batch()? {}
-            Ok(())
-        })
+        Self::drain_receivers(
+            receivers,
+            std::iter::empty(),
+            DrainMode::All,
+            dispatch,
+            || {
+                while drain_callback_batch()? {}
+                Ok(())
+            },
+        )
     }
 
     fn drain_channels(
@@ -2740,7 +2858,7 @@ impl LiveNode {
         deferred: impl ExactSizeIterator<Item = DispatchMessage<ExecutionEvent>>,
         dispatch: impl FnMut(ExecutionEvent),
     ) {
-        let Ok(()) = Self::drain_receivers(receivers, deferred, dispatch, || {
+        let Ok(()) = Self::drain_receivers(receivers, deferred, DrainMode::All, dispatch, || {
             Ok::<_, std::convert::Infallible>(())
         });
     }
@@ -2748,6 +2866,7 @@ impl LiveNode {
     fn drain_receivers<E>(
         receivers: &mut RunnerReceivers<'_>,
         deferred_exec_events: impl ExactSizeIterator<Item = DispatchMessage<ExecutionEvent>>,
+        mode: DrainMode,
         mut dispatch: impl FnMut(ExecutionEvent),
         mut settle: impl FnMut() -> Result<(), E>,
     ) -> Result<(), E> {
@@ -2776,7 +2895,9 @@ impl LiveNode {
         };
 
         while let Ok(handler) = receivers.time_evt.try_recv() {
-            let _ = AsyncRunner::handle_time_event(handler);
+            if mode == DrainMode::All {
+                let _ = AsyncRunner::handle_time_event(handler);
+            }
             after_message()?;
         }
 
@@ -2794,7 +2915,9 @@ impl LiveNode {
         }
 
         while let Ok(cmd) = receivers.data_cmd.try_recv() {
-            AsyncRunner::handle_data_command(cmd);
+            if mode == DrainMode::All {
+                AsyncRunner::handle_data_command(cmd);
+            }
             after_message()?;
         }
 
@@ -2805,7 +2928,9 @@ impl LiveNode {
         }
 
         while let Ok(cmd) = receivers.exec_cmd.try_recv() {
-            AsyncRunner::handle_trading_command(cmd);
+            if mode == DrainMode::All {
+                AsyncRunner::handle_trading_command(cmd);
+            }
             after_message()?;
         }
 
@@ -3432,7 +3557,7 @@ where
             result = &mut future => return result,
             message = async { match receiver.as_mut() { Some(receiver) => receiver.recv().await, None => std::future::pending().await } }, if pending.len() < capacity => {
                 let Some(message) = message else {
-                    log::info!("External message bus ingress closed");
+                    // The node logs the end once this phase returns
                     *receiver = None;
                     continue;
                 };
@@ -3458,6 +3583,12 @@ async fn recv_external_msgbus_message(
         Some(rx) => rx.recv().await,
         None => std::future::pending::<Option<BusMessage>>().await,
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DrainMode {
+    All,
+    EventsOnly,
 }
 
 // A cancelled run owns its receivers and buffered messages even before the loop starts
@@ -11873,21 +12004,542 @@ mod tests {
 
     mod shutdown {
         use nautilus_common::{
-            clients::ExecutionReportTask,
+            clients::{DataClient, ExecutionReportTask},
             component::component_state,
             enums::ComponentState,
             messages::{
                 data::UnsubscribeCommand,
                 execution::{CancelOrder, QueryOrder},
             },
-            msgbus::stubs::get_any_saving_handler,
+            msgbus::{
+                MessageBusBacking, MessageBusBackingFactory, stubs::get_any_saving_handler,
+                switchboard::get_quotes_topic,
+            },
         };
+        use nautilus_data::DataClientAdapter;
+        use nautilus_model::data::Data;
         #[cfg(feature = "python")]
         use pyo3::{prelude::*, types::PyDict};
 
         use super::*;
         #[cfg(feature = "python")]
         use crate::python::node::PyLiveNode;
+
+        /// The steps of a stop as the node's way out and its client see them, in order.
+        type StopSteps = Arc<Mutex<Vec<String>>>;
+
+        /// The topic the client publishes on while it disconnects.
+        const DISCONNECT_TOPIC: &str = "data.quotes.DISCONNECT";
+
+        /// The topic the client publishes on when the kernel's finalize stops it.
+        const FINALIZE_TOPIC: &str = "data.quotes.FINALIZE";
+
+        /// A node whose way out records its steps, with an inbound key listed when `inbound` is set, and
+        /// one data client that publishes while it disconnects, failing its disconnect when
+        /// `fail_disconnect` is set.
+        fn stop_recording_node(inbound: bool, fail_disconnect: bool) -> (LiveNode, StopSteps) {
+            sending_stop_recording_node(inbound, fail_disconnect, false)
+        }
+
+        /// The node of [`stop_recording_node`], whose client also sends one quote through the node's data
+        /// event sender while it disconnects when `send_on_disconnect` is set.
+        fn sending_stop_recording_node(
+            inbound: bool,
+            fail_disconnect: bool,
+            send_on_disconnect: bool,
+        ) -> (LiveNode, StopSteps) {
+            let steps = StopSteps::default();
+            let factory = StopRecordingBackingFactory {
+                steps: steps.clone(),
+                close_gate: Mutex::default(),
+                receiver: Mutex::default(),
+            };
+            let msgbus = inbound.then(|| MessageBusConfig {
+                external_streams: Some(vec!["operator".to_string()]),
+                ..Default::default()
+            });
+            let node = recording_node(msgbus, fail_disconnect, send_on_disconnect, false, factory);
+            (node, steps)
+        }
+
+        fn recording_node(
+            msgbus: Option<MessageBusConfig>,
+            fail_disconnect: bool,
+            send_on_disconnect: bool,
+            stop_on_connect: bool,
+            factory: StopRecordingBackingFactory,
+        ) -> LiveNode {
+            let steps = factory.steps.clone();
+            let config = LiveNodeConfig {
+                logging: LoggerConfig::default(),
+                msgbus,
+                exec_engine: crate::config::LiveExecutionEngineConfig {
+                    reconciliation: false,
+                    ..Default::default()
+                },
+                delay_post_stop: Duration::ZERO,
+                timeout_disconnection: Duration::from_millis(500),
+                ..Default::default()
+            };
+            let node = LiveNodeBuilder::from_config(config)
+                .unwrap()
+                .with_external_msgbus_factory(Box::new(factory))
+                .build()
+                .unwrap();
+            let client = StopRecordingClient {
+                stop_on_connect: stop_on_connect.then(|| node.handle()),
+                steps,
+                connected: true,
+                fail_disconnect,
+                send_on_disconnect,
+            };
+            node.kernel.data_engine.borrow_mut().register_client(
+                DataClientAdapter::new(client.client_id(), None, false, false, Box::new(client)),
+                None,
+            );
+            node
+        }
+
+        /// The steps of a started node's stop with an inbound key listed: the client connected, then
+        /// the read stopped, the client disconnected, its record and the kernel's written, then the way
+        /// out closed.
+        fn stop_steps() -> Vec<String> {
+            vec![
+                "client connected".to_string(),
+                "read stopped".to_string(),
+                "client disconnected".to_string(),
+                format!("published {DISCONNECT_TOPIC}"),
+                format!("published {FINALIZE_TOPIC}"),
+                "closed".to_string(),
+            ]
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn test_stop_stops_read_then_disconnects_then_closes_way_out() {
+            let (mut node, steps) = stop_recording_node(true, false);
+            node.start().await.unwrap();
+
+            node.stop().await.unwrap();
+            let seen = steps.lock().clone();
+            node.dispose();
+
+            assert_eq!(seen, stop_steps());
+        }
+
+        /// The instrument of the quote the client sends through the node's data event sender.
+        const SENT_INSTRUMENT_ID: &str = "SENT.SIM";
+
+        /// The quote the client sends through the node's data event sender while it disconnects.
+        fn sent_quote() -> QuoteTick {
+            QuoteTick {
+                instrument_id: InstrumentId::from(SENT_INSTRUMENT_ID),
+                ..QuoteTick::default()
+            }
+        }
+
+        /// The steps of a started node's stop with no inbound key, whose client sent a quote while it
+        /// disconnected: its record and the kernel's written, the sent quote written by the final drain,
+        /// then the way out closed, once.
+        fn sent_stop_steps() -> Vec<String> {
+            vec![
+                "client connected".to_string(),
+                "client disconnected".to_string(),
+                format!("published {DISCONNECT_TOPIC}"),
+                format!("published {FINALIZE_TOPIC}"),
+                format!("published {}", get_quotes_topic(sent_quote().instrument_id)),
+                "closed".to_string(),
+            ]
+        }
+
+        fn assert_stop_result(result: anyhow::Result<()>, fail_disconnect: bool) {
+            if fail_disconnect {
+                let error = result.unwrap_err().to_string();
+                assert!(
+                    error.contains("Failed to disconnect data clients: STOP-RECORDING"),
+                    "{error}"
+                );
+            } else {
+                result.unwrap();
+            }
+        }
+
+        #[rstest]
+        #[tokio::test(flavor = "current_thread")]
+        async fn test_run_writes_record_sent_during_disconnect_before_closing_way_out(
+            #[values(false, true)] fail_disconnect: bool,
+        ) {
+            let (mut node, steps) = sending_stop_recording_node(false, fail_disconnect, true);
+            let handle = node.handle();
+            let stop = tokio::spawn(async move {
+                while !handle.is_running() {
+                    tokio::task::yield_now().await;
+                }
+                handle.stop();
+            });
+
+            let result = node.run().await;
+            stop.await.unwrap();
+            node.dispose();
+            let seen = steps.lock().clone();
+
+            assert_stop_result(result, fail_disconnect);
+            assert_eq!(seen, sent_stop_steps());
+        }
+
+        #[rstest]
+        #[tokio::test(flavor = "current_thread")]
+        async fn test_stop_writes_record_sent_during_disconnect_before_closing_way_out(
+            #[values(false, true)] fail_disconnect: bool,
+        ) {
+            let (mut node, steps) = sending_stop_recording_node(false, fail_disconnect, true);
+            node.start().await.unwrap();
+
+            let result = node.stop().await;
+            node.dispose();
+            let seen = steps.lock().clone();
+
+            assert_stop_result(result, fail_disconnect);
+            assert_eq!(seen, sent_stop_steps());
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn test_run_aborting_on_connect_drains_the_failing_disconnect() {
+            let steps = StopSteps::default();
+            let factory = StopRecordingBackingFactory {
+                steps: steps.clone(),
+                close_gate: Mutex::default(),
+                receiver: Mutex::default(),
+            };
+            let mut node = recording_node(None, true, true, true, factory);
+            let result = node.run().await;
+            node.dispose();
+            assert_stop_result(result, true);
+            assert_eq!(*steps.lock(), sent_stop_steps());
+        }
+
+        /// What ends a start after its client connected.
+        #[derive(Clone, Copy, Debug)]
+        enum StartFailure {
+            StopRequested,
+            TraderStart,
+        }
+
+        #[rstest]
+        #[tokio::test(flavor = "current_thread")]
+        async fn test_failed_start_writes_record_sent_during_disconnect_before_closing_way_out(
+            #[values(StartFailure::StopRequested, StartFailure::TraderStart)] failure: StartFailure,
+            #[values(false, true)] standalone: bool,
+        ) {
+            let (mut node, steps) = sending_stop_recording_node(false, false, true);
+            match failure {
+                StartFailure::StopRequested => node.handle().stop(),
+                StartFailure::TraderStart => {
+                    node.add_actor(StartFailingActor::new()).unwrap();
+                }
+            }
+
+            let result = if standalone {
+                node.start().await
+            } else {
+                node.run().await
+            };
+            let seen = steps.lock().clone();
+            node.dispose();
+            let seen_after_dispose = steps.lock().clone();
+
+            match failure {
+                StartFailure::StopRequested => result.unwrap(),
+                StartFailure::TraderStart => {
+                    let error = result.unwrap_err().to_string();
+                    assert!(error.contains(START_REFUSED), "{error}");
+                }
+            }
+            assert_eq!(seen, sent_stop_steps());
+            assert_eq!(seen_after_dispose, seen);
+        }
+
+        /// The entry point that leaves the node not running.
+        #[derive(Clone, Copy, Debug)]
+        enum NodeExit {
+            Stop,
+            Run,
+            FailedStart,
+        }
+
+        #[rstest]
+        #[tokio::test(flavor = "current_thread")]
+        async fn test_entry_point_returns_after_its_awaited_close_without_blocking_its_thread(
+            #[values(NodeExit::Stop, NodeExit::Run, NodeExit::FailedStart)] exit: NodeExit,
+        ) {
+            let (begun_tx, begun_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            let steps = StopSteps::default();
+            let factory = StopRecordingBackingFactory {
+                steps: steps.clone(),
+                close_gate: Mutex::new(Some(CloseGate {
+                    begun: begun_tx,
+                    release: release_rx,
+                })),
+                receiver: Mutex::default(),
+            };
+            let mut node = recording_node(None, false, true, false, factory);
+            // Another task on the node's one thread: it runs only while the node's thread is free
+            let released = Arc::new(AtomicBool::new(false));
+            tokio::spawn({
+                let released = released.clone();
+                async move {
+                    if begun_rx.await.is_ok() {
+                        released.store(true, Ordering::SeqCst);
+                        release_tx.send(()).unwrap();
+                    }
+                }
+            });
+
+            let result = match exit {
+                NodeExit::Stop => {
+                    node.start().await.unwrap();
+                    node.stop().await
+                }
+                NodeExit::Run => {
+                    let handle = node.handle();
+                    let stop = tokio::spawn(async move {
+                        while !handle.is_running() {
+                            tokio::task::yield_now().await;
+                        }
+                        handle.stop();
+                    });
+                    let result = node.run().await;
+                    stop.await.unwrap();
+                    result
+                }
+                NodeExit::FailedStart => {
+                    node.cache_database_factory = Some(Box::new(FailingCacheDatabaseFactory));
+                    node.start().await
+                }
+            };
+            let released_before_return = released.load(Ordering::SeqCst);
+            let seen = steps.lock().clone();
+            node.dispose();
+            let seen_after_dispose = steps.lock().clone();
+
+            match exit {
+                NodeExit::Stop | NodeExit::Run => {
+                    result.unwrap();
+                    assert_eq!(seen, sent_stop_steps());
+                }
+                NodeExit::FailedStart => {
+                    assert_eq!(
+                        format!("{:#}", result.unwrap_err()),
+                        "failed to create cache database backing: cache database unavailable"
+                    );
+                    assert_eq!(seen, vec!["closed".to_string()]);
+                }
+            }
+            assert!(released_before_return);
+            assert_eq!(seen_after_dispose, seen);
+        }
+
+        /// The error of [`StartFailingActor`]'s start.
+        const START_REFUSED: &str = "actor refused to start";
+
+        /// An actor whose start fails, so the trader's start fails.
+        #[derive(Debug)]
+        struct StartFailingActor {
+            core: DataActorCore,
+        }
+
+        impl StartFailingActor {
+            fn new() -> Self {
+                Self {
+                    core: DataActorCore::new(DataActorConfig {
+                        actor_id: Some(ActorId::from("START-FAILING-ACTOR")),
+                        ..Default::default()
+                    }),
+                }
+            }
+        }
+
+        impl DataActor for StartFailingActor {
+            fn on_start(&mut self) -> anyhow::Result<()> {
+                anyhow::bail!(START_REFUSED)
+            }
+        }
+
+        nautilus_actor!(StartFailingActor);
+
+        /// A cache database factory whose database does not answer.
+        #[derive(Debug)]
+        struct FailingCacheDatabaseFactory;
+
+        #[async_trait::async_trait]
+        impl CacheDatabaseFactory for FailingCacheDatabaseFactory {
+            async fn create(
+                &self,
+                _trader_id: TraderId,
+                _instance_id: UUID4,
+                _config: nautilus_common::cache::CacheConfig,
+            ) -> anyhow::Result<Box<dyn CacheDatabaseAdapter>> {
+                anyhow::bail!("cache database unavailable")
+            }
+        }
+
+        struct StopRecordingBackingFactory {
+            steps: StopSteps,
+            close_gate: Mutex<Option<CloseGate>>,
+            receiver: Mutex<Option<tokio::sync::mpsc::Receiver<BusMessage>>>,
+        }
+
+        /// Holds a backing's awaited close until the test releases it: `begun` is sent when the close
+        /// begins, and the close records "closed" only after `release` is sent.
+        struct CloseGate {
+            begun: tokio::sync::oneshot::Sender<()>,
+            release: tokio::sync::oneshot::Receiver<()>,
+        }
+
+        impl Debug for StopRecordingBackingFactory {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct(stringify!(StopRecordingBackingFactory))
+                    .finish_non_exhaustive()
+            }
+        }
+
+        impl MessageBusBackingFactory for StopRecordingBackingFactory {
+            fn create(
+                &self,
+                _trader_id: TraderId,
+                _instance_id: UUID4,
+                _config: MessageBusConfig,
+            ) -> anyhow::Result<Box<dyn MessageBusBacking>> {
+                Ok(Box::new(StopRecordingBacking {
+                    steps: self.steps.clone(),
+                    closed: false,
+                    close_gate: self.close_gate.lock().take(),
+                    receiver: self.receiver.lock().take(),
+                }))
+            }
+        }
+
+        struct StopRecordingBacking {
+            steps: StopSteps,
+            closed: bool,
+            close_gate: Option<CloseGate>,
+            receiver: Option<tokio::sync::mpsc::Receiver<BusMessage>>,
+        }
+
+        impl MessageBusBacking for StopRecordingBacking {
+            fn is_closed(&self) -> bool {
+                self.closed
+            }
+
+            fn publish(&self, message: BusMessage) {
+                self.steps
+                    .lock()
+                    .push(format!("published {}", message.topic));
+            }
+
+            fn stop_read(&mut self) {
+                self.steps.lock().push("read stopped".to_string());
+            }
+
+            fn take_receiver(&mut self) -> anyhow::Result<tokio::sync::mpsc::Receiver<BusMessage>> {
+                self.receiver
+                    .take()
+                    .ok_or_else(|| anyhow::anyhow!("external ingress receiver unavailable"))
+            }
+
+            fn close(&mut self) {
+                self.closed = true;
+                self.steps.lock().push("closed".to_string());
+            }
+
+            fn begin_close(&mut self) -> futures_util::future::LocalBoxFuture<'static, ()> {
+                let Some(CloseGate { begun, release }) = self.close_gate.take() else {
+                    self.close();
+                    return Box::pin(std::future::ready(()));
+                };
+                self.closed = true;
+                let steps = self.steps.clone();
+                begun.send(()).unwrap();
+
+                Box::pin(async move {
+                    release.await.unwrap();
+                    steps.lock().push("closed".to_string());
+                })
+            }
+        }
+
+        #[derive(Debug)]
+        struct StopRecordingClient {
+            stop_on_connect: Option<LiveNodeHandle>,
+            steps: StopSteps,
+            connected: bool,
+            fail_disconnect: bool,
+            send_on_disconnect: bool,
+        }
+
+        #[async_trait::async_trait(?Send)]
+        impl DataClient for StopRecordingClient {
+            fn client_id(&self) -> ClientId {
+                ClientId::from("STOP-RECORDING")
+            }
+
+            fn venue(&self) -> Option<Venue> {
+                None
+            }
+
+            fn start(&mut self) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            // The kernel's finalize stops the engines' clients, so this record is the kernel's
+            fn stop(&mut self) -> anyhow::Result<()> {
+                msgbus::publish_quote(FINALIZE_TOPIC.into(), &QuoteTick::default());
+                Ok(())
+            }
+
+            fn reset(&mut self) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            fn dispose(&mut self) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            fn is_connected(&self) -> bool {
+                self.connected
+            }
+
+            fn is_disconnected(&self) -> bool {
+                !self.connected
+            }
+
+            async fn connect(&mut self) -> anyhow::Result<()> {
+                if let Some(handle) = &self.stop_on_connect {
+                    handle.stop();
+                }
+                self.steps.lock().push("client connected".to_string());
+                self.connected = true;
+                Ok(())
+            }
+
+            async fn disconnect(&mut self) -> anyhow::Result<()> {
+                self.steps.lock().push("client disconnected".to_string());
+                msgbus::publish_quote(DISCONNECT_TOPIC.into(), &QuoteTick::default());
+
+                if self.send_on_disconnect {
+                    get_data_event_sender()
+                        .send(DataEvent::Data(Data::Quote(sent_quote())))
+                        .unwrap();
+                }
+
+                self.connected = false;
+
+                if self.fail_disconnect {
+                    anyhow::bail!("disconnect refused");
+                }
+                Ok(())
+            }
+        }
 
         #[tokio::test]
         async fn test_final_drain_blocks_subscriptions_and_preserves_data_and_cleanup() {

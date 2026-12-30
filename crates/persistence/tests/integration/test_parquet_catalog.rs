@@ -56,6 +56,7 @@ use nautilus_persistence::{
         paths::{make_object_store_path, timestamps_to_filename, urisafe_instrument_id},
     },
     catalog::{
+        session::DataBatchQueryResult,
         traits::{
             CatalogInstrumentQuery, CatalogQuery, CatalogReader, CatalogRecordQuery, CatalogWriter,
         },
@@ -9013,6 +9014,248 @@ fn typed_session_reports_decode_failure_instead_of_exhaustion() {
 
     assert_eq!(error.to_string(), "Missing metadata key: `instrument_id`");
     assert!(session.next_batch().unwrap().is_none());
+}
+
+fn per_file_quote_query() -> CatalogQuery {
+    CatalogQuery::new(NautilusDataType::QuoteTick).with_params(Some(Params::new(
+        [("optimize_file_loading".to_string(), false.into())].into(),
+    )))
+}
+
+fn next_quotes(session: &mut DataBatchQueryResult) -> anyhow::Result<Option<Vec<QuoteTick>>> {
+    match session.next_batch()? {
+        Some(DataBatch::Quote(rows)) => Ok(Some(rows.as_ref().to_vec())),
+        Some(_) => anyhow::bail!("expected quote batch"),
+        None => Ok(None),
+    }
+}
+
+fn quote_file_path(
+    directory: &TempDir,
+    catalog: &ParquetDataCatalog,
+    ts: u64,
+) -> std::path::PathBuf {
+    let files = catalog
+        .query_files(
+            &NautilusDataType::QuoteTick.into(),
+            None,
+            Some(UnixNanos::from(ts)),
+            Some(UnixNanos::from(ts)),
+        )
+        .unwrap();
+    directory.path().join(&files[0])
+}
+
+#[rstest]
+fn per_file_session_reads_many_files_in_order_and_chunk_boundaries() {
+    let (_directory, mut catalog) = create_temp_catalog();
+    let mut expected = Vec::new();
+
+    for session in 0..40_u64 {
+        let rows = [0, 1, 1].map(|offset| create_quote_tick(1_000 * (session + 1) + offset));
+        catalog.write_to_parquet(&rows, None, None, None).unwrap();
+        expected.extend(rows);
+    }
+
+    let mut session =
+        CatalogReader::query_batch_session(&mut catalog, &per_file_quote_query(), Some(2)).unwrap();
+    let mut batches = Vec::new();
+    while let Some(rows) = next_quotes(&mut session).unwrap() {
+        batches.push(rows);
+    }
+
+    // Each file's equal timestamps stay in one chunk: [t, t+1, t+1] splits as [t, t+1, t+1]
+    assert!(batches.iter().all(|rows| rows.len() == 3));
+    assert_eq!(batches.concat(), expected);
+}
+
+#[rstest]
+fn per_file_session_merges_identifiers_and_keeps_equal_timestamps_together() {
+    let (_directory, mut catalog) = create_temp_catalog();
+    let first = [10, 30, 30, 50].map(create_quote_tick).to_vec();
+    let second = [20_u64, 30, 40]
+        .map(|ts| {
+            QuoteTick::new(
+                InstrumentId::from("GBP/USD.SIM"),
+                Price::from("1.25001"),
+                Price::from("1.25003"),
+                Quantity::from("200"),
+                Quantity::from("300"),
+                UnixNanos::from(ts),
+                UnixNanos::from(ts),
+            )
+        })
+        .to_vec();
+    catalog.write_to_parquet(&first, None, None, None).unwrap();
+    catalog.write_to_parquet(&second, None, None, None).unwrap();
+
+    let mut session =
+        CatalogReader::query_batch_session(&mut catalog, &per_file_quote_query(), Some(2)).unwrap();
+
+    for rows in [
+        vec![first[0], second[0]],
+        vec![first[1], first[2], second[1]],
+        vec![second[2], first[3]],
+    ] {
+        assert_eq!(next_quotes(&mut session).unwrap().unwrap(), rows);
+    }
+    assert!(next_quotes(&mut session).unwrap().is_none());
+}
+
+fn create_gbpusd_quote_tick(ts_init: u64) -> QuoteTick {
+    QuoteTick::new(
+        InstrumentId::from("GBP/USD.SIM"),
+        Price::from("1.25001"),
+        Price::from("1.25003"),
+        Quantity::from("200"),
+        Quantity::from("300"),
+        UnixNanos::from(ts_init),
+        UnixNanos::from(ts_init),
+    )
+}
+
+fn read_per_file_quotes(catalog: &mut ParquetDataCatalog) -> anyhow::Result<Vec<QuoteTick>> {
+    let mut session =
+        CatalogReader::query_batch_session(catalog, &per_file_quote_query(), Some(1))?;
+    let mut rows = Vec::new();
+    while let Some(page) = next_quotes(&mut session)? {
+        rows.extend(page);
+    }
+    Ok(rows)
+}
+
+// The eager per-file merge this streaming replaced: every file read whole, then ordered by
+// `ts_init` with equal stamps kept in file order
+fn read_eager_quotes(catalog: &mut ParquetDataCatalog) -> Vec<QuoteTick> {
+    catalog
+        .query::<QuoteTick>()
+        .optimize_file_loading(false)
+        .execute()
+        .unwrap()
+}
+
+#[rstest]
+fn per_file_session_merges_an_overridden_file_with_an_overlapping_file_in_eager_order() {
+    let (_directory, mut catalog) = create_temp_catalog();
+    let ordinary = [5, 12, 18, 25].map(create_quote_tick);
+    let overridden = [10, 12, 20].map(create_gbpusd_quote_tick);
+    catalog
+        .write_to_parquet(&ordinary, None, None, None)
+        .unwrap();
+    catalog
+        .write_to_parquet(&overridden, Some(UnixNanos::from(15)), None, None)
+        .unwrap();
+
+    let expected = vec![
+        ordinary[0],
+        overridden[0],
+        ordinary[1],
+        overridden[1],
+        ordinary[2],
+        overridden[2],
+        ordinary[3],
+    ];
+    assert_eq!(read_eager_quotes(&mut catalog), expected);
+    assert_eq!(read_per_file_quotes(&mut catalog).unwrap(), expected);
+}
+
+#[rstest]
+fn per_file_session_breaks_equal_stamps_across_an_overridden_file_in_eager_order() {
+    let (_directory, mut catalog) = create_temp_catalog();
+    let overridden = [10, 30].map(create_quote_tick);
+    let ordinary = [25, 30, 40].map(create_gbpusd_quote_tick);
+    catalog
+        .write_to_parquet(&overridden, Some(UnixNanos::from(20)), None, None)
+        .unwrap();
+    catalog
+        .write_to_parquet(&ordinary, None, None, None)
+        .unwrap();
+
+    // The overridden file lists first, so it wins the tie at 30
+    let expected = vec![
+        overridden[0],
+        ordinary[0],
+        overridden[1],
+        ordinary[1],
+        ordinary[2],
+    ];
+    assert_eq!(read_eager_quotes(&mut catalog), expected);
+    assert_eq!(read_per_file_quotes(&mut catalog).unwrap(), expected);
+}
+
+#[rstest]
+fn per_file_session_accepts_first_rows_after_the_filename_start() {
+    let (_directory, mut catalog) = create_temp_catalog();
+    let early = [10, 20].map(create_quote_tick);
+    let late = [30, 40].map(create_quote_tick);
+    catalog.write_to_parquet(&early, None, None, None).unwrap();
+    catalog
+        .write_to_parquet(&late, Some(UnixNanos::from(25)), None, None)
+        .unwrap();
+
+    let mut session =
+        CatalogReader::query_batch_session(&mut catalog, &per_file_quote_query(), None).unwrap();
+
+    assert_eq!(
+        next_quotes(&mut session).unwrap().unwrap(),
+        [early, late].concat()
+    );
+}
+
+#[rstest]
+fn per_file_session_drains_leading_and_inner_empty_files() {
+    let (directory, mut catalog) = create_temp_catalog();
+    let rows = [30, 40].map(create_quote_tick);
+    catalog.write_to_parquet(&rows, None, None, None).unwrap();
+    let parent = quote_file_path(&directory, &catalog, 30)
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let schema_batch = QuoteTick::encode_batch(&QuoteTick::chunk_metadata(&rows), &rows).unwrap();
+
+    for (start, end) in [(10, 20), (32, 35)] {
+        let path = parent.join(timestamps_to_filename(
+            UnixNanos::from(start),
+            UnixNanos::from(end),
+        ));
+        let mut writer = parquet::arrow::ArrowWriter::try_new(
+            fs::File::create(path).unwrap(),
+            schema_batch.schema(),
+            None,
+        )
+        .unwrap();
+        writer.write(&schema_batch.slice(0, 0)).unwrap();
+        writer.close().unwrap();
+    }
+
+    let mut session =
+        CatalogReader::query_batch_session(&mut catalog, &per_file_quote_query(), None).unwrap();
+
+    assert_eq!(next_quotes(&mut session).unwrap().unwrap(), rows.to_vec());
+    assert!(next_quotes(&mut session).unwrap().is_none());
+}
+
+#[rstest]
+fn per_file_session_survives_catalog_reset_and_drop() {
+    let directory = TempDir::new().unwrap();
+    let mut catalog = ParquetDataCatalog::new(directory.path(), None, Some(1), None, None);
+    let rows = [10, 20, 30].map(create_quote_tick);
+    for row in rows {
+        catalog.write_to_parquet(&[row], None, None, None).unwrap();
+    }
+
+    let mut session =
+        CatalogReader::query_batch_session(&mut catalog, &per_file_quote_query(), Some(1)).unwrap();
+    let mut read = next_quotes(&mut session).unwrap().unwrap();
+    CatalogReader::reset_session(&mut catalog);
+    read.extend(next_quotes(&mut session).unwrap().unwrap());
+    drop(catalog);
+
+    while let Some(rows) = next_quotes(&mut session).unwrap() {
+        read.extend(rows);
+    }
+
+    assert_eq!(read, rows.to_vec());
 }
 
 #[rstest]

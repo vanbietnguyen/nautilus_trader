@@ -23,6 +23,7 @@ mod engine_misc;
 mod external;
 mod historical;
 mod instruments;
+mod live_tail;
 mod market_data;
 mod option_chain;
 mod pipelines;

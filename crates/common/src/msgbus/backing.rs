@@ -22,7 +22,9 @@
 //!
 //! - `MessageBusBackingFactory` creates concrete backing technology for a bus runtime.
 //! - `MessageBusBacking` owns the runtime facade used by core bus wiring.
-//! - `MessageBusExternalEgress` accepts outbound messages from the local bus.
+//! - `MessageBusExternalEgress` accepts outbound messages from the local bus. Its `reserve_source`
+//!   asks the backing for the source of the next entry it writes for a topic, so the bus numbers a
+//!   publication before it encodes it.
 //! - `MessageBusExternalIngress` exposes the inbound external stream receiver.
 //! - `external_egress_from_backing` adapts a backing into an egress surface.
 //! - `external_io_from_backing` adapts one backing into shared egress and ingress surfaces.
@@ -33,11 +35,13 @@ use std::{
     rc::Rc,
 };
 
+use futures::future::LocalBoxFuture;
 use nautilus_core::UUID4;
 use nautilus_model::identifiers::TraderId;
+use ustr::Ustr;
 
 use super::config::MessageBusConfig;
-use crate::msgbus::BusMessage;
+use crate::msgbus::{BusMessage, BusMessageSource};
 
 /// Receiver for external message bus ingress publications.
 #[cfg(feature = "live")]
@@ -70,6 +74,37 @@ pub trait MessageBusBacking {
     /// Returns `true` if the backing has been closed.
     fn is_closed(&self) -> bool;
 
+    /// Reserves the source of the next entry this backing writes for `topic`.
+    ///
+    /// The bus calls this once for each publication it forwards, before it encodes the message,
+    /// and sets the returned source on the message it then publishes. Only the backing knows the
+    /// stream an entry of `topic` is written on, so it gives the number. A publication that is then
+    /// not published keeps its number unused.
+    ///
+    /// The default returns `None`: a backing that does not number its entries publishes them
+    /// without a source, as every backing did before this call existed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the backing cannot give another number for the stream of `topic`.
+    fn reserve_source(&self, topic: Ustr) -> anyhow::Result<Option<BusMessageSource>> {
+        let _ = topic;
+        Ok(None)
+    }
+
+    /// Returns `true` if this backing publishes an entry of `topic` over Pub/Sub rather than
+    /// writing it to a stream.
+    ///
+    /// The bus asks it for a payload of a filtered type: the types filter keeps payload types off
+    /// the stream only, so a filtered type on a topic routed to Pub/Sub is still published.
+    ///
+    /// The default returns `false`: a backing without Pub/Sub routes writes every entry to its
+    /// stream.
+    fn routes_to_pubsub(&self, topic: Ustr) -> bool {
+        let _ = topic;
+        false
+    }
+
     /// Queues a serialized bus message for external egress.
     fn publish(&self, message: BusMessage);
 
@@ -83,8 +118,26 @@ pub trait MessageBusBacking {
         anyhow::bail!("external ingress receiver unavailable")
     }
 
+    /// Stops the inbound read and nothing else: publications are still written until
+    /// [`Self::close`].
+    ///
+    /// The default does nothing: a backing with no read of its own has nothing to stop.
+    #[cfg(feature = "live")]
+    fn stop_read(&mut self) {}
+
     /// Closes the backing and releases any owned resources.
     fn close(&mut self);
+
+    /// Begins closing the backing and returns a future that completes when the close has ended.
+    ///
+    /// The future owns everything it waits for and borrows nothing of the backing, so the caller
+    /// can await it without blocking its thread or holding the backing.
+    ///
+    /// The default calls [`Self::close`] and returns a future that is already complete.
+    fn begin_close(&mut self) -> LocalBoxFuture<'static, ()> {
+        self.close();
+        Box::pin(std::future::ready(()))
+    }
 }
 
 /// External egress surface for serialized message bus publications.
@@ -97,11 +150,51 @@ pub trait MessageBusExternalEgress {
     /// Returns `true` if egress has been closed.
     fn is_closed(&self) -> bool;
 
+    /// Reserves the source of the next entry this egress writes for `topic`.
+    ///
+    /// The bus calls this once for each publication it forwards, before it encodes the message,
+    /// and sets the returned source on the message it then publishes. Only the backing behind the
+    /// egress knows the stream an entry of `topic` is written on, so it gives the number. A
+    /// publication that is then not published keeps its number unused.
+    ///
+    /// The default returns `None`: an egress that does not number its entries publishes them
+    /// without a source, as every egress did before this call existed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the egress cannot give another number for the stream of `topic`.
+    fn reserve_source(&self, topic: Ustr) -> anyhow::Result<Option<BusMessageSource>> {
+        let _ = topic;
+        Ok(None)
+    }
+
+    /// Returns `true` if the backing behind this egress publishes an entry of `topic` over
+    /// Pub/Sub rather than writing it to a stream.
+    ///
+    /// The bus asks it for a payload of a filtered type: the types filter keeps payload types off
+    /// the stream only, so a filtered type on a topic routed to Pub/Sub is still published.
+    ///
+    /// The default returns `false`: every entry goes to the stream and the types filter applies.
+    fn routes_to_pubsub(&self, topic: Ustr) -> bool {
+        let _ = topic;
+        false
+    }
+
     /// Queues a serialized bus message for external egress.
     fn publish(&self, message: BusMessage);
 
     /// Closes egress and stops accepting outbound messages.
     fn close(&mut self);
+
+    /// Begins closing egress and returns a future that completes when the close has ended.
+    ///
+    /// The future owns everything it waits for and borrows nothing of the egress.
+    ///
+    /// The default calls [`Self::close`] and returns a future that is already complete.
+    fn begin_close(&mut self) -> LocalBoxFuture<'static, ()> {
+        self.close();
+        Box::pin(std::future::ready(()))
+    }
 }
 
 /// External ingress surface for serialized message bus publications.
@@ -136,6 +229,9 @@ pub fn external_egress_from_backing(
 }
 
 /// Splits a message bus backing into external egress and ingress surfaces.
+///
+/// Closing the ingress stops only the backing's read ([`MessageBusBacking::stop_read`]); closing
+/// the egress closes the backing.
 #[cfg(feature = "live")]
 #[must_use]
 pub fn external_io_from_backing(
@@ -150,7 +246,10 @@ pub fn external_io_from_backing(
         Box::new(BackingExternalEgress {
             backing: backing.clone(),
         }),
-        Box::new(BackingExternalIngress { backing }),
+        Box::new(BackingExternalIngress {
+            backing,
+            read_stopped: Cell::new(false),
+        }),
     )
 }
 
@@ -163,6 +262,14 @@ impl MessageBusExternalEgress for BackingExternalEgress {
         self.backing.inner.borrow().is_closed()
     }
 
+    fn reserve_source(&self, topic: Ustr) -> anyhow::Result<Option<BusMessageSource>> {
+        self.backing.inner.borrow().reserve_source(topic)
+    }
+
+    fn routes_to_pubsub(&self, topic: Ustr) -> bool {
+        self.backing.inner.borrow().routes_to_pubsub(topic)
+    }
+
     fn publish(&self, message: BusMessage) {
         self.backing.inner.borrow().publish(message);
     }
@@ -170,17 +277,27 @@ impl MessageBusExternalEgress for BackingExternalEgress {
     fn close(&mut self) {
         self.backing.close();
     }
+
+    fn begin_close(&mut self) -> LocalBoxFuture<'static, ()> {
+        if self.backing.close_started.replace(true) {
+            return Box::pin(std::future::ready(()));
+        }
+        self.backing.inner.borrow_mut().begin_close()
+    }
 }
 
 #[cfg(feature = "live")]
 struct BackingExternalIngress {
     backing: Rc<SharedBacking>,
+    read_stopped: Cell<bool>,
 }
 
 #[cfg(feature = "live")]
 impl MessageBusExternalIngress for BackingExternalIngress {
+    // Closed when its read was stopped or the egress closed the backing. A backing that reports
+    // itself closed for another reason (its publishing ended) still has a read to stop
     fn is_closed(&self) -> bool {
-        self.backing.inner.borrow().is_closed()
+        self.read_stopped.get() || self.backing.close_started.get()
     }
 
     fn take_receiver(&mut self) -> anyhow::Result<MessageBusExternalReceiver> {
@@ -188,7 +305,9 @@ impl MessageBusExternalIngress for BackingExternalIngress {
     }
 
     fn close(&mut self) {
-        self.backing.close();
+        if !self.read_stopped.replace(true) {
+            self.backing.inner.borrow_mut().stop_read();
+        }
     }
 }
 
@@ -409,7 +528,7 @@ mod tests {
         let close_count = Rc::new(Cell::new(0));
 
         let backing = CapturingPublishBacking {
-            publications,
+            publications: Rc::clone(&publications),
             closed,
             close_count: close_count.clone(),
         };
@@ -417,7 +536,16 @@ mod tests {
         let (mut egress, mut ingress) = external_io_from_backing(Box::new(backing));
         if ingress_first {
             ingress.close();
-            assert_eq!(close_count.get(), 1);
+            assert!(ingress.is_closed());
+            assert!(!egress.is_closed());
+            assert_eq!(close_count.get(), 0);
+            egress.publish(BusMessage::with_str_topic(
+                "events/data",
+                BusPayloadType::QuoteTick,
+                Bytes::from_static(b"last"),
+                SerializationEncoding::MsgPack,
+            ));
+            assert_eq!(publications.borrow().len(), 1);
             egress.close();
         } else {
             egress.close();
