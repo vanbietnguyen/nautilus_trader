@@ -59,7 +59,7 @@ pub enum TransportError {
     #[error("connection closed by peer")]
     ClosedByPeer(Option<CloseFrame>),
 
-    /// Connection closed without a close frame (abnormal).
+    /// Connection closed, or closing after a close frame: nothing more can be written.
     #[error("connection closed")]
     ConnectionClosed,
 
