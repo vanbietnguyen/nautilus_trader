@@ -385,6 +385,9 @@ impl DataEngine {
             }
         }
 
+        // The admitted overlap certifies continuity before the first held record can close
+        // a bar. In particular, an earlier quote alone cannot establish this coverage.
+        self.complete_request_history(&request_id);
         let last_trade = answer.and_then(last_trade_exchange_ts);
         let hold_owns = hold.owner_at_last(last_trade, &held_back);
         let kept = hold.kept(last_trade, hold_owns, answer.and_then(|answer| answer.end));

@@ -1832,6 +1832,15 @@ impl TimeBarAggregator {
         self.start_timer_from(now, aggregator_rc);
     }
 
+    /// An engine restart resumes its open interval, without publishing a close for a
+    /// cancelled deadline. Updates received during Stop have already advanced the grid.
+    pub(crate) fn resume_timer(&mut self, aggregator: Rc<RefCell<Box<dyn BarAggregator>>>) {
+        if !self.timer_active.get() {
+            self.next_close_ns = UnixNanos::default();
+        }
+        self.start_timer_internal(Some(aggregator));
+    }
+
     fn start_timer_from(
         &mut self,
         now: UnixNanos,
@@ -2192,7 +2201,8 @@ impl TimeBarAggregator {
             return false;
         };
 
-        history_end < live_start
+        // History ends inclusively. Adjacent nanosecond windows have no missing instant.
+        history_end.saturating_add(DurationNanos::new(1)) < live_start
             && self.stored_open_ns < live_start
             && if close <= live_start {
                 history_end < close

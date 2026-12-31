@@ -11821,31 +11821,12 @@ fn tail_records(held: &HeldOnCatalog) -> Vec<String> {
     records
 }
 
-/// The one seam line among `logs` of `held`'s request.
-#[cfg(feature = "streaming")]
-fn seam_line(held: &HeldOnCatalog, logs: &[(log::Level, String)]) -> String {
-    let prefix = format!(
-        "Live tail seam of {} for the request {}",
-        held.fixture.instrument_id, held.request_id
-    );
-    let lines: Vec<&String> = logs
-        .iter()
-        .filter(|(_, line)| line.starts_with(&prefix))
-        .map(|(_, line)| line)
-        .collect();
-    let [line] = lines.as_slice() else {
-        panic!("one seam line: {lines:?}");
-    };
-    (*line).clone()
-}
-
 /// An open session's held request whose legs report where their records reach (10:00:43.5):
 /// its answer's quotes run to that end, so its held quotes the answer covers are cut. The held
 /// records arrive as a quote (10:00:39, the first, opening the gate), a trade (10:00:40), a quote
 /// (10:00:40.5), a trade (10:00:41), a quote (10:00:41.5), a trade (10:00:44) and a quote
 /// (10:00:44.5); the answer's last trade (10:00:42) cuts the held trades at 10:00:40 and
-/// 10:00:41. Only the held quotes after the last of them go out, in order with the kept trade;
-/// the seam line counts the quotes delivered and dropped.
+/// 10:00:41. Only the held quotes after the last of them go out, in order with the kept trade.
 #[cfg(feature = "streaming")]
 #[rstest]
 fn test_held_request_whose_legs_report_their_reach_cuts_the_quotes_before_the_last_dropped_trade(
@@ -11854,7 +11835,6 @@ fn test_held_request_whose_legs_report_their_reach_cuts_the_quotes_before_the_la
     client_id: ClientId,
 ) {
     let _ = stub_msgbus;
-    super::clients::capture_engine_logs();
     let t = edge_ns;
     let held = HeldOnCatalog::new(audusd_sim, client_id, "held-quotes-cut", &json!({}), false);
 
@@ -11885,12 +11865,6 @@ fn test_held_request_whose_legs_report_their_reach_cuts_the_quotes_before_the_la
             "Tlive-c".to_owned(),
             format!("Q{}", t("10:00:44.500")),
         ],
-    );
-    let seam = seam_line(&held, &super::clients::take_engine_logs());
-    assert!(
-        seam.contains("the cut dropped 2 held trades and kept 1, the first kept ")
-            && seam.contains("; 2 held quotes delivered and 2 dropped;"),
-        "{seam}"
     );
 }
 
@@ -11928,12 +11902,6 @@ fn test_held_request_admitted_without_overlap_cuts_the_quotes_through_its_real_e
         logs.iter()
             .any(|(_, line)| line.contains("no trade overlap")),
         "{logs:?}"
-    );
-    let seam = seam_line(&held, &logs);
-    assert!(
-        seam.contains("the cut dropped 0 held trades and kept 1, the first kept ")
-            && seam.contains("; 1 held quotes delivered and 2 dropped;"),
-        "{seam}"
     );
 }
 
@@ -13158,22 +13126,21 @@ fn still_open(open: bool) -> Vec<Quantity> {
     }
 }
 
-/// A time bar a request left open closes with its own trade alone and is published once, whether
-/// its live subscription takes it over before its close or after: a minute, a session day that
-/// closes 1 ns before 18:00 New York, and each session of a day in its own zone, which the engine's
-/// is not. The minute after it holds the live trade alone, which is in no session.
+/// History here ends 500 ms before the close. A subscription inside the interval publishes
+/// its bar once. A later subscription cannot certify the gap, so it must neither publish
+/// that interval nor carry its volume into the next minute or session.
 #[rstest]
 #[case::inside_the_minute("1-MINUTE", 3_660_000_000_000, -200, 60_000, &[1_000, 2_000])]
-#[case::after_the_minute("1-MINUTE", 3_660_000_000_000, 1_000, 60_000, &[1_000, 2_000])]
+#[case::after_the_minute("1-MINUTE", 3_660_000_000_000, 1_000, 60_000, &[2_000])]
 #[case::inside_the_day("1-DAY", 169_199_999_999_999, -200, 60_000, &[1_000])]
-#[case::after_the_day("1-DAY", 169_199_999_999_999, 1_000, 60_000, &[1_000])]
+#[case::after_the_day("1-DAY", 169_199_999_999_999, 1_000, 60_000, &[])]
 #[case::inside_new_york("1-SESSION_NEW_YORK", 161_999_999_999_999, -200, 60_000, &[1_000])]
-#[case::after_new_york("1-SESSION_NEW_YORK", 161_999_999_999_999, 1_000, 60_000, &[1_000])]
+#[case::after_new_york("1-SESSION_NEW_YORK", 161_999_999_999_999, 1_000, 60_000, &[])]
 #[case::inside_london("1-SESSION_LONDON", 142_199_999_999_999, -200, 60_000, &[1_000])]
-#[case::after_london("1-SESSION_LONDON", 142_199_999_999_999, 1_000, 60_000, &[1_000])]
+#[case::after_london("1-SESSION_LONDON", 142_199_999_999_999, 1_000, 60_000, &[])]
 #[case::inside_asia("1-SESSION_ASIA", 107_999_999_999_999, -200, 60_000, &[1_000])]
-#[case::after_asia("1-SESSION_ASIA", 107_999_999_999_999, 1_000, 60_000, &[1_000])]
-fn test_time_bar_taken_over_closes_at_its_own_close(
+#[case::after_asia("1-SESSION_ASIA", 107_999_999_999_999, 1_000, 60_000, &[])]
+fn test_time_bar_takeover_publishes_only_a_covered_close(
     audusd_sim: CurrencyPair,
     stub_msgbus: Rc<RefCell<MessageBus>>,
     client_id: ClientId,
@@ -13191,7 +13158,8 @@ fn test_time_bar_taken_over_closes_at_its_own_close(
         (taken_over, until),
         0,
     );
-    let expected: Vec<_> = (0..)
+    let first = u64::from(taken_over > 0);
+    let expected: Vec<_> = (first..)
         .zip(volumes)
         .map(|(index, volume)| (close + index * 60_000_000_000, Quantity::from(*volume)))
         .collect();

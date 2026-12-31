@@ -1150,7 +1150,7 @@ pub fn publish_trade(topic: MStr<Topic>, trade: &TradeTick) {
 
 /// Publishes a bar to subscribers on a topic.
 pub fn publish_bar(topic: MStr<Topic>, bar: &Bar) {
-    publish_bar_in_scope(topic, bar, PublicationScope::enter());
+    publish_bar_in_scope(topic, bar, &PublicationScope::enter());
 }
 
 /// Publishes a historical display bar immediately after its precomputed drawables.
@@ -1171,12 +1171,12 @@ pub fn publish_display_bar(topic: MStr<Topic>, bar: &Bar) {
 /// Forming bars and inclusive closes use the ordinary publication order.
 #[doc(hidden)]
 pub fn publish_range_close(topic: MStr<Topic>, bar: &Bar) {
-    publish_bar_in_scope(topic, bar, PublicationScope::range_close());
+    publish_bar_in_scope(topic, bar, &PublicationScope::range_close());
 }
 
-fn publish_bar_in_scope(topic: MStr<Topic>, bar: &Bar, scope: PublicationScope) {
+fn publish_bar_in_scope(topic: MStr<Topic>, bar: &Bar, scope: &PublicationScope) {
     publish_typed_in_scope(
-        &scope,
+        scope,
         topic,
         &BAR_HANDLERS,
         |bus, h| bus.router_bars.fill_matching_handlers(topic, h),

@@ -570,9 +570,12 @@ impl DataEngine {
             let spec = aggregator.borrow().bar_type().spec();
             let has_timer = spec.is_time_aggregated() || spec.aggregation == BarAggregation::Range;
             if is_subscription && has_timer {
-                aggregator
-                    .borrow_mut()
-                    .start_timer(Some(Rc::clone(aggregator)));
+                let mut builder = aggregator.borrow_mut();
+                if let Some(time) = builder.as_any_mut().downcast_mut::<TimeBarAggregator>() {
+                    time.resume_timer(Rc::clone(aggregator));
+                } else {
+                    builder.start_timer(Some(Rc::clone(aggregator)));
+                }
             }
         }
 

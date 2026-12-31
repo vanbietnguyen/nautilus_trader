@@ -33,8 +33,8 @@ use nautilus_model::{
     },
     enums::{
         AccountType, AggressorSide, BookAction, BookType, ContingencyType, InstrumentCloseType,
-        LiquiditySide, OmsType, OptionKind, OrderSide, OrderStatus, OrderType, PositionSide,
-        RecordFlag, SettlementType, TimeInForce, TrailingOffsetType, TriggerType,
+        LiquiditySide, MarketStatusAction, OmsType, OptionKind, OrderSide, OrderStatus, OrderType,
+        PositionSide, RecordFlag, SettlementType, TimeInForce, TrailingOffsetType, TriggerType,
     },
     events::{
         OrderEventAny, OrderEventType, OrderReleased,

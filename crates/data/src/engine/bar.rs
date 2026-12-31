@@ -800,7 +800,7 @@ impl DataEngine {
     /// finish their historical data, sources first, so the bars of a source's held live data
     /// reach its dependents still in historical mode (see
     /// [`Self::finish_historical_bar_aggregator`]); after a success each first fires the closes
-    /// due through the request's `end`, or the engine clock's time when that is earlier. A
+    /// due through an explicit `end`, bounded by the engine clock. A
     /// builder whose subscription was held back while the request ran is then set up as that
     /// subscription's (see [`Self::setup_bar_aggregator`]); any other stays idle in historical
     /// mode, until a later request of its bar type reuses it or a subscription takes it.
@@ -814,8 +814,11 @@ impl DataEngine {
         };
 
         if !state.update_subscriptions {
-            for bar_type in &state.bar_types {
-                if let Err(e) = self.stop_bar_aggregator(*bar_type, Some(*request_id)) {
+            for bar_type in sources_before_dependents(&state.bar_types) {
+                // A close at the last record is deferred until all same-stamp updates arrive.
+                let key = bar_aggregator_key(bar_type, Some(*request_id));
+                self.finish_historical_bar_aggregator(&key, false, None);
+                if let Err(e) = self.stop_bar_aggregator(bar_type, Some(*request_id)) {
                     log::error!("Error stopping request bar aggregator for {bar_type}: {e}");
                 }
             }
@@ -823,7 +826,8 @@ impl DataEngine {
         }
 
         let now = self.clock.borrow().timestamp_ns();
-        let drain_through = succeeded.then(|| state.end_ns.map_or(now, |end| end.min(now)));
+        // Open-ended history can stop at dispatch. The live timer owns a close at handoff.
+        let drain_through = state.end_ns.filter(|_| succeeded).map(|end| end.min(now));
 
         for bar_type in sources_before_dependents(&state.bar_types) {
             let key = bar_aggregator_key(bar_type, None);

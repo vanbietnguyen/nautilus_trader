@@ -149,6 +149,7 @@ fn test_parent_residual_market_exit(
                     UnixNanos::from(2),
                     None,
                     None,
+                    None,
                 ),
                 account_id,
             );
@@ -390,6 +391,7 @@ fn test_parent_residual_counts_both_partially_filled_children_once(
         None,
         UUID4::new(),
         UnixNanos::from(2),
+        None,
         None,
         None,
     );
@@ -800,6 +802,7 @@ fn test_parent_keeps_partially_filled_ouo_peer_of_native_bracket_child_only(
         None,
         UUID4::new(),
         UnixNanos::from(3),
+        None,
         None,
         None,
     );
