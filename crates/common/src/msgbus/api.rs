@@ -30,7 +30,7 @@ use std::{
     thread::LocalKey,
 };
 
-use nautilus_core::UUID4;
+use nautilus_core::{UUID4, UnixNanos};
 #[cfg(feature = "defi")]
 use nautilus_model::defi::{
     Block, DefiData, Pool, PoolFeeCollect, PoolFlash, PoolLiquidityUpdate, PoolSwap,
@@ -1020,7 +1020,17 @@ pub fn exact_subscriber_count_bars(topic: MStr<Topic>) -> usize {
 
 /// Publishes a message to the topic using runtime type dispatch (Any).
 pub fn publish_any(topic: MStr<Topic>, message: &dyn Any) {
-    let _publication = PublicationScope::enter();
+    publish_any_in_scope(topic, message, &PublicationScope::enter());
+}
+
+/// A tick that crosses an empty interval must reach queued subscribers after its skipped
+/// close, just as it would after a published time bar.
+#[doc(hidden)]
+pub fn publish_skipped_close(topic: MStr<Topic>, close: &UnixNanos) {
+    publish_any_in_scope(topic, close, &PublicationScope::range_close());
+}
+
+fn publish_any_in_scope(topic: MStr<Topic>, message: &dyn Any, _scope: &PublicationScope) {
     dispatch_tap_publish(topic, message);
 
     // Take buffer (re-entrancy safe)

@@ -3283,6 +3283,40 @@ fn test_queued_range_close_orders_the_breaking_trade(
     assert_eq!(seen, expected);
 }
 
+#[rstest]
+fn test_queued_skipped_close_precedes_the_first_trade_after_silence(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let instrument = audusd_sim.id;
+    let (mut engine, cache) = bar_test_engine(
+        audusd_sim,
+        client_id,
+        venue,
+        DataEngineConfig {
+            time_bars_timer_grace_ms: Some(17),
+            time_bars_interval_type: BarIntervalType::LeftOpen,
+            time_bars_build_with_no_updates: false,
+            time_bars_skip_first_non_full_bar: false,
+            ..DataEngineConfig::default()
+        },
+    );
+    let bars = BarType::from(format!("{instrument}-1-SECOND-LAST-INTERNAL").as_str());
+    subscribe_bars(&mut engine, bars, client_id, venue);
+    let second = NANOSECONDS_IN_SECOND;
+    let seen = queued_order(
+        &mut engine,
+        cache,
+        bars,
+        [second / 2, second, 2 * second + 2_336_975],
+    );
+
+    assert_eq!(seen, ["t1", "t2", "bar", "skip", "t3"]);
+}
+
 /// A time bar built from ticks, closed by the first tick after its close with its timer not yet
 /// run, reaches a queued recipient before that tick. A tick stamped on the close is in the bar.
 #[rstest]
@@ -3355,6 +3389,10 @@ fn queued_order(
         component::Component,
     };
 
+    #[derive(Clone)]
+    struct Skipped;
+    impl actor::CallbackPayload for Skipped {}
+
     let instrument = bar_type.instrument_id();
     let seen = Rc::new(RefCell::new(Vec::new()));
     let mut observer = RangeObserver {
@@ -3368,6 +3406,17 @@ fn queued_order(
     let id = observer.actor_id().inner();
     register_actor(observer);
     let _scope = actor::QueuedCallbackScope::enter();
+    let skipped =
+        nautilus_common::msgbus::ShareableMessageHandler::from_typed(move |_: &UnixNanos| {
+            assert!(deliver(id, &Skipped, |actor: &mut RangeObserver, _| {
+                actor.seen.borrow_mut().push("skip".to_string());
+            }));
+        });
+    msgbus::subscribe_any(
+        switchboard::get_bars_skipped_topic(bar_type).into(),
+        skipped,
+        None,
+    );
     msgbus::subscribe_trades(
         switchboard::get_trades_topic(instrument).into(),
         TypedHandler::from(move |trade: &TradeTick| {

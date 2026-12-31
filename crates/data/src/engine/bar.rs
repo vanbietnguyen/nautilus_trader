@@ -2391,7 +2391,10 @@ impl DataEngine {
                     if let Some(skips) = handover.upgrade() {
                         skips.borrow_mut().0.push((standard, close));
                     } else {
-                        msgbus::publish_any(switchboard::get_bars_skipped_topic(standard), &close);
+                        msgbus::publish_skipped_close(
+                            switchboard::get_bars_skipped_topic(standard),
+                            &close,
+                        );
                     }
                 });
             }
