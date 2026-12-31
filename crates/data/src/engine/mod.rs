@@ -2153,13 +2153,7 @@ impl DataEngine {
     /// [`Self::response_envelope`] to report explicit source completion.
     /// A bare response cannot certify a quiet close beyond its last record.
     pub fn response(&mut self, resp: DataResponse) {
-        self.restrict_bar_history_for_bare(&resp);
-        if resp
-            .params()
-            .is_some_and(|params| params.contains_key(PARAMS_AVAILABLE_END))
-        {
-            self.restrict_bar_history_for_clamped(&resp);
-        }
+        self.restrict_uncertified_history(*resp.correlation_id(), Some(&resp));
         self.payload_response(resp);
     }
 
@@ -2179,7 +2173,7 @@ impl DataEngine {
             failure.reason
         );
 
-        self.restrict_bar_history_for_failure(failure.request_id, failure.response.as_ref());
+        self.restrict_uncertified_history(failure.request_id, failure.response.as_ref());
 
         let envelope = if let Some(mut response) = failure.response {
             live_tail::trim_to_reach(&mut response);
@@ -2199,7 +2193,9 @@ impl DataEngine {
             live_tail::trim_to_reach(response);
         }
 
-        if let Some(resp) = envelope.response()
+        if envelope.failure_reason().is_some() {
+            self.restrict_uncertified_history(*envelope.correlation_id(), envelope.response());
+        } else if let Some(resp) = envelope.response()
             && resp
                 .params()
                 .is_some_and(|params| params.contains_key(PARAMS_AVAILABLE_END))
@@ -2278,7 +2274,7 @@ impl DataEngine {
         };
 
         if !source_completed && let Some(request) = request {
-            self.retain_split_instrument_request(request);
+            self.retain_split_request(request);
         }
 
         // A leg of a `quotes` request whose pipeline it finishes yields the merged answer's
@@ -2336,10 +2332,13 @@ impl DataEngine {
         self.route_response_payload(resp, envelope, merged_answer);
     }
 
-    fn retain_split_instrument_request(&mut self, mut request: RequestCommand) {
+    fn retain_split_request(&mut self, mut request: RequestCommand) {
         let params = match &mut request {
             RequestCommand::Instrument(value) => &mut value.params,
             RequestCommand::Instruments(value) => &mut value.params,
+            RequestCommand::Trades(value) => &mut value.params,
+            RequestCommand::Quotes(value) => &mut value.params,
+            RequestCommand::Bars(value) => &mut value.params,
             _ => return,
         };
 
@@ -2403,9 +2402,9 @@ impl DataEngine {
         if succeeded {
             self.complete_request_history(&request_id);
         }
-        self.release_request_bar_aggregators(&request_id, succeeded);
-
+        let skips = self.release_request_bar_aggregators(&request_id, succeeded);
         self.deliver_response_envelope(envelope);
+        skips.publish();
     }
 
     /// Routes `resp`, the payload of `envelope`; `merged_answer` when it is the closing trades
@@ -2474,7 +2473,7 @@ impl DataEngine {
             return;
         }
 
-        self.process_request_bar_aggregation_response(
+        let skips = self.process_request_bar_aggregation_response(
             *envelope.correlation_id(),
             &resp,
             envelope.completed(),
@@ -2483,6 +2482,7 @@ impl DataEngine {
         if self.handle_book_deltas_envelope(&mut envelope) {
             self.deliver_response_envelope(&envelope);
         }
+        skips.publish();
     }
 
     // Completes the request's book events before its final envelope reaches the requester
@@ -2538,7 +2538,8 @@ impl DataEngine {
                 }
             }
             DataResponse::OptionChainReferencePrice(r) => {
-                self.process_request_bar_aggregation_response(correlation_id, resp, true, None);
+                self.process_request_bar_aggregation_response(correlation_id, resp, true, None)
+                    .publish();
                 self.handle_option_chain_reference_price_response(&correlation_id, r);
                 return false;
             }

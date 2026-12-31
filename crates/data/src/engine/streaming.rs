@@ -333,7 +333,7 @@ impl DataEngine {
             }
         };
 
-        let bounds = response_write_bounds(request, response);
+        let mut bounds = response_write_bounds(request, response);
         // The provider's cutoff is exclusive. Before the first requested instant there is
         // no interval to certify, even when an inclusive end saturates at the epoch.
         if let Some(until) = response
@@ -345,7 +345,8 @@ impl DataEngine {
                 batches.iter().all(|(_, batch)| batch.is_empty()),
                 "Catalog write-back failed: response contains data outside provider availability"
             );
-            return Ok(());
+            // Empty batches still have to match the request and resolve their catalog
+            bounds = (None, None);
         }
         let data_type = response.data_kind();
         let mut failures = Vec::new();

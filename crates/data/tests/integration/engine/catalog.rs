@@ -5412,16 +5412,20 @@ mod quotes_sessions {
 /// covers the whole window.
 #[cfg(feature = "streaming")]
 #[rstest]
-#[case::clamped(Some(1_500), false, &[(1_500, 2_000)])]
-#[case::not_clamped(None, false, &[])]
-#[case::before_start(Some(900), true, &[(1_000, 2_000)])]
-#[case::at_start(Some(1_000), true, &[(1_000, 2_000)])]
-#[case::empty_partial(Some(1_500), true, &[(1_500, 2_000)])]
-#[case::empty_complete(None, true, &[])]
+#[case::clamped(Some(1_500), false, &[(1_500, 2_000)], None)]
+#[case::not_clamped(None, false, &[], None)]
+#[case::before_start(Some(900), true, &[(1_000, 2_000)], None)]
+#[case::at_start(Some(1_000), true, &[(1_000, 2_000)], None)]
+#[case::empty_partial(Some(1_500), true, &[(1_500, 2_000)], None)]
+#[case::empty_complete(None, true, &[], None)]
+#[case::wrong_id(Some(900), true, &[(1_000, 2_000)], Some(("history", "EUR/USD.SIM", "identifier coverage")))]
+#[case::unknown_catalog(Some(1_000), true, &[(1_000, 2_000)], Some(("absent", "AUD/USD.SIM", "not registered")))]
+#[case::unexpected_rows(Some(0), false, &[(1_000, 2_000)], Some(("history", "AUD/USD.SIM", "outside provider availability")))]
 fn test_trades_writeback_covers_only_through_the_answers_real_end(
     #[case] cutoff: Option<u64>,
     #[case] empty: bool,
     #[case] expected_missing: &[(u64, u64)],
+    #[case] invalid: Option<(&str, &str, &str)>,
     stub_msgbus: Rc<RefCell<MessageBus>>,
     cache: Rc<RefCell<Cache>>,
     client_id: ClientId,
@@ -5455,7 +5459,8 @@ fn test_trades_writeback_covers_only_through_the_answers_real_end(
         )
         .unwrap();
     engine.register_catalog(Box::new(catalog), Some("history"));
-    let params = params_from_json(json!({"update_catalog": true, "catalog_name": "history"}));
+    let (catalog_name, answer_id, _) = invalid.unwrap_or(("history", "AUD/USD.SIM", ""));
+    let params = params_from_json(json!({"update_catalog": true, "catalog_name": catalog_name}));
     let root = UUID4::new();
     let (handler, replies) = get_typed_message_saving_handler::<DataResponseEnvelope>(None);
     msgbus::register_response_handler(&root, handler);
@@ -5485,14 +5490,16 @@ fn test_trades_writeback_covers_only_through_the_answers_real_end(
         DataResponse::Trades(TradesResponse::new(
             child.request_id,
             client_id,
-            id,
+            InstrumentId::from(answer_id),
             if empty {
                 Vec::new()
             } else {
                 vec![trade_tick(id, "1.00000", "t-1", 1_200)]
             },
             Some(UnixNanos::from(1_000)),
-            Some(UnixNanos::from(cutoff.map_or(2_000, |end| end - 1))),
+            Some(UnixNanos::from(
+                cutoff.map_or(2_000, |end| end.saturating_sub(1)),
+            )),
             UnixNanos::from(3_100),
             Some(Params::new(answer_params)),
         )),
@@ -5503,7 +5510,10 @@ fn test_trades_writeback_covers_only_through_the_answers_real_end(
     let replies = replies.get_messages();
     assert_eq!(replies.len(), 1);
     assert!(replies[0].completed());
-    assert_eq!(replies[0].failure_reason(), None);
+    match invalid {
+        Some((_, _, reason)) => assert!(replies[0].failure_reason().unwrap().contains(reason)),
+        None => assert_eq!(replies[0].failure_reason(), None),
+    }
     assert_eq!(replies[0].correlation_id(), &root);
 
     let mut catalog = ParquetDataCatalog::new(directory.path(), None, None, None, None);

@@ -65,6 +65,19 @@ use super::{
 };
 use crate::aggregation::TIME_BAR_TIMER_PREFIX;
 
+/// The live timer can skip an interval while older trades and bars still await delivery.
+/// Only the handover owns the queue, so subsequent timer events publish immediately.
+#[derive(Default)]
+pub(super) struct HandoverSkips(Vec<(BarType, UnixNanos)>);
+
+impl HandoverSkips {
+    pub(super) fn publish(self) {
+        for (bars, close) in self.0 {
+            msgbus::publish_any(switchboard::get_bars_skipped_topic(bars), &close);
+        }
+    }
+}
+
 /// An interleaving request's own state, from before its aggregators start until its bars and its
 /// one terminal are out.
 #[derive(Debug, Default)]
@@ -466,18 +479,6 @@ impl DataEngine {
 
     // A leg loses its parent link when the pipeline takes its answer. Apply any restriction
     // before that happens, scoped to the source and interval this response actually answers.
-    pub(super) fn restrict_bar_history_for_bare(&mut self, resp: &DataResponse) {
-        let leg_id = *resp.correlation_id();
-        let inflight = self.inflight_requests.get(&leg_id);
-        let sources = response_bar_history_sources(resp, inflight);
-        let leg_start = parent_request_window(inflight).0.or_else(|| resp.start());
-
-        self.walk_bar_history_ancestors(leg_id, |owner_id, state, via_continuous_future| {
-            let through = earlier_proven_end(leg_id, owner_id, leg_start, state.start_ns);
-            state.restrict_sources(&sources, through, true, via_continuous_future);
-        });
-    }
-
     pub(super) fn restrict_bar_history_for_clamped(&mut self, resp: &DataResponse) {
         let leg_id = *resp.correlation_id();
         let inflight = self.inflight_requests.get(&leg_id);
@@ -499,11 +500,11 @@ impl DataEngine {
                 }
                 None => reported_end,
             };
-            state.restrict_sources(&sources, cutoff, false, via_continuous_future);
+            state.restrict_sources(&sources, cutoff, via_continuous_future);
         });
     }
 
-    pub(super) fn restrict_bar_history_for_failure(
+    pub(super) fn restrict_uncertified_history(
         &mut self,
         leg_id: UUID4,
         resp: Option<&DataResponse>,
@@ -519,7 +520,7 @@ impl DataEngine {
 
         self.walk_bar_history_ancestors(leg_id, |owner_id, state, via_continuous_future| {
             let cutoff = earlier_proven_end(leg_id, owner_id, leg_start, state.start_ns);
-            state.restrict_sources(&sources, cutoff, false, via_continuous_future);
+            state.restrict_sources(&sources, cutoff, via_continuous_future);
         });
     }
 
@@ -729,7 +730,7 @@ impl DataEngine {
         let before_quote = ts.saturating_sub(DurationNanos::new(1));
 
         for &bar_type in &state.bar_types {
-            let Some(history_end) = state.kept_quote_through(bar_type, ts) else {
+            let Some(history_end) = state.through(bar_type, ts) else {
                 continue;
             };
             let through = before_quote.min(history_end);
@@ -786,7 +787,9 @@ impl DataEngine {
                         aggregator.borrow_mut().set_clock(clock);
                     }
                 }
-                None => self.setup_bar_aggregator(*bar_type, true, aggregator_request_id)?,
+                None => {
+                    self.setup_bar_aggregator(*bar_type, true, aggregator_request_id, Weak::new())?
+                }
             }
 
             if let Some(aggregator) = self.bar_aggregators.get(&key) {
@@ -908,7 +911,8 @@ impl DataEngine {
     /// [`Self::release_request_bar_aggregators`]). Returns whether the request aggregated bars.
     pub(super) fn cleanup_request_bar_aggregators(&mut self, request_id: &UUID4) -> bool {
         let aggregates = self.request_bar_aggregations.contains_key(request_id);
-        self.release_request_bar_aggregators(request_id, false);
+        self.release_request_bar_aggregators(request_id, false)
+            .publish();
         aggregates
     }
 
@@ -926,13 +930,17 @@ impl DataEngine {
     /// builder whose subscription was held back while the request ran is then set up as that
     /// subscription's (see [`Self::setup_bar_aggregator`]); any other stays idle in historical
     /// mode, until a later request of its bar type reuses it or a subscription takes it.
-    pub(super) fn release_request_bar_aggregators(&mut self, request_id: &UUID4, succeeded: bool) {
+    pub(super) fn release_request_bar_aggregators(
+        &mut self,
+        request_id: &UUID4,
+        succeeded: bool,
+    ) -> HandoverSkips {
         self.drop_live_hold(*request_id);
         self.interleaved_requests.remove(request_id);
         self.request_replays.remove(request_id);
 
         let Some(state) = self.request_bar_aggregations.remove(request_id) else {
-            return;
+            return HandoverSkips::default();
         };
 
         if !state.update_subscriptions {
@@ -950,9 +958,10 @@ impl DataEngine {
                     log::error!("Error stopping request bar aggregator for {bar_type}: {e}");
                 }
             }
-            return;
+            return HandoverSkips::default();
         }
 
+        let skips = Rc::new(RefCell::new(HandoverSkips::default()));
         let now = self.clock.borrow().timestamp_ns();
 
         for bar_type in sources_before_dependents(&state.bar_types) {
@@ -978,7 +987,12 @@ impl DataEngine {
                     });
 
             let keep_running = has_live_handlers
-                && match self.setup_bar_aggregator(live_bar_type, false, None) {
+                && match self.setup_bar_aggregator(
+                    live_bar_type,
+                    false,
+                    None,
+                    Rc::downgrade(&skips),
+                ) {
                     Ok(()) => true,
                     Err(e) => {
                         log::error!(
@@ -1002,6 +1016,7 @@ impl DataEngine {
                 log::error!("Error stopping request bar aggregator for {bar_type}: {e}");
             }
         }
+        skips.take()
     }
 
     /// Feeds an answer of a request that does not interleave to its aggregators (see
@@ -1012,16 +1027,18 @@ impl DataEngine {
         resp: &DataResponse,
         completed: bool,
         failure: Option<&str>,
-    ) {
+    ) -> HandoverSkips {
         let Some(state) = self.request_bar_aggregations.get(&request_id).cloned() else {
-            return;
+            return HandoverSkips::default();
         };
         if completed && failure.is_none() {
             self.complete_request_history(&request_id);
         }
         self.feed_request_bar_aggregators(&state, request_id, resp);
         if completed {
-            self.release_request_bar_aggregators(&request_id, failure.is_none());
+            self.release_request_bar_aggregators(&request_id, failure.is_none())
+        } else {
+            HandoverSkips::default()
         }
     }
 
@@ -1315,7 +1332,7 @@ impl DataEngine {
             .interleaved_requests
             .remove(&request_id)
             .unwrap_or_default();
-        self.release_request_bar_aggregators(&request_id, succeeded);
+        let skips = self.release_request_bar_aggregators(&request_id, succeeded);
         let remaining = std::mem::take(&mut *interleaved.bars.borrow_mut());
 
         let terminal = if let Some(ClosingPart {
@@ -1354,6 +1371,7 @@ impl DataEngine {
             None => terminal,
         };
         msgbus::send_response_envelope(&terminal);
+        skips.publish();
     }
 
     /// Records that request history reaches the last item `resp` holds for each builder fed by
@@ -1405,7 +1423,7 @@ impl DataEngine {
 
         let present = present.get();
         self.update_live_request_aggregators(state, |bar_type, aggregator| {
-            if let Some(end) = state.kept_history_end(bar_type, present) {
+            if let Some(end) = state.through(bar_type, present) {
                 aggregator.extend_history(end);
             }
         });
@@ -2085,7 +2103,7 @@ impl DataEngine {
             return Ok(());
         }
 
-        self.setup_bar_aggregator(bar_type, false, request_id)?;
+        self.setup_bar_aggregator(bar_type, false, request_id, Weak::new())?;
 
         aggregator.borrow_mut().set_is_running(true);
 
@@ -2349,6 +2367,7 @@ impl DataEngine {
         bar_type: BarType,
         historical: bool,
         request_id: Option<UUID4>,
+        handover: Weak<RefCell<HandoverSkips>>,
     ) -> anyhow::Result<()> {
         let key = bar_aggregator_key(bar_type, request_id);
 
@@ -2369,7 +2388,11 @@ impl DataEngine {
                 let grace = DurationNanos::try_from_millis(grace_ms)?;
                 let standard = bar_type.standard();
                 timer.configure_subscription(grace, move |close| {
-                    msgbus::publish_any(switchboard::get_bars_skipped_topic(standard), &close);
+                    if let Some(skips) = handover.upgrade() {
+                        skips.borrow_mut().0.push((standard, close));
+                    } else {
+                        msgbus::publish_any(switchboard::get_bars_skipped_topic(standard), &close);
+                    }
                 });
             }
             self.close_warmup_intervals(aggregator);

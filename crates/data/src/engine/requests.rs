@@ -64,19 +64,11 @@ pub(super) enum BarHistorySource {
 /// The least certified end wins across all legs of a source. A missing entry imposes
 /// no restriction, whereas an entry of None means no instant was certified.
 #[derive(Clone, Debug, Default)]
-struct SourceBounds {
-    reported: AHashMap<BarHistorySource, Option<UnixNanos>>,
-    bare: AHashMap<BarHistorySource, Option<UnixNanos>>,
-}
+struct SourceBounds(AHashMap<BarHistorySource, Option<UnixNanos>>);
 
 impl SourceBounds {
-    fn restrict(&mut self, source: BarHistorySource, through: Option<UnixNanos>, bare: bool) {
-        let bounds = if bare {
-            &mut self.bare
-        } else {
-            &mut self.reported
-        };
-        bounds
+    fn restrict(&mut self, source: BarHistorySource, through: Option<UnixNanos>) {
+        self.0
             .entry(source)
             .and_modify(|end| *end = (*end).min(through))
             .or_insert(through);
@@ -144,19 +136,18 @@ impl RequestBarAggregation {
         &mut self,
         sources: &[BarHistorySource],
         through: Option<UnixNanos>,
-        bare: bool,
         continuous: bool,
     ) {
         // A continuous contract's builder is keyed by the parent, not the individual leg.
         if continuous {
             for &bar in &self.bar_types {
                 if let Some(source) = self.bar_source(bar) {
-                    self.source_bounds.restrict(source, through, bare);
+                    self.source_bounds.restrict(source, through);
                 }
             }
         } else {
             for &source in sources {
-                self.source_bounds.restrict(source, through, bare);
+                self.source_bounds.restrict(source, through);
             }
         }
     }
@@ -165,51 +156,35 @@ impl RequestBarAggregation {
         self.source_bounds = SourceBounds::default();
     }
 
-    fn through(
-        &self,
-        bar: BarType,
-        mut at: UnixNanos,
-        require_completion: bool,
-    ) -> Option<UnixNanos> {
+    pub(super) fn through(&self, bar: BarType, mut at: UnixNanos) -> Option<UnixNanos> {
         if self.unfetched.contains(&bar.instrument_id()) {
             return None;
         }
-        if let Some(source) = self.bar_source(bar) {
-            if let Some(&end) = self.source_bounds.reported.get(&source) {
-                at = at.min(end?);
-            }
-            if require_completion && let Some(&end) = self.source_bounds.bare.get(&source) {
-                at = at.min(end?);
-            }
+        if let Some(source) = self.bar_source(bar)
+            && let Some(&end) = self.source_bounds.0.get(&source)
+        {
+            at = at.min(end?);
         }
         Some(self.end_ns.map_or(at, |end| at.min(end)))
     }
 
     pub(super) fn covered_for(&self, bar: BarType) -> Option<UnixNanos> {
-        self.through(bar, self.covered?, true)
+        self.through(bar, self.covered?)
     }
 
     pub(super) fn replay_covered(&self) -> Option<UnixNanos> {
         self.bar_types
             .iter()
-            .try_fold(self.covered?, |end, &bar| self.through(bar, end, true))
+            .try_fold(self.covered?, |end, &bar| self.through(bar, end))
     }
 
     pub(super) fn kept_drain_through(&self, bar: BarType, now: UnixNanos) -> Option<UnixNanos> {
         // An open request hands an unclamped pending close to the live timer.
         if self.end_ns.is_none() {
             let source = self.bar_source(bar)?;
-            self.source_bounds.reported.get(&source)?;
+            self.source_bounds.0.get(&source)?;
         }
-        self.through(bar, now, false)
-    }
-
-    pub(super) fn kept_history_end(&self, bar: BarType, present: UnixNanos) -> Option<UnixNanos> {
-        self.through(bar, present, false)
-    }
-
-    pub(super) fn kept_quote_through(&self, bar: BarType, at: UnixNanos) -> Option<UnixNanos> {
-        self.through(bar, at, true)
+        self.through(bar, now)
     }
 
     pub(super) const fn aggregator_request_id(&self, request_id: UUID4) -> Option<UUID4> {

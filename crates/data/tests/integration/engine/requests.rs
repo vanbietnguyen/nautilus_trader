@@ -1815,16 +1815,20 @@ fn test_update_subscriptions_request_caches_intervals_closed_before_live(
             make_boundary_trade(instrument_id, price, size, boundary_ts(*secs))
         })
         .collect();
-    data_engine.response(DataResponse::Trades(TradesResponse::new(
-        request_id,
-        client_id,
-        instrument_id,
-        trades,
+    data_engine.response_envelope(DataResponseEnvelope::new(
+        DataResponse::Trades(TradesResponse::new(
+            request_id,
+            client_id,
+            instrument_id,
+            trades,
+            None,
+            None,
+            now,
+            Some(params),
+        )),
+        true,
         None,
-        None,
-        now,
-        Some(params),
-    )));
+    ));
 
     if subscribe_after_request {
         subscribe(&mut data_engine);
@@ -4239,12 +4243,18 @@ fn assert_warmup_to_live(
                     handler.run();
                 }
             }
-            LiveStep::Respond => data_engine.response(respond(case.warmup)),
+            LiveStep::Respond => data_engine.response_envelope(DataResponseEnvelope::new(
+                respond(case.warmup),
+                true,
+                None,
+            )),
             LiveStep::RespondPartial => {
                 let partial = DataResponseEnvelope::new(respond(case.warmup), false, None);
                 data_engine.response_envelope(partial);
             }
-            LiveStep::RespondEmpty => data_engine.response(respond(&[])),
+            LiveStep::RespondEmpty => {
+                data_engine.response_envelope(DataResponseEnvelope::new(respond(&[]), true, None))
+            }
             LiveStep::Fail => data_engine.request_failed(DataRequestFailed {
                 request_id: response_id(),
                 reason: "Request timed out".to_owned(),
@@ -10699,16 +10709,26 @@ fn test_merged_warmup_short_quote_leg_closes_last_bar_through_certified_trade_en
     assert_eq!(fixture.engine.borrow().request_pipeline_count(), 0);
 }
 
+#[cfg(feature = "streaming")]
+#[derive(Clone, Copy, Debug)]
+enum TradeReply {
+    Clamped,
+    Bare,
+    Failed,
+    SplitFailure,
+}
+
 /// Gap control for the merged warmup shape: incomplete or bare required trade history must never
 /// fabricate a quiet close past the trade gap, even when the quote leg continues past that close.
 #[cfg(feature = "streaming")]
 #[rstest]
-#[case::private_clamped_trades(false, false)]
-#[case::kept_clamped_trades(true, false)]
-#[case::private_bare_trades(false, true)]
+#[case::clamped(TradeReply::Clamped)]
+#[case::bare(TradeReply::Bare)]
+#[case::failed(TradeReply::Failed)]
+#[case::split_failure(TradeReply::SplitFailure)]
 fn test_merged_warmup_incomplete_trade_leg_never_fabricates_quiet_close_past_gap(
-    #[case] kept: bool,
-    #[case] bare_trade_leg: bool,
+    #[values(false, true)] kept: bool,
+    #[case] reply: TradeReply,
     audusd_sim: CurrencyPair,
     stub_msgbus: Rc<RefCell<MessageBus>>,
     client_id: ClientId,
@@ -10762,13 +10782,10 @@ fn test_merged_warmup_incomplete_trade_leg_never_fabricates_quiet_close_past_gap
 
     for (kind, start, end, leg_id) in legs {
         if kind == "trades" {
-            let trade_params = (!bare_trade_leg)
-                .then(|| params_from_json(json!({ PARAMS_AVAILABLE_END: t("10:00:30") })));
-            let trade_end = if bare_trade_leg {
-                end
-            } else {
-                t("10:00:30") - 1
-            };
+            let clamped = matches!(reply, TradeReply::Clamped);
+            let trade_params =
+                clamped.then(|| params_from_json(json!({ PARAMS_AVAILABLE_END: t("10:00:30") })));
+            let trade_end = if clamped { t("10:00:30") - 1 } else { end };
             let response = DataResponse::Trades(TradesResponse::new(
                 leg_id,
                 client_id,
@@ -10779,13 +10796,24 @@ fn test_merged_warmup_incomplete_trade_leg_never_fabricates_quiet_close_past_gap
                 ts_init,
                 trade_params,
             ));
-            if bare_trade_leg {
-                fixture.engine.borrow_mut().response(response);
-            } else {
-                fixture
-                    .engine
-                    .borrow_mut()
-                    .response_envelope(DataResponseEnvelope::new(response, true, None));
+            let mut engine = fixture.engine.borrow_mut();
+            match reply {
+                TradeReply::Bare => engine.response(response),
+                TradeReply::Clamped => {
+                    engine.response_envelope(DataResponseEnvelope::new(response, true, None))
+                }
+                TradeReply::Failed => engine.response_envelope(
+                    DataResponseEnvelope::new(response, true, None)
+                        .with_failure("trade gap".to_owned()),
+                ),
+                TradeReply::SplitFailure => {
+                    engine.response_envelope(DataResponseEnvelope::new(response, false, None));
+                    engine.request_failed(DataRequestFailed {
+                        request_id: leg_id,
+                        response: None,
+                        reason: "trade gap".to_owned(),
+                    });
+                }
             }
         } else {
             let quotes: Vec<_> = [t("10:00:01"), t("10:01:30")]
@@ -10813,7 +10841,13 @@ fn test_merged_warmup_incomplete_trade_leg_never_fabricates_quiet_close_past_gap
     }
 
     let parts = delivered.take();
-    assert_eq!(parts.last(), Some(&Merged::End(None)));
+    if matches!(reply, TradeReply::Failed | TradeReply::SplitFailure) {
+        assert!(
+            matches!(parts.last(), Some(Merged::End(Some(reason))) if reason.contains("trade gap"))
+        );
+    } else {
+        assert_eq!(parts.last(), Some(&Merged::End(None)));
+    }
     let closes: Vec<_> = parts
         .iter()
         .filter_map(|part| match part {
@@ -11053,6 +11087,7 @@ enum Kept {
     Trade(usize, TradeId, Vec<usize>),
     Bar(usize, BarType, UnixNanos, Quantity, Vec<usize>),
     End(usize, Option<String>),
+    Skipped(UnixNanos),
     Live(TradeId, Vec<usize>),
     Published(BarType, UnixNanos, Quantity, Vec<usize>),
 }
@@ -11624,6 +11659,62 @@ fn test_subscription_after_a_kept_answer_publishes_the_range_bar_at_the_boundary
             live_trade("t4", &[2, 1]),
         ]
     );
+}
+
+#[rstest]
+fn test_kept_handover_delivers_history_before_the_skipped_minute(
+    #[values(false, true)] plain: bool,
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let minute = bar_type_of(audusd_sim.id, "1-MINUTE");
+    let mut fixture = KeptFixture::with_config(
+        audusd_sim,
+        client_id,
+        venue,
+        without_flat_bars(),
+        monday("09:30:05"),
+        &[minute],
+    );
+    let request = fixture
+        .request(
+            &[minute],
+            KeptSpec {
+                start: Some(monday("09:28:00")),
+                plain,
+                ..KeptSpec::default()
+            },
+        )
+        .unwrap();
+    let delivered = Rc::clone(&fixture.delivered);
+    let observer =
+        nautilus_common::msgbus::ShareableMessageHandler::from_typed(move |at: &UnixNanos| {
+            delivered.borrow_mut().push(Kept::Skipped(*at));
+        });
+    msgbus::subscribe_any(
+        switchboard::get_bars_skipped_topic(minute).into(),
+        observer,
+        None,
+    );
+    fixture.subscribe(minute, None);
+    fixture.answer(request, &[(monday("09:28:30"), 3, "last")], None);
+    let mut expected = if plain {
+        vec![kept_trade(0, "last", &[1])]
+    } else {
+        vec![
+            kept_trade(0, "last", &[0]),
+            kept_bar(0, minute, monday("09:29:00"), 3, &[1]),
+        ]
+    };
+    expected.push(Kept::End(0, None));
+    expected.push(Kept::Skipped(UnixNanos::from(monday("09:30:00"))));
+    assert_eq!(fixture.delivered(), expected);
+    fixture.advance(monday("09:31:00"));
+    expected.push(Kept::Skipped(UnixNanos::from(monday("09:31:00"))));
+    assert_eq!(fixture.delivered(), expected);
 }
 
 /// The owner's example through the engine: a kept request for 5-MINUTE and 10-RANGE bars from
