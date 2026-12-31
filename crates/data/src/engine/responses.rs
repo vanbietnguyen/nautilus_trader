@@ -163,7 +163,7 @@ pub(super) fn rebuild_pipeline_response(
     legs: Vec<DataResponse>,
 ) -> Option<DataResponse> {
     let (start, end) = parent_request_window(parent);
-    let trades_end = TradesRealEnd::of(&legs);
+    let trades_end = TradesRealEnd::of(&legs, start);
     let mut iter = legs.into_iter();
     let first = iter.next()?;
 
@@ -341,7 +341,7 @@ pub(super) struct TradesRealEnd {
 
 impl TradesRealEnd {
     /// Reads the trades legs among `legs`, before their rows are taken out.
-    pub(super) fn of(legs: &[DataResponse]) -> Self {
+    pub(super) fn of(legs: &[DataResponse], parent_start: Option<UnixNanos>) -> Self {
         let mut real = Self::default();
 
         for leg in legs {
@@ -355,11 +355,22 @@ impl TradesRealEnd {
                 || params.contains_key(PARAMS_LAST_TRADE_EXCHANGE_TS);
 
             if let Some(available_end) = params.get_u64(PARAMS_AVAILABLE_END) {
+                // A missing later leg can truncate the parent at its own start, never inside
+                // an earlier catalog window. Keep the provider's original leg unchanged.
+                let mut available_end = available_end;
+                let mut end = leg.end;
+                if let Some(start) = leg.start
+                    && start > parent_start.unwrap_or_default()
+                    && available_end < start.as_u64()
+                {
+                    available_end = start.as_u64();
+                    end = Some(UnixNanos::from(available_end - 1));
+                }
                 real.available_end = Some(
                     real.available_end
                         .map_or(available_end, |earliest| earliest.min(available_end)),
                 );
-                real.end = match (real.end, leg.end) {
+                real.end = match (real.end, end) {
                     (Some(earliest), Some(end)) => Some(earliest.min(end)),
                     (earliest, end) => earliest.or(end),
                 };

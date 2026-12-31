@@ -82,6 +82,10 @@ pub struct DataEngineConfig {
     /// Wildcard `data.bars.*` subscribers such as `SandboxExecutionClient` match this topic.
     /// Enable only on chart or display nodes without a sandbox execution client.
     pub forming_bar_interval_ms: Option<u64>,
+    /// Grace for queued ticks before a subscription timer commits a time bar, in milliseconds.
+    /// The bar grid is unchanged. A tick in a later interval still closes the bar immediately.
+    #[serde(default)]
+    pub time_bars_timer_grace_ms: Option<u64>,
     /// If data objects timestamp sequencing will be validated and handled.
     #[builder(default)]
     pub validate_data_sequence: bool,

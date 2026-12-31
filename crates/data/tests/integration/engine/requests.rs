@@ -10541,6 +10541,509 @@ fn test_interleaved_trades_only_gap_fails_before_closing_the_last_bar(
     assert!(fixture.recorder.borrow().is_empty());
 }
 
+#[cfg(feature = "streaming")]
+type TradeWindow<'a> = ((u64, u64), &'a [(u64, &'a str)]);
+
+/// Registers a catalog with sided trades (`split_trade`) and quotes over independent intervals.
+#[cfg(feature = "streaming")]
+fn register_sided_quoted_catalog(
+    fixture: &JoinFixture,
+    label: &str,
+    trade_runs: &[TradeWindow<'_>],
+    quote_runs: &[((u64, u64), &[u64])],
+) -> CatalogTempDir {
+    let catalog_dir = CatalogTempDir::new(label);
+    let catalog = ParquetDataCatalog::new(catalog_dir.path(), None, None, None, None);
+
+    for &((start, end), trades) in trade_runs {
+        let rows: Vec<_> = trades
+            .iter()
+            .map(|&(ts, id)| split_trade(fixture.instrument_id, ts, id))
+            .collect();
+        catalog
+            .write_to_parquet(
+                &rows,
+                Some(UnixNanos::from(start)),
+                Some(UnixNanos::from(end)),
+                None,
+            )
+            .unwrap();
+    }
+
+    for &((start, end), quotes) in quote_runs {
+        let rows: Vec<_> = quotes
+            .iter()
+            .map(|&ts| {
+                let (ts, bid, ask) = quote_at(ts);
+                make_quote(fixture.instrument_id, bid, ask, ts)
+            })
+            .collect();
+        catalog
+            .write_to_parquet(
+                &rows,
+                Some(UnixNanos::from(start)),
+                Some(UnixNanos::from(end)),
+                None,
+            )
+            .unwrap();
+    }
+
+    fixture
+        .engine
+        .borrow_mut()
+        .register_catalog(Box::new(catalog), None);
+    catalog_dir
+}
+
+/// App-shaped merged warmup request (`quotes`, `quotes_at: "unsided_trades"`, `interleave`) with
+/// complete trade coverage through `10:01:00` and a sided trade just before the quiet final close.
+/// A nested short or bare client quote leg must not suppress the certified `LAST` bar close.
+#[cfg(feature = "streaming")]
+#[rstest]
+#[case::clamped_quote_leg(false)]
+#[case::bare_quote_leg(true)]
+fn test_merged_warmup_short_quote_leg_closes_last_bar_through_certified_trade_end(
+    #[case] bare_quote_leg: bool,
+    #[values(false, true)] kept: bool,
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    use nautilus_common::messages::data::PARAMS_AVAILABLE_END;
+
+    let _ = stub_msgbus;
+    let t = edge_ns;
+    let window = (t("09:59:00"), t("10:01:00"));
+    let fixture = join_fixture_with_config(
+        audusd_sim,
+        client_id,
+        venue,
+        NY_2026_11_12_2000,
+        Some(without_flat_bars()),
+    );
+    let id = fixture.instrument_id;
+    let minute = bar_type_of(id, "1-MINUTE");
+    let _catalog_dir = register_sided_quoted_catalog(
+        &fixture,
+        "merged-short-quote-leg",
+        &[(window, &[(t("09:59:30"), "t1"), (t("10:00:55"), "t2")])],
+        &[((t("09:59:00"), t("10:00:00") - 1), &[t("09:59:00.010")])],
+    );
+
+    let params = json!({
+        "bar_types": [minute.to_string()],
+        "update_subscriptions": kept,
+        "interleave": true,
+        "quotes": true,
+        "quotes_at": "unsided_trades",
+    });
+    let request = windowed_trades_request(&fixture, window, params);
+    let delivered = tap_merged(&fixture, *request.request_id(), &[minute]);
+    fixture
+        .engine
+        .borrow_mut()
+        .execute_request(request)
+        .unwrap();
+
+    let legs = client_legs(&fixture);
+    assert_eq!(
+        leg_windows(&legs),
+        [("quotes", t("10:00:00"), t("10:01:00"))]
+    );
+    let (_, start, _, leg_id) = legs[0];
+    let (q_ts, bid, ask) = quote_at(t("10:00:01"));
+    let quote_params =
+        (!bare_quote_leg).then(|| params_from_json(json!({ PARAMS_AVAILABLE_END: t("10:00:30") })));
+    let quote_end = if bare_quote_leg {
+        t("10:01:00")
+    } else {
+        t("10:00:30") - 1
+    };
+    let response = DataResponse::Quotes(QuotesResponse::new(
+        leg_id,
+        client_id,
+        id,
+        vec![make_quote(id, bid, ask, q_ts)],
+        Some(UnixNanos::from(start)),
+        Some(UnixNanos::from(quote_end)),
+        UnixNanos::from(NY_2026_11_12_2000),
+        quote_params,
+    ));
+
+    if bare_quote_leg {
+        fixture.engine.borrow_mut().response(response);
+    } else {
+        fixture
+            .engine
+            .borrow_mut()
+            .response_envelope(DataResponseEnvelope::new(response, true, None));
+    }
+
+    let parts = delivered.take();
+    assert_eq!(parts.last(), Some(&Merged::End(None)));
+    let closes: Vec<_> = parts
+        .iter()
+        .filter_map(|part| match part {
+            Merged::Bar(bar_type, ts, volume, _) => Some((*bar_type, ts.as_u64(), *volume)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        closes,
+        [
+            (minute, t("10:00:00"), Quantity::from(1)),
+            (minute, t("10:01:00"), Quantity::from(1)),
+        ]
+    );
+    assert_eq!(fixture.engine.borrow().request_pipeline_count(), 0);
+}
+
+/// Gap control for the merged warmup shape: incomplete or bare required trade history must never
+/// fabricate a quiet close past the trade gap, even when the quote leg continues past that close.
+#[cfg(feature = "streaming")]
+#[rstest]
+#[case::private_clamped_trades(false, false)]
+#[case::kept_clamped_trades(true, false)]
+#[case::private_bare_trades(false, true)]
+fn test_merged_warmup_incomplete_trade_leg_never_fabricates_quiet_close_past_gap(
+    #[case] kept: bool,
+    #[case] bare_trade_leg: bool,
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    use nautilus_common::messages::data::PARAMS_AVAILABLE_END;
+
+    let _ = stub_msgbus;
+    let t = edge_ns;
+    let window = (t("09:59:00"), t("10:02:00"));
+    let fixture = join_fixture_with_config(
+        audusd_sim,
+        client_id,
+        venue,
+        NY_2026_11_12_2000,
+        Some(without_flat_bars()),
+    );
+    let id = fixture.instrument_id;
+    let minute = bar_type_of(id, "1-MINUTE");
+    let _catalog_dir = register_sided_quoted_catalog(
+        &fixture,
+        "merged-incomplete-trade-leg",
+        &[((t("09:59:00"), t("10:00:00") - 1), &[(t("09:59:30"), "t1")])],
+        &[((t("09:59:00"), t("10:00:00") - 1), &[t("09:59:00.010")])],
+    );
+
+    let params = json!({
+        "bar_types": [minute.to_string()],
+        "update_subscriptions": kept,
+        "interleave": true,
+        "quotes": true,
+        "quotes_at": "unsided_trades",
+    });
+    let request = windowed_trades_request(&fixture, window, params);
+    let delivered = tap_merged(&fixture, *request.request_id(), &[minute]);
+    fixture
+        .engine
+        .borrow_mut()
+        .execute_request(request)
+        .unwrap();
+
+    let legs = client_legs(&fixture);
+    assert_eq!(
+        leg_windows(&legs),
+        [
+            ("trades", t("10:00:00"), t("10:02:00")),
+            ("quotes", t("10:00:00"), t("10:02:00")),
+        ]
+    );
+    let ts_init = UnixNanos::from(NY_2026_11_12_2000);
+
+    for (kind, start, end, leg_id) in legs {
+        if kind == "trades" {
+            let trade_params = (!bare_trade_leg)
+                .then(|| params_from_json(json!({ PARAMS_AVAILABLE_END: t("10:00:30") })));
+            let trade_end = if bare_trade_leg {
+                end
+            } else {
+                t("10:00:30") - 1
+            };
+            let response = DataResponse::Trades(TradesResponse::new(
+                leg_id,
+                client_id,
+                id,
+                vec![split_trade(id, t("10:00:06"), "t2")],
+                Some(UnixNanos::from(start)),
+                Some(UnixNanos::from(trade_end)),
+                ts_init,
+                trade_params,
+            ));
+            if bare_trade_leg {
+                fixture.engine.borrow_mut().response(response);
+            } else {
+                fixture
+                    .engine
+                    .borrow_mut()
+                    .response_envelope(DataResponseEnvelope::new(response, true, None));
+            }
+        } else {
+            let quotes = [t("10:00:01"), t("10:01:30")]
+                .into_iter()
+                .map(|ts| {
+                    let (ts, bid, ask) = quote_at(ts);
+                    make_quote(id, bid, ask, ts)
+                })
+                .collect();
+            let response = DataResponse::Quotes(QuotesResponse::new(
+                leg_id,
+                client_id,
+                id,
+                quotes,
+                Some(UnixNanos::from(start)),
+                Some(UnixNanos::from(end)),
+                ts_init,
+                None,
+            ));
+            fixture
+                .engine
+                .borrow_mut()
+                .response_envelope(DataResponseEnvelope::new(response, true, None));
+        }
+    }
+
+    let parts = delivered.take();
+    assert_eq!(parts.last(), Some(&Merged::End(None)));
+    let closes: Vec<_> = parts
+        .iter()
+        .filter_map(|part| match part {
+            Merged::Bar(_, ts, _, _) => Some(ts.as_u64()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(closes, [t("10:00:00")]);
+    assert_eq!(fixture.engine.borrow().request_pipeline_count(), 0);
+}
+
+/// A later gap leg that is wholly unavailable (provider `available_end` precedes the leg's own
+/// start and an earlier proven bar close) must not cut back previously proven catalog history,
+/// while still preventing quiet closes inside the unavailable tail.
+#[cfg(feature = "streaming")]
+#[rstest]
+fn test_wholly_unavailable_later_trade_leg_preserves_proven_catalog_history(
+    #[values(false, true)] kept: bool,
+    #[values(false, true)] with_quotes: bool,
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    use nautilus_common::messages::data::PARAMS_AVAILABLE_END;
+
+    let _ = stub_msgbus;
+    let t = edge_ns;
+    let window = (t("09:59:00"), t("10:02:00"));
+    let fixture = join_fixture_with_config(
+        audusd_sim,
+        client_id,
+        venue,
+        NY_2026_11_12_2000,
+        Some(without_flat_bars()),
+    );
+    let id = fixture.instrument_id;
+    let minute = bar_type_of(id, "1-MINUTE");
+    let catalog_end = t("10:01:00") - 1;
+    let _catalog_dir = register_sided_quoted_catalog(
+        &fixture,
+        "wholly-unavailable-later-leg",
+        &[((t("09:59:00"), catalog_end), &[(t("09:59:30"), "t1")])],
+        &[((t("09:59:00"), catalog_end), &[t("09:59:00.010")])],
+    );
+
+    let mut params = json!({
+        "bar_types": [minute.to_string()],
+        "update_subscriptions": kept,
+        "interleave": true,
+    });
+    if with_quotes {
+        params["quotes"] = json!(true);
+        params["quotes_at"] = json!("unsided_trades");
+    }
+    let request = windowed_trades_request(&fixture, window, params);
+    let delivered = tap_merged(&fixture, *request.request_id(), &[minute]);
+    fixture
+        .engine
+        .borrow_mut()
+        .execute_request(request)
+        .unwrap();
+
+    let legs = client_legs(&fixture);
+    let expected_legs = if with_quotes {
+        vec![
+            ("trades", t("10:01:00"), t("10:02:00")),
+            ("quotes", t("10:01:00"), t("10:02:00")),
+        ]
+    } else {
+        vec![("trades", t("10:01:00"), t("10:02:00"))]
+    };
+    assert_eq!(leg_windows(&legs), expected_legs);
+    let ts_init = UnixNanos::from(NY_2026_11_12_2000);
+
+    for (kind, start, end, leg_id) in legs {
+        if kind == "trades" {
+            let response = DataResponse::Trades(TradesResponse::new(
+                leg_id,
+                client_id,
+                id,
+                Vec::new(),
+                Some(UnixNanos::from(start)),
+                Some(UnixNanos::from(t("09:59:30") - 1)),
+                ts_init,
+                Some(params_from_json(json!({
+                    PARAMS_AVAILABLE_END: t("09:59:30"),
+                }))),
+            ));
+            fixture
+                .engine
+                .borrow_mut()
+                .response_envelope(DataResponseEnvelope::new(response, true, None));
+        } else {
+            let (q_ts, bid, ask) = quote_at(t("10:01:30"));
+            let response = DataResponse::Quotes(QuotesResponse::new(
+                leg_id,
+                client_id,
+                id,
+                vec![make_quote(id, bid, ask, q_ts)],
+                Some(UnixNanos::from(start)),
+                Some(UnixNanos::from(end)),
+                ts_init,
+                None,
+            ));
+            fixture
+                .engine
+                .borrow_mut()
+                .response_envelope(DataResponseEnvelope::new(response, true, None));
+        }
+    }
+
+    let parts = delivered.take();
+    assert_eq!(parts.last(), Some(&Merged::End(None)));
+    let closes: Vec<_> = parts
+        .iter()
+        .filter_map(|part| match part {
+            Merged::Bar(_, ts, _, _) => Some(ts.as_u64()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(closes, [t("10:00:00")]);
+    assert_eq!(fixture.engine.borrow().request_pipeline_count(), 0);
+}
+
+/// Preserves true source dependencies across trade-fed and quote-fed bar builders (including
+/// composites): a short or bare quote leg restricts quote-dependent builders while complete trade
+/// coverage still closes `LAST` builders through the certified trade boundary.
+#[cfg(feature = "streaming")]
+#[rstest]
+#[case::clamped_quote_leg(false)]
+#[case::bare_quote_leg(true)]
+fn test_quote_dependent_bar_builder_respects_short_and_bare_quote_leg_while_last_bar_closes(
+    #[case] bare_quote_leg: bool,
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    use nautilus_common::messages::data::PARAMS_AVAILABLE_END;
+
+    let _ = stub_msgbus;
+    let t = edge_ns;
+    let window = (t("10:00:00"), t("10:02:00"));
+    let fixture = join_fixture_with_config(
+        audusd_sim,
+        client_id,
+        venue,
+        NY_2026_11_12_2000,
+        Some(without_flat_bars()),
+    );
+    let id = fixture.instrument_id;
+    let minute_last = BarType::from(format!("{id}-1-MINUTE-LAST-INTERNAL").as_str());
+    let two_minute_last =
+        BarType::from(format!("{id}-2-MINUTE-LAST-INTERNAL@1-MINUTE-INTERNAL").as_str());
+    let minute_bid = BarType::from(format!("{id}-1-MINUTE-BID-INTERNAL").as_str());
+    let two_minute_bid =
+        BarType::from(format!("{id}-2-MINUTE-BID-INTERNAL@1-MINUTE-INTERNAL").as_str());
+    let _catalog_dir = register_sided_quoted_catalog(
+        &fixture,
+        "quote-dependent-vs-last",
+        &[(window, &[(t("10:00:30"), "t1"), (t("10:01:55"), "t2")])],
+        &[((t("10:00:00"), t("10:01:00") - 1), &[t("10:00:30")])],
+    );
+
+    let params = json!({
+        "bar_types": [
+            minute_last.to_string(),
+            two_minute_last.to_string(),
+            minute_bid.to_string(),
+            two_minute_bid.to_string(),
+        ],
+        "update_subscriptions": false,
+        "quotes": true,
+    });
+    let request = windowed_trades_request(&fixture, window, params);
+    fixture
+        .engine
+        .borrow_mut()
+        .execute_request(request)
+        .unwrap();
+
+    let legs = client_legs(&fixture);
+    assert_eq!(
+        leg_windows(&legs),
+        [("quotes", t("10:01:00"), t("10:02:00"))]
+    );
+    let (_, start, _, leg_id) = legs[0];
+    let (q_ts, bid, ask) = quote_at(t("10:01:05"));
+    let quote_params =
+        (!bare_quote_leg).then(|| params_from_json(json!({ PARAMS_AVAILABLE_END: t("10:01:30") })));
+    let quote_end = if bare_quote_leg {
+        t("10:02:00")
+    } else {
+        t("10:01:30") - 1
+    };
+    let response = DataResponse::Quotes(QuotesResponse::new(
+        leg_id,
+        client_id,
+        id,
+        vec![make_quote(id, bid, ask, q_ts)],
+        Some(UnixNanos::from(start)),
+        Some(UnixNanos::from(quote_end)),
+        UnixNanos::from(NY_2026_11_12_2000),
+        quote_params,
+    ));
+
+    if bare_quote_leg {
+        fixture.engine.borrow_mut().response(response);
+    } else {
+        fixture
+            .engine
+            .borrow_mut()
+            .response_envelope(DataResponseEnvelope::new(response, true, None));
+    }
+
+    let engine = fixture.engine.borrow();
+    let cache = engine.cache().borrow();
+    let bar_closes = |bar_type: BarType| -> Vec<u64> {
+        let mut bars = cache.bars(&bar_type.standard()).unwrap_or_default();
+        bars.reverse();
+        bars.into_iter().map(|bar| bar.ts_event.as_u64()).collect()
+    };
+
+    assert_eq!(bar_closes(minute_last), [t("10:01:00"), t("10:02:00")]);
+    assert_eq!(bar_closes(two_minute_last), [t("10:02:00")]);
+    assert_eq!(bar_closes(minute_bid), [t("10:01:00")]);
+    assert!(bar_closes(two_minute_bid).is_empty());
+}
+
 /// What a kept request's requester and the subscribers are given, in order, each with the
 /// number of bars of every watched bar type the cache holds at its callback: the trades and
 /// bars of the answer of the `n`th request and its end; a live trade on the trades topic; a

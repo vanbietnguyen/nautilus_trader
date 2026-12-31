@@ -122,6 +122,10 @@ pub struct LiveDataEngineConfig {
     /// See [`DataEngineConfig::forming_bar_interval_ms`] for topic and subscriber details.
     #[serde(default)]
     pub forming_bar_interval_ms: Option<u64>,
+    /// Grace for queued ticks before a subscription timer commits a time bar, in milliseconds.
+    /// The bar grid is unchanged. A tick in a later interval still closes the bar immediately.
+    #[serde(default)]
+    pub time_bars_timer_grace_ms: Option<u64>,
     /// If data timestamp sequencing should be validated and handled.
     #[builder(default)]
     pub validate_data_sequence: bool,
@@ -182,6 +186,7 @@ impl From<LiveDataEngineConfig> for DataEngineConfig {
             time_bars_session_windows,
             time_bars_time_zone: config.time_bars_time_zone,
             forming_bar_interval_ms: config.forming_bar_interval_ms,
+            time_bars_timer_grace_ms: config.time_bars_timer_grace_ms,
             validate_data_sequence: config.validate_data_sequence,
             buffer_deltas: config.buffer_deltas,
             emit_quotes_from_book: config.emit_quotes_from_book,

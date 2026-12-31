@@ -24,9 +24,9 @@ use nautilus_common::{
     cache::Cache,
     clock::{Clock, VirtualClock},
     messages::data::{
-        BarsResponse, DataResponseEnvelope, QuoteRouting, QuotesResponse, SubscribeBars,
-        SubscribeCommand, SubscribeIndexPrices, SubscribeMarkPrices, TradesResponse,
-        ensure_valid_quote_bar_params, quote_routing,
+        BarsResponse, DataResponseEnvelope, PARAMS_AVAILABLE_END, PARAMS_LIVE_TAIL, QuoteRouting,
+        QuotesResponse, SubscribeBars, SubscribeCommand, SubscribeIndexPrices, SubscribeMarkPrices,
+        TradesResponse, ensure_valid_quote_bar_params, quote_routing,
     },
     msgbus::{self, MStr, Topic, TypedHandler},
     timer::TimeEventHandler,
@@ -54,8 +54,9 @@ use super::{
     process_engine_bar, process_engine_bar_closed_before_update,
     request_bar_aggregation_from_params, request_params,
     requests::{
-        FILTER_EXPR, INTERLEAVE, INTERLEAVE_REFUSED, origin_offset_from_params, request_limit,
-        time_zone_from_params, validate_bar_type_cycles, validate_reference_bar_sources,
+        BarHistorySource, FILTER_EXPR, INTERLEAVE, INTERLEAVE_REFUSED, origin_offset_from_params,
+        request_limit, time_zone_from_params, validate_bar_type_cycles,
+        validate_reference_bar_sources,
     },
     responses::{parent_request_window, quotes_part},
     switchboard,
@@ -393,10 +394,9 @@ impl DataEngine {
         };
 
         state.requested_ns = self.clock.borrow().timestamp_ns();
-        state.end_ns = time_range_request_dates(req)
-            .1
-            .map(datetime_to_unix_nanos)
-            .transpose()?;
+        let (start, end) = time_range_request_dates(req);
+        state.start_ns = start.map(datetime_to_unix_nanos).transpose()?;
+        state.end_ns = end.map(datetime_to_unix_nanos).transpose()?;
 
         let params = request_params(req);
         if !state.update_subscriptions
@@ -465,34 +465,95 @@ impl DataEngine {
     }
 
     // A leg loses its parent link when the pipeline takes its answer. Apply any restriction
-    // before that happens, including when a date window itself fans out into catalog legs.
-    pub(super) fn restrict_bar_history(&mut self, mut id: UUID4, through: Option<UnixNanos>) {
+    // before that happens, scoped to the source and interval this response actually answers.
+    pub(super) fn restrict_bar_history_for_bare(&mut self, resp: &DataResponse) {
+        let leg_id = *resp.correlation_id();
+        let inflight = self.inflight_requests.get(&leg_id);
+        let sources = response_bar_history_sources(resp, inflight);
+        let leg_start = parent_request_window(inflight).0.or_else(|| resp.start());
+
+        self.walk_bar_history_ancestors(leg_id, |owner_id, state, via_continuous_future| {
+            let through = earlier_proven_end(leg_id, owner_id, leg_start, state.start_ns);
+            state.restrict_sources(&sources, through, true, via_continuous_future);
+        });
+    }
+
+    pub(super) fn restrict_bar_history_for_clamped(&mut self, resp: &DataResponse) {
+        let leg_id = *resp.correlation_id();
+        let inflight = self.inflight_requests.get(&leg_id);
+        let sources = response_bar_history_sources(resp, inflight);
+        let (req_start, req_end) = parent_request_window(inflight);
+        let leg_start = req_start.or_else(|| resp.start());
+        let reported_end = clamped_reported_end(resp);
+
+        if let (Some(reported), Some(req_end)) = (reported_end, req_end)
+            && reported >= req_end
+        {
+            return;
+        }
+
+        self.walk_bar_history_ancestors(leg_id, |owner_id, state, via_continuous_future| {
+            let cutoff = match earlier_proven_end(leg_id, owner_id, leg_start, state.start_ns) {
+                Some(before_leg) => {
+                    Some(reported_end.map_or(before_leg, |end| end.max(before_leg)))
+                }
+                None => reported_end,
+            };
+            state.restrict_sources(&sources, cutoff, false, via_continuous_future);
+        });
+    }
+
+    pub(super) fn restrict_bar_history_for_failure(
+        &mut self,
+        leg_id: UUID4,
+        resp: Option<&DataResponse>,
+    ) {
+        let inflight = self.inflight_requests.get(&leg_id);
+        let sources = match resp {
+            Some(resp) => response_bar_history_sources(resp, inflight),
+            None => inflight.map_or_else(Vec::new, request_bar_history_sources),
+        };
+        let leg_start = parent_request_window(inflight)
+            .0
+            .or_else(|| resp.and_then(DataResponse::start));
+
+        self.walk_bar_history_ancestors(leg_id, |owner_id, state, via_continuous_future| {
+            let cutoff = earlier_proven_end(leg_id, owner_id, leg_start, state.start_ns);
+            state.restrict_sources(&sources, cutoff, false, via_continuous_future);
+        });
+    }
+
+    fn walk_bar_history_ancestors(
+        &mut self,
+        mut id: UUID4,
+        mut apply: impl FnMut(UUID4, &mut RequestBarAggregation, bool),
+    ) {
         let mut visited = ahash::AHashSet::new();
+        let mut via_continuous_future = false;
         loop {
             if let Some(state) = self.request_bar_aggregations.get_mut(&id) {
-                match through {
-                    Some(end) => state.limit_history(end),
-                    None => state.covered = None,
-                }
+                apply(id, state, via_continuous_future);
             }
 
-            let parent = self
-                .request_pipeline_parent_request_id
-                .get(&id)
-                .map(|(parent, _)| parent)
-                .or_else(|| self.parent_join_request_id.get(&id))
-                .or_else(|| self.time_range_pipeline_parent_request_id.get(&id))
-                .or_else(|| {
-                    self.continuous_future_child_requests
-                        .get(&id)
-                        .map(|(parent, _)| parent)
-                });
-            let Some(&parent) = parent else {
+            let next = if let Some(&(parent, _)) = self.request_pipeline_parent_request_id.get(&id)
+            {
+                Some((parent, false))
+            } else if let Some(&parent) = self.parent_join_request_id.get(&id) {
+                Some((parent, false))
+            } else if let Some(&parent) = self.time_range_pipeline_parent_request_id.get(&id) {
+                Some((parent, false))
+            } else {
+                self.continuous_future_child_requests
+                    .get(&id)
+                    .map(|&(parent, _)| (parent, true))
+            };
+            let Some((parent, is_cf)) = next else {
                 break;
             };
             if !visited.insert(id) {
                 break;
             }
+            via_continuous_future |= is_cf;
             id = parent;
         }
     }
@@ -584,8 +645,7 @@ impl DataEngine {
         if let Some(covered) = self
             .request_bar_aggregations
             .get(&request_id)
-            .filter(|state| state.unfetched.is_empty())
-            .and_then(|state| state.covered)
+            .and_then(RequestBarAggregation::replay_covered)
         {
             self.drive_replay(request_id, covered);
         }
@@ -653,6 +713,29 @@ impl DataEngine {
                 // record at ts also covers a right-open close triggered by that record.
                 if let Some(time) = aggregator.as_any_mut().downcast_mut::<TimeBarAggregator>() {
                     time.extend_history(ts);
+                }
+                aggregator.advance_historical(through);
+            });
+        }
+    }
+
+    /// Advances kept builders before a historical quote, bounded by each builder's certified
+    /// trade coverage so quotes never fabricate a quiet close across incomplete trade history.
+    fn advance_historical_bar_aggregators_for_quote(
+        &self,
+        state: &RequestBarAggregation,
+        ts: UnixNanos,
+    ) {
+        let before_quote = ts.saturating_sub(DurationNanos::new(1));
+
+        for &bar_type in &state.bar_types {
+            let Some(history_end) = state.kept_quote_through(bar_type, ts) else {
+                continue;
+            };
+            let through = before_quote.min(history_end);
+            self.update_request_bar_aggregator(bar_type, None, |aggregator| {
+                if let Some(time) = aggregator.as_any_mut().downcast_mut::<TimeBarAggregator>() {
+                    time.extend_history(history_end);
                 }
                 aggregator.advance_historical(through);
             });
@@ -857,11 +940,11 @@ impl DataEngine {
                 // A close at the last record is deferred until all same-stamp updates arrive.
                 let key = bar_aggregator_key(bar_type, Some(*request_id));
                 // Interleaved requests already drove their common replay clock before delivery.
-                let through = state.covered.filter(|_| {
-                    succeeded
-                        && !state.interleave
-                        && !state.unfetched.contains(&bar_type.instrument_id())
-                });
+                let through = if succeeded && !state.interleave {
+                    state.covered_for(bar_type)
+                } else {
+                    None
+                };
                 self.finish_historical_bar_aggregator(&key, false, through);
                 if let Err(e) = self.stop_bar_aggregator(bar_type, Some(*request_id)) {
                     log::error!("Error stopping request bar aggregator for {bar_type}: {e}");
@@ -871,15 +954,17 @@ impl DataEngine {
         }
 
         let now = self.clock.borrow().timestamp_ns();
-        // Open-ended history can stop at dispatch. The live timer owns a close at handoff.
-        let drain_through = state.end_ns.filter(|_| succeeded).map(|end| end.min(now));
 
         for bar_type in sources_before_dependents(&state.bar_types) {
             let key = bar_aggregator_key(bar_type, None);
             let has_live_handlers = self.bar_aggregator_handlers.contains_key(&key);
 
-            let through =
-                drain_through.filter(|_| !state.unfetched.contains(&bar_type.instrument_id()));
+            // Open-ended history can stop at dispatch. The live timer owns a close at handoff.
+            let through = if succeeded {
+                state.kept_drain_through(bar_type, now)
+            } else {
+                None
+            };
             self.finish_historical_bar_aggregator(&key, has_live_handlers, through);
 
             let live_bar_type =
@@ -1109,13 +1194,42 @@ impl DataEngine {
             return;
         };
 
+        let is_live_tail = quotes
+            .params
+            .as_ref()
+            .is_some_and(|params| params.contains_key(PARAMS_LIVE_TAIL));
+        let private_cap = self
+            .request_bar_aggregations
+            .get(&request_id)
+            .filter(|state| !state.update_subscriptions)
+            .and_then(RequestBarAggregation::replay_covered);
+
         let mut run = Vec::new();
 
         for quote in quotes.data.iter() {
-            // The closes due before the quote, each bar before it
+            // Closes due before the quote fire first, bounded by certified trade coverage for
+            // historical quotes so they never fabricate a quiet close across a trade gap
             match &kept {
-                Some(state) => self.advance_historical_bar_aggregators(state, quote.ts_init),
-                None => self.replay_until(request_id, quote.ts_init),
+                Some(state) => {
+                    if is_live_tail {
+                        self.advance_historical_bar_aggregators(state, quote.ts_init);
+                    } else {
+                        self.advance_historical_bar_aggregators_for_quote(state, quote.ts_init);
+                    }
+                }
+                None => {
+                    if let Some(covered) = private_cap {
+                        if quote.ts_init <= covered {
+                            self.replay_until(request_id, quote.ts_init);
+                        } else if self
+                            .request_replays
+                            .get(&request_id)
+                            .is_some_and(|replay| replay.armed)
+                        {
+                            self.drive_replay(request_id, covered);
+                        }
+                    }
+                }
             }
             let fired = std::mem::take(&mut *bars.borrow_mut());
 
@@ -1182,6 +1296,17 @@ impl DataEngine {
         let succeeded = failure.is_none();
 
         if succeeded {
+            if closing.as_ref().is_some_and(|part| {
+                part.resp
+                    .params
+                    .as_ref()
+                    .is_some_and(|params| params.contains_key(PARAMS_LIVE_TAIL))
+            }) && let Some(state) = self.request_bar_aggregations.get_mut(&request_id)
+            {
+                // The admitted live tail continued history to `now`, superseding historical
+                // per-source bounds.
+                state.clear_source_bounds();
+            }
             self.complete_request_history(&request_id);
             self.end_replay_coverage(request_id);
         }
@@ -1231,23 +1356,29 @@ impl DataEngine {
         msgbus::send_response_envelope(&terminal);
     }
 
-    /// Records that request history reaches the last item `resp` holds for each instrument, which
-    /// is all that a failed request covers. A request for several instruments can fail for some.
+    /// Records that request history reaches the last item `resp` holds for each builder fed by
+    /// `resp`, which is all that a failed request covers.
     fn record_response_history(&self, state: &RequestBarAggregation, resp: &DataResponse) {
-        self.update_live_request_aggregators(state, |aggregator| {
-            let instrument_id = aggregator.bar_type().instrument_id();
-            let end = match resp {
-                DataResponse::Quotes(r) => r
+        self.update_live_request_aggregators(state, |bar_type, aggregator| {
+            let Some(source) = state.bar_source(bar_type) else {
+                return;
+            };
+            let end = match (source, resp) {
+                (BarHistorySource::Quotes(instrument_id), DataResponse::Quotes(r)) => r
                     .data
                     .iter()
                     .rfind(|quote| quote.instrument_id == instrument_id)
                     .map(|quote| quote.ts_init),
-                DataResponse::Trades(r) => r
+                (BarHistorySource::Trades(instrument_id), DataResponse::Trades(r)) => r
                     .data
                     .iter()
                     .rfind(|trade| trade.instrument_id == instrument_id)
                     .map(|trade| trade.ts_init),
-                DataResponse::Bars(r) => r.data.last().map(|bar| bar.ts_init),
+                (BarHistorySource::Bars(source_bar_type), DataResponse::Bars(r))
+                    if r.bar_type.standard() == source_bar_type =>
+                {
+                    r.data.last().map(|bar| bar.ts_init)
+                }
                 _ => None,
             };
 
@@ -1266,20 +1397,15 @@ impl DataEngine {
         // A response without an end reaches the present, including a subscription made while
         // the request was in flight. A dependent's subscription counts for its sources too
         let present = Cell::new(state.requested_ns);
-        self.update_live_request_aggregators(state, |aggregator| {
+        self.update_live_request_aggregators(state, |_, aggregator| {
             if let Some(start) = aggregator.live_start() {
                 present.set(present.get().max(start));
             }
         });
 
-        let end = state
-            .end_ns
-            .map_or(present.get(), |end| end.min(present.get()));
-        self.update_live_request_aggregators(state, |aggregator| {
-            if !state
-                .unfetched
-                .contains(&aggregator.bar_type().instrument_id())
-            {
+        let present = present.get();
+        self.update_live_request_aggregators(state, |bar_type, aggregator| {
+            if let Some(end) = state.kept_history_end(bar_type, present) {
                 aggregator.extend_history(end);
             }
         });
@@ -1295,23 +1421,23 @@ impl DataEngine {
     fn update_live_request_aggregators(
         &self,
         state: &RequestBarAggregation,
-        update: impl Fn(&mut TimeBarAggregator),
+        update: impl Fn(BarType, &mut TimeBarAggregator),
     ) {
         // Only a request with `update_subscriptions` warms aggregators that go live
         if !state.update_subscriptions {
             return;
         }
 
-        for bar_type in &state.bar_types {
+        for &bar_type in &state.bar_types {
             if let Some(aggregator) = self
                 .bar_aggregators
-                .get(&bar_aggregator_key(*bar_type, None))
+                .get(&bar_aggregator_key(bar_type, None))
                 && let Some(aggregator) = aggregator
                     .borrow_mut()
                     .as_any_mut()
                     .downcast_mut::<TimeBarAggregator>()
             {
-                update(aggregator);
+                update(bar_type, aggregator);
             }
         }
     }
@@ -2231,6 +2357,21 @@ impl DataEngine {
         })?;
 
         if !historical {
+            // A private replay can build the same bar type ahead of a live subscriber.
+            // Only the subscription owns its partial interval, including the handover close.
+            if request_id.is_none()
+                && let Some(timer) = aggregator
+                    .borrow_mut()
+                    .as_any_mut()
+                    .downcast_mut::<TimeBarAggregator>()
+            {
+                let grace_ms = self.config.time_bars_timer_grace_ms.unwrap_or_default();
+                let grace = DurationNanos::try_from_millis(grace_ms)?;
+                let standard = bar_type.standard();
+                timer.configure_subscription(grace, move |close| {
+                    msgbus::publish_any(switchboard::get_bars_skipped_topic(standard), &close);
+                });
+            }
             self.close_warmup_intervals(aggregator);
         }
 
@@ -3034,6 +3175,89 @@ fn send_bar_part(
         params.cloned(),
     );
     msgbus::send_response_part(&correlation_id, &DataResponse::Bars(part));
+}
+
+/// Returns the last instant strictly before a later child leg starts, which that leg's own gap
+/// or bare reply cannot invalidate, or `None` when no earlier window precedes the leg.
+fn earlier_proven_end(
+    leg_id: UUID4,
+    owner_id: UUID4,
+    leg_start: Option<UnixNanos>,
+    parent_start: Option<UnixNanos>,
+) -> Option<UnixNanos> {
+    let leg_start = leg_start?;
+    if leg_id == owner_id || leg_start <= parent_start.unwrap_or_default() {
+        return None;
+    }
+    leg_start.as_u64().checked_sub(1).map(UnixNanos::from)
+}
+
+/// Returns the inclusive end reported by a response carrying [`PARAMS_AVAILABLE_END`], or `None`
+/// when `available_end` is zero or no inclusive end is present.
+fn clamped_reported_end(resp: &DataResponse) -> Option<UnixNanos> {
+    match resp
+        .params()
+        .and_then(|params| params.get_u64(PARAMS_AVAILABLE_END))
+    {
+        Some(available_end) => {
+            let param_end = available_end.checked_sub(1).map(UnixNanos::from)?;
+            Some(resp.end().map_or(param_end, |end| end.min(param_end)))
+        }
+        None => resp.end(),
+    }
+}
+
+fn response_bar_history_sources(
+    resp: &DataResponse,
+    request: Option<&RequestCommand>,
+) -> Vec<BarHistorySource> {
+    match resp {
+        DataResponse::Trades(r) => {
+            let ids = if !r.instrument_ids.is_empty() {
+                r.instrument_ids.as_slice()
+            } else if let Some(RequestCommand::Trades(req)) = request {
+                req.instrument_ids.as_slice()
+            } else {
+                &[]
+            };
+            ids.iter().copied().map(BarHistorySource::Trades).collect()
+        }
+        DataResponse::Quotes(r) => {
+            let ids = if !r.instrument_ids.is_empty() {
+                r.instrument_ids.as_slice()
+            } else if let Some(RequestCommand::Quotes(req)) = request {
+                req.instrument_ids.as_slice()
+            } else {
+                &[]
+            };
+            ids.iter().copied().map(BarHistorySource::Quotes).collect()
+        }
+        DataResponse::Bars(r) => vec![BarHistorySource::Bars(r.bar_type.standard())],
+        _ => Vec::new(),
+    }
+}
+
+fn request_bar_history_sources(request: &RequestCommand) -> Vec<BarHistorySource> {
+    match request {
+        RequestCommand::Trades(req) => req
+            .instrument_ids
+            .iter()
+            .copied()
+            .map(BarHistorySource::Trades)
+            .collect(),
+        RequestCommand::Quotes(req) => req
+            .instrument_ids
+            .iter()
+            .copied()
+            .map(BarHistorySource::Quotes)
+            .collect(),
+        RequestCommand::Bars(req) => req
+            .bar_types
+            .iter()
+            .map(|bar_type| BarHistorySource::Bars(bar_type.standard()))
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 #[cfg(test)]

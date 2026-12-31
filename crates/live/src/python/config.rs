@@ -233,6 +233,7 @@ impl LiveDataEngineConfig {
             time_bars_session_windows: default.time_bars_session_windows,
             time_bars_time_zone,
             forming_bar_interval_ms: default.forming_bar_interval_ms,
+            time_bars_timer_grace_ms: default.time_bars_timer_grace_ms,
             validate_data_sequence: validate_data_sequence
                 .unwrap_or(default.validate_data_sequence),
             buffer_deltas: buffer_deltas.unwrap_or(default.buffer_deltas),

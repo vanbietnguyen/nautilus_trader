@@ -463,6 +463,10 @@ define_switchboard! {
     get_bars_topic(bar_type: BarType) -> bar_type,
     "data.bars.{}", bar_type;
 
+    bar_skipped_topics: BarType,
+    get_bars_skipped_topic(bar_type: BarType) -> bar_type,
+    "internal.bars.skipped.{}", bar_type;
+
     bar_forming_topics: BarType,
     get_bars_forming_topic(bar_type: BarType) -> bar_type,
     "data.bars.forming.{}", bar_type;

@@ -2153,7 +2153,13 @@ impl DataEngine {
     /// [`Self::response_envelope`] to report explicit source completion.
     /// A bare response cannot certify a quiet close beyond its last record.
     pub fn response(&mut self, resp: DataResponse) {
-        self.restrict_bar_history(*resp.correlation_id(), None);
+        self.restrict_bar_history_for_bare(&resp);
+        if resp
+            .params()
+            .is_some_and(|params| params.contains_key(PARAMS_AVAILABLE_END))
+        {
+            self.restrict_bar_history_for_clamped(&resp);
+        }
         self.payload_response(resp);
     }
 
@@ -2173,6 +2179,8 @@ impl DataEngine {
             failure.reason
         );
 
+        self.restrict_bar_history_for_failure(failure.request_id, failure.response.as_ref());
+
         let envelope = if let Some(mut response) = failure.response {
             live_tail::trim_to_reach(&mut response);
             DataResponseEnvelope::new(response, true, None)
@@ -2191,6 +2199,14 @@ impl DataEngine {
             live_tail::trim_to_reach(response);
         }
 
+        if let Some(resp) = envelope.response()
+            && resp
+                .params()
+                .is_some_and(|params| params.contains_key(PARAMS_AVAILABLE_END))
+        {
+            self.restrict_bar_history_for_clamped(resp);
+        }
+
         self.process_response_envelope(envelope);
     }
 
@@ -2201,13 +2217,6 @@ impl DataEngine {
     fn process_response(&mut self, mut envelope: DataResponseEnvelope, catalog_writeback: bool) {
         let request = self.inflight_requests.remove(envelope.correlation_id());
         let source_completed = envelope.completed();
-        if let Some(resp) = envelope.response()
-            && resp
-                .params()
-                .is_some_and(|params| params.contains_key(PARAMS_AVAILABLE_END))
-        {
-            self.restrict_bar_history(*envelope.correlation_id(), resp.end());
-        }
 
         #[cfg(feature = "streaming")]
         if !catalog_writeback
@@ -2690,6 +2699,8 @@ impl DataEngine {
         let held_parent = self.held_answer_parent(parent_id, parent, &legs);
         let parent = held_parent.as_ref().or(parent);
 
+        let (parent_start, parent_end) = parent_request_window(parent);
+
         // The quotes a `quotes` request's catalog and client legs answered go out with its trades
         let (quotes, mut legs) = if parent.is_some_and(sets_quotes) {
             legs.into_iter()
@@ -2699,14 +2710,12 @@ impl DataEngine {
         };
         // With quotes, each trades leg's rows go to the merge, and the rebuild makes the identity;
         // where the answer really ends is read from the legs before their rows are taken
-        let real_end = TradesRealEnd::of(&legs);
+        let real_end = TradesRealEnd::of(&legs, parent_start);
         let trade_rows = if quotes.is_empty() {
             Vec::new()
         } else {
             take_merge_rows(&mut legs)
         };
-
-        let (parent_start, parent_end) = parent_request_window(parent);
 
         if let Some(replay_failures) =
             self.emit_partitioned_book_responses(parent_id, parent, &legs)

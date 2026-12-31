@@ -15,7 +15,7 @@
 
 use std::{cmp, str::FromStr};
 
-use ahash::AHashSet;
+use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
 use indexmap::IndexMap;
 use jiff::{SignedDuration, Timestamp, tz::TimeZone};
@@ -53,6 +53,36 @@ pub(super) const QUOTES_AT_REFUSED: &str =
     "Cannot keep only the quotes a `quotes_at` request reads";
 pub(super) const INTERLEAVE_REFUSED: &str = "Cannot answer an `interleave` request in live order";
 
+/// The upstream data feed whose coverage certifies a request bar builder's quiet closes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum BarHistorySource {
+    Trades(InstrumentId),
+    Quotes(InstrumentId),
+    Bars(BarType),
+}
+
+/// The least certified end wins across all legs of a source. A missing entry imposes
+/// no restriction, whereas an entry of None means no instant was certified.
+#[derive(Clone, Debug, Default)]
+struct SourceBounds {
+    reported: AHashMap<BarHistorySource, Option<UnixNanos>>,
+    bare: AHashMap<BarHistorySource, Option<UnixNanos>>,
+}
+
+impl SourceBounds {
+    fn restrict(&mut self, source: BarHistorySource, through: Option<UnixNanos>, bare: bool) {
+        let bounds = if bare {
+            &mut self.bare
+        } else {
+            &mut self.reported
+        };
+        bounds
+            .entry(source)
+            .and_modify(|end| *end = (*end).min(through))
+            .or_insert(through);
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct RequestBarAggregation {
     pub(super) bar_types: Vec<BarType>,
@@ -62,12 +92,16 @@ pub(super) struct RequestBarAggregation {
     pub(super) time_zone: Option<TimeZone>,
     pub(super) time_bars_origin_offset: Option<SignedDuration>,
     pub(super) requested_ns: UnixNanos,
+    /// The request's explicit start, or `None` when unbounded.
+    pub(super) start_ns: Option<UnixNanos>,
     /// The latest time the request history can reach, or `None` for the present.
     pub(super) end_ns: Option<UnixNanos>,
     /// A private clock can run past the last record only for a complete window.
     pub(super) covered: Option<UnixNanos>,
     /// Instruments with data missing at the end of the last window, which no client can fetch.
     pub(super) unfetched: AHashSet<InstrumentId>,
+    /// Source-scoped history cutoffs so a short or bare leg only restricts builders it feeds.
+    source_bounds: SourceBounds,
     /// Answer a trades request as trades and aggregated bars parts in live order (admitted by
     /// `DataEngine::admit_interleave`; what callers get is documented on
     /// `DataActor::request_trades`, `nautilus_common::actor`).
@@ -78,6 +112,104 @@ impl RequestBarAggregation {
     pub(super) fn limit_history(&mut self, through: UnixNanos) {
         self.end_ns = Some(self.end_ns.map_or(through, |end| end.min(through)));
         self.covered = self.covered.map(|end| end.min(through));
+    }
+
+    pub(super) fn bar_source(&self, bar_type: BarType) -> Option<BarHistorySource> {
+        let mut current = bar_type;
+
+        for _ in 0..=self.bar_types.len() {
+            match BarInput::from(current) {
+                BarInput::Trade => return Some(BarHistorySource::Trades(current.instrument_id())),
+                BarInput::Quote => return Some(BarHistorySource::Quotes(current.instrument_id())),
+                BarInput::Bar(source) => {
+                    let standard = source.standard();
+                    if let Some(&upstream) = self
+                        .bar_types
+                        .iter()
+                        .find(|candidate| candidate.standard() == standard)
+                    {
+                        current = upstream;
+                    } else {
+                        return Some(BarHistorySource::Bars(standard));
+                    }
+                }
+                BarInput::Mark | BarInput::Index => return None,
+            }
+        }
+
+        None
+    }
+
+    pub(super) fn restrict_sources(
+        &mut self,
+        sources: &[BarHistorySource],
+        through: Option<UnixNanos>,
+        bare: bool,
+        continuous: bool,
+    ) {
+        // A continuous contract's builder is keyed by the parent, not the individual leg.
+        if continuous {
+            for &bar in &self.bar_types {
+                if let Some(source) = self.bar_source(bar) {
+                    self.source_bounds.restrict(source, through, bare);
+                }
+            }
+        } else {
+            for &source in sources {
+                self.source_bounds.restrict(source, through, bare);
+            }
+        }
+    }
+
+    pub(super) fn clear_source_bounds(&mut self) {
+        self.source_bounds = SourceBounds::default();
+    }
+
+    fn through(
+        &self,
+        bar: BarType,
+        mut at: UnixNanos,
+        require_completion: bool,
+    ) -> Option<UnixNanos> {
+        if self.unfetched.contains(&bar.instrument_id()) {
+            return None;
+        }
+        if let Some(source) = self.bar_source(bar) {
+            if let Some(&end) = self.source_bounds.reported.get(&source) {
+                at = at.min(end?);
+            }
+            if require_completion && let Some(&end) = self.source_bounds.bare.get(&source) {
+                at = at.min(end?);
+            }
+        }
+        Some(self.end_ns.map_or(at, |end| at.min(end)))
+    }
+
+    pub(super) fn covered_for(&self, bar: BarType) -> Option<UnixNanos> {
+        self.through(bar, self.covered?, true)
+    }
+
+    pub(super) fn replay_covered(&self) -> Option<UnixNanos> {
+        self.bar_types
+            .iter()
+            .try_fold(self.covered?, |end, &bar| self.through(bar, end, true))
+    }
+
+    pub(super) fn kept_drain_through(&self, bar: BarType, now: UnixNanos) -> Option<UnixNanos> {
+        // An open request hands an unclamped pending close to the live timer.
+        if self.end_ns.is_none() {
+            let source = self.bar_source(bar)?;
+            self.source_bounds.reported.get(&source)?;
+        }
+        self.through(bar, now, false)
+    }
+
+    pub(super) fn kept_history_end(&self, bar: BarType, present: UnixNanos) -> Option<UnixNanos> {
+        self.through(bar, present, false)
+    }
+
+    pub(super) fn kept_quote_through(&self, bar: BarType, at: UnixNanos) -> Option<UnixNanos> {
+        self.through(bar, at, true)
     }
 
     pub(super) const fn aggregator_request_id(&self, request_id: UUID4) -> Option<UUID4> {
@@ -349,9 +481,11 @@ pub(super) fn request_bar_aggregation_from_params(
         time_zone: time_zone_from_params(Some(params))?,
         time_bars_origin_offset: origin_offset_from_params(Some(params))?,
         requested_ns: UnixNanos::default(),
+        start_ns: None,
         covered: None,
         end_ns: None,
         unfetched: AHashSet::new(),
+        source_bounds: SourceBounds::default(),
         interleave,
     }))
 }
@@ -710,9 +844,11 @@ fn parse_continuous_future(
             time_zone: time_zone_from_params(Some(params))?,
             time_bars_origin_offset: origin_offset_from_params(Some(params))?,
             requested_ns: UnixNanos::default(),
+            start_ns: None,
             covered: None,
             end_ns: None,
             unfetched: AHashSet::new(),
+            source_bounds: SourceBounds::default(),
             interleave: false,
         },
         transitions,

@@ -473,6 +473,85 @@ fn test_synthetic_composite_rejects_external_source(stub_msgbus: Rc<RefCell<Mess
 }
 
 #[rstest]
+fn test_subscription_grace_preserves_grid_and_signals_unpublished_closes(
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    audusd_sim: CurrencyPair,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let id = audusd_sim.id;
+    let clock = clock();
+    let second = NANOSECONDS_IN_SECOND;
+    let frame = 17 * NANOSECONDS_IN_MILLISECOND;
+    let close = 11 * second;
+    clock.borrow_mut().set_time((close - 1).into());
+    let cache = cache();
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
+        .unwrap();
+    let mut engine = DataEngine::new(
+        Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
+        Rc::clone(&cache),
+        Some(DataEngineConfig {
+            time_bars_timer_grace_ms: Some(17),
+            time_bars_skip_first_non_full_bar: true,
+            time_bars_build_with_no_updates: false,
+            time_bars_interval_type: BarIntervalType::LeftOpen,
+            ..DataEngineConfig::default()
+        }),
+    );
+    register_mock_client(
+        Rc::clone(&clock),
+        cache,
+        client_id,
+        venue,
+        None,
+        &Rc::default(),
+        &mut engine,
+    );
+    let bars = BarType::from(format!("{id}-1-SECOND-LAST-INTERNAL").as_str());
+    subscribe_bars(&mut engine, bars, client_id, venue);
+    let (handler, published) = get_typed_message_saving_handler::<Bar>(None);
+    msgbus::subscribe_bars(switchboard::get_bars_topic(bars).into(), handler, None);
+    let skipped = Rc::new(RefCell::new(Vec::new()));
+    let seen = Rc::clone(&skipped);
+    let observer =
+        nautilus_common::msgbus::ShareableMessageHandler::from_typed(move |at: &UnixNanos| {
+            seen.borrow_mut().push(at.as_u64());
+        });
+    msgbus::subscribe_any(
+        switchboard::get_bars_skipped_topic(bars).into(),
+        observer,
+        None,
+    );
+    let trade = |name, size, at| Data::Trade(make_trade(id, "100.00000", size, name, at));
+    engine.process_data(trade("partial", 1, close - 1));
+    advance_clock_and_dispatch(&clock, second + frame + 1);
+    assert_eq!(*skipped.borrow(), [close, close + second]);
+    engine.process_data(trade("refused", 2, close + second - 1));
+    let next = close + 2 * second;
+    advance_clock_and_dispatch(&clock, second - frame + 3 * NANOSECONDS_IN_MILLISECOND);
+    engine.process_data(trade("queued", 3, next - 1));
+    assert!(published.get_messages().is_empty());
+    engine.process_data(trade("following", 4, next + 1));
+    assert_eq!(published.get_messages().len(), 1);
+    advance_clock_and_dispatch(&clock, second + frame);
+    let actual = published.get_messages();
+    assert_eq!(actual.len(), 2);
+    for (bar, at, volume) in [
+        (&actual[0], next, 3_u64),
+        (&actual[1], next + second, 4_u64),
+    ] {
+        assert_eq!(bar.ts_event.as_u64(), at);
+        assert_eq!(bar.ts_init.as_u64(), at);
+        assert_eq!(bar.volume, Quantity::from(volume));
+    }
+    assert_eq!(*skipped.borrow(), [close, close + second]);
+}
+
+#[rstest]
 #[case::left_timer_first(BarIntervalType::LeftOpen, true, [("100.00000", 1), ("105.00000", 1)])]
 #[case::left_tick_first(BarIntervalType::LeftOpen, false, [("104.00000", 2), ("105.00000", 1)])]
 #[case::right_timer_first(BarIntervalType::RightOpen, true, [("100.00000", 1), ("104.00000", 2)])]

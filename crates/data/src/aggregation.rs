@@ -1674,6 +1674,8 @@ pub struct TimeBarAggregator {
     time_bars_origin_offset: Option<SignedDuration>,
     time_zone: TimeZone,
     bar_build_delay: u64,
+    timer_grace: DurationNanos,
+    skipped: Option<Box<dyn Fn(UnixNanos)>>,
     calendar_origin: Option<Date>,
     warmup_origin: Option<Date>,
     timer_name: String,
@@ -1761,6 +1763,8 @@ impl TimeBarAggregator {
             time_bars_origin_offset,
             time_zone,
             bar_build_delay,
+            timer_grace: DurationNanos::default(),
+            skipped: None,
             calendar_origin: None,
             warmup_origin: None,
             timer_name,
@@ -1842,6 +1846,15 @@ impl TimeBarAggregator {
         self.start_timer_from(now, Some(aggregator));
     }
 
+    pub(crate) fn configure_subscription(
+        &mut self,
+        grace: DurationNanos,
+        skipped: impl Fn(UnixNanos) + 'static,
+    ) {
+        self.timer_grace = grace;
+        self.skipped = Some(Box::new(skipped));
+    }
+
     fn start_timer_from(
         &mut self,
         now: UnixNanos,
@@ -1850,7 +1863,7 @@ impl TimeBarAggregator {
         let first_close_ns = self.arm_timer(now, aggregator_rc);
         let armed_at = self.clock.borrow().timestamp_ns();
 
-        if armed_at > first_close_ns {
+        if armed_at > first_close_ns.saturating_add(self.timer_grace) {
             self.next_close_ns = first_close_ns;
             self.arm_timer(armed_at, None);
         }
@@ -1871,7 +1884,10 @@ impl TimeBarAggregator {
 
         // Read before the new callback resets the timer flag, a stopped timer tracks no close
         let prior_pending = self.next_close();
-        let callback = self.create_timer_callback(aggregator_rc);
+        // Only wall-clock delivery waits for the feed. Source bars, tick-driven closes and
+        // historical replay all compare timestamps on the original grid.
+        let grace = self.timer_grace;
+        let callback = self.create_timer_callback(aggregator_rc, grace);
 
         let now = now.to_datetime_utc();
         let today = self.time_zone.to_datetime(now).date();
@@ -1916,8 +1932,8 @@ impl TimeBarAggregator {
                         origin_offset: self.time_bars_origin_offset,
                         time_zone: self.time_zone.clone(),
                         calendar_origin: self.calendar_origin,
-                        delay,
-                        start_time_ns,
+                        delay: delay + SignedDuration::from_millis(grace.as_millis() as i64),
+                        start_time_ns: start_time_ns.saturating_add(grace),
                     }),
                     None,
                     Some(callback),
@@ -1937,7 +1953,7 @@ impl TimeBarAggregator {
                 .set_timer_ns(
                     &self.timer_name,
                     self.interval_ns,
-                    Some(start_time_ns),
+                    Some(start_time_ns.saturating_add(grace)),
                     None,
                     Some(callback),
                     Some(true),
@@ -1961,13 +1977,18 @@ impl TimeBarAggregator {
             self.clock
                 .borrow()
                 .next_time_ns(&self.timer_name)
-                .unwrap_or(first_close_ns)
+                .map_or(first_close_ns, |deadline| deadline.saturating_sub(grace))
         };
 
         // Every interval that ended before `now` is closed, whether or not it held an update: a
         // late tick of one is refused, as after a close by the timer
-        if ended {
-            self.last_close_ns = self.last_close_ns.max(Some(self.stored_open_ns));
+        if ended
+            && self
+                .last_close_ns
+                .is_none_or(|last| self.stored_open_ns > last)
+        {
+            self.last_close_ns = Some(self.stored_open_ns);
+            self.notify_skipped(self.stored_open_ns);
         }
 
         self.open_session(first_close_ns.to_datetime_utc() - delay);
@@ -1988,6 +2009,7 @@ impl TimeBarAggregator {
     fn create_timer_callback(
         &mut self,
         aggregator_rc: Option<Rc<RefCell<Box<dyn BarAggregator>>>>,
+        grace: DurationNanos,
     ) -> TimeEventCallback {
         let aggregator_weak = if let Some(rc) = aggregator_rc {
             let weak = Rc::downgrade(&rc);
@@ -2009,6 +2031,8 @@ impl TimeBarAggregator {
             }
 
             if let Some(agg) = aggregator_weak.upgrade() {
+                let mut event = event;
+                event.ts_event = event.ts_event.saturating_sub(grace);
                 Self::dispatch_timer(&agg, &event);
             }
         }))
@@ -2181,11 +2205,18 @@ impl TimeBarAggregator {
     fn build_and_send(&mut self, ts_event: UnixNanos, ts_init: UnixNanos) {
         if self.skip_first_non_full_bar && ts_init <= self.first_close_ns {
             self.discard_interval();
+            self.notify_skipped(ts_init);
         } else {
             // Clear for the transition from historical to live data; subsequent
             // bars always emit regardless of timestamp.
             self.skip_first_non_full_bar = false;
             self.core.build_and_send(ts_event, ts_init);
+        }
+    }
+
+    fn notify_skipped(&self, close: UnixNanos) {
+        if let Some(skipped) = &self.skipped {
+            skipped(close);
         }
     }
 
@@ -2231,6 +2262,7 @@ impl TimeBarAggregator {
             }
 
             self.discard_interval();
+            self.notify_skipped(close);
         } else if self.core.builder.initialized
             && (self.build_with_no_updates || self.core.builder.count > 0)
         {
@@ -2238,6 +2270,8 @@ impl TimeBarAggregator {
             // bars are disabled, but still open the next interval
             let ts_event = self.bar_timestamp(close);
             self.build_and_send(ts_event, close);
+        } else {
+            self.notify_skipped(close);
         }
 
         // Close time becomes the next open time
@@ -2332,7 +2366,7 @@ impl TimeBarAggregator {
         };
 
         !self.is_left_open
-            && self.pending_close() == close
+            && self.pending_close().saturating_add(self.timer_grace) == close
             && self
                 .timer_callback
                 .as_ref()
@@ -2615,6 +2649,12 @@ impl BarAggregator for TimeBarAggregator {
     }
 
     fn set_historical_mode(&mut self, historical_mode: bool, handler: Box<dyn FnMut(Bar)>) {
+        // A deferred live subscription can share this builder with replay. Only takeover
+        // (after the last response) may notify its live readers of unpublished intervals.
+        if historical_mode {
+            self.skipped = None;
+            self.timer_grace = DurationNanos::default();
+        }
         self.historical_mode = historical_mode;
         self.core.handler = handler;
     }
