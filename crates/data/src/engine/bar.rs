@@ -913,7 +913,7 @@ impl DataEngine {
     }
 
     pub(super) fn feed_request_bar_aggregators(
-        &mut self,
+        &self,
         state: &RequestBarAggregation,
         request_id: UUID4,
         resp: &DataResponse,

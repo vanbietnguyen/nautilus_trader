@@ -354,7 +354,7 @@ impl DataEngine {
     }
 
     fn process_continuous_future_aggregation_response(
-        &mut self,
+        &self,
         parent_id: UUID4,
         resp: &DataResponse,
     ) {

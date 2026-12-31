@@ -2026,7 +2026,11 @@ impl TimeBarAggregator {
                 || (pending < first_close && !self.historical_mode && self.history_end_ns.is_some())
         });
 
-        if self.skip_first_non_full_bar && !is_tracked {
+        // A stopped timer can still receive source bars. If they advanced the grid,
+        // restarting on that same interval must not skip a second partial bar.
+        let continued =
+            self.last_close_ns == Some(self.stored_open_ns) && self.next_close_ns == first_close;
+        if self.skip_first_non_full_bar && !is_tracked && !continued {
             self.first_close_ns = close_at_start.unwrap_or(first_close);
         }
     }
@@ -2570,7 +2574,7 @@ impl BarAggregator for TimeBarAggregator {
         // Completed source bars belong to the interval ending at their init timestamp
         let accepted = if self.historical_mode {
             self.advance_historical_time(ts_init, true)
-        } else if self.timer_source.is_some() {
+        } else if self.timer_source.is_some() || !self.timer_active.get() {
             self.advance_live_time(ts_init, true)
         } else {
             // An external source bar can arrive after a skipped calendar deadline, and one stamped
