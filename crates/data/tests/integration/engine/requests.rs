@@ -418,15 +418,21 @@ fn test_request_scoped_bar_aggregation_does_not_publish_to_live_topic(
 }
 
 #[rstest]
+#[case::at_close((1, 1), false, None)]
+#[case::quiet_close((2, 2), false, None)]
+#[case::bare_payload((2, 1), true, None)]
+#[case::limited_window((2, 1), false, Some(2))]
 fn test_request_scoped_time_bar_aggregation_handles_trade_response(
+    #[case] (dispatched, last_close): (u64, u64),
+    #[case] bare: bool,
+    #[case] limit: Option<usize>,
     audusd_sim: CurrencyPair,
     stub_msgbus: Rc<RefCell<MessageBus>>,
     client_id: ClientId,
     venue: Venue,
 ) {
     let _ = stub_msgbus;
-    // The engine clock reads the time the answer carries, so its end covers the last trade
-    let clock = data_engine_clock_at(1_000_000_000);
+    let clock = data_engine_clock_at(dispatched * SEC);
     let cache: Rc<RefCell<Cache>> = Rc::new(RefCell::new(Cache::default()));
 
     let instrument_id = audusd_sim.id;
@@ -464,7 +470,7 @@ fn test_request_scoped_time_bar_aggregation_handles_trade_response(
         instrument_id,
         None,
         None,
-        None,
+        limit.and_then(std::num::NonZeroUsize::new),
         Some(client_id),
         request_id,
         UnixNanos::default(),
@@ -484,29 +490,29 @@ fn test_request_scoped_time_bar_aggregation_handles_trade_response(
         )
     };
 
-    // A completed envelope certifies that the answer holds every record of its window
-    data_engine.response_envelope(DataResponseEnvelope::new(
-        DataResponse::Trades(TradesResponse::new(
-            request_id,
-            client_id,
-            instrument_id,
-            vec![
-                make_trade(0, "historical-1"),
-                make_trade(1_000_000_000, "historical-2"),
-            ],
-            None,
-            None,
-            UnixNanos::from(1_000_000_000),
-            Some(params),
-        )),
-        true,
+    let answer = DataResponse::Trades(TradesResponse::new(
+        request_id,
+        client_id,
+        instrument_id,
+        vec![
+            make_trade(0, "historical-1"),
+            make_trade(1_000_000_000, "historical-2"),
+        ],
         None,
+        None,
+        UnixNanos::from(dispatched * SEC),
+        Some(params),
     ));
+    if bare {
+        data_engine.response(answer);
+    } else {
+        data_engine.response_envelope(DataResponseEnvelope::new(answer, true, None));
+    }
 
-    // The close at the last trade's stamp stays armed until the end, the dispatch time (1 s)
+    // Only a complete window certifies the quiet second after the last trade.
     assert_eq!(
         cache.borrow().bar(&bar_type).map(|bar| bar.ts_event),
-        Some(UnixNanos::from(1_000_000_000))
+        Some(UnixNanos::from(last_close * SEC))
     );
     assert!(saver.get_messages().is_empty());
 }

@@ -34,7 +34,7 @@ use super::{
 
 pub(super) const TIME_RANGE_GENERATOR: &str = "time_range_generator";
 const TIME_RANGE_DURATIONS_SECONDS: &str = "durations_seconds";
-const TIME_RANGE_POINT_DATA: &str = "point_data";
+pub(super) const TIME_RANGE_POINT_DATA: &str = "point_data";
 
 #[derive(Clone, Debug)]
 pub(super) struct TimeRangePipelineState {

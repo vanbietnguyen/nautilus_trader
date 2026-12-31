@@ -54,13 +54,13 @@ use super::{
     process_engine_bar, process_engine_bar_closed_before_update,
     request_bar_aggregation_from_params, request_params,
     requests::{
-        FILTER_EXPR, INTERLEAVE, INTERLEAVE_REFUSED, origin_offset_from_params,
+        FILTER_EXPR, INTERLEAVE, INTERLEAVE_REFUSED, origin_offset_from_params, request_limit,
         time_zone_from_params, validate_bar_type_cycles, validate_reference_bar_sources,
     },
     responses::{parent_request_window, quotes_part},
     switchboard,
     synthetic::synthetic_size,
-    time_range::time_range_request_dates,
+    time_range::{TIME_RANGE_POINT_DATA, time_range_request_dates},
 };
 use crate::aggregation::TIME_BAR_TIMER_PREFIX;
 
@@ -87,8 +87,6 @@ pub(super) struct RequestReplay {
     /// Whether its builders' timers are armed: at the request's `start`, or without one at its
     /// first record.
     armed: bool,
-    /// A partial answer cannot certify any closes after its last record.
-    covered: Option<UnixNanos>,
 }
 
 /// The completed answer of an interleaving trades request, delivered by
@@ -372,7 +370,6 @@ impl DataEngine {
                     .filter(|key| !self.bar_aggregators.contains_key(key))
                     .collect(),
                 armed: false,
-                covered: None,
             };
             self.request_replays.insert(request_id, replay);
         }
@@ -401,6 +398,23 @@ impl DataEngine {
             .map(datetime_to_unix_nanos)
             .transpose()?;
 
+        let params = request_params(req);
+        if !state.update_subscriptions
+            && request_limit(req).is_none()
+            && params
+                .and_then(|p| p.get_str(FILTER_EXPR))
+                .is_none_or(str::is_empty)
+            && !(has_time_range_pipeline_params(params)
+                && params.and_then(|p| p.get_bool(TIME_RANGE_POINT_DATA)) == Some(true))
+        {
+            state.covered = Some(
+                state
+                    .end_ns
+                    .unwrap_or(state.requested_ns)
+                    .min(state.requested_ns),
+            );
+        }
+
         let source = match req {
             RequestCommand::Bars(command) => Some(command.single_bar_type()?),
             _ => None,
@@ -428,7 +442,7 @@ impl DataEngine {
         if result.is_err() {
             self.interleaved_requests.remove(&request_id);
         } else {
-            self.open_request_replay(req, state.requested_ns);
+            self.open_request_replay(req);
         }
 
         result
@@ -441,27 +455,22 @@ impl DataEngine {
             .any(|replay| replay.builders.contains(key))
     }
 
-    fn open_request_replay(&mut self, req: &RequestCommand, dispatched: UnixNanos) {
+    fn open_request_replay(&mut self, req: &RequestCommand) {
         let request_id = *req.request_id();
-        let Some(replay) = self.request_replays.get_mut(&request_id) else {
-            return;
-        };
-        let (start, end) = parent_request_window(Some(req));
-        if matches!(req, RequestCommand::Trades(cmd) if cmd.limit.is_none())
-            && request_params(req)
-                .and_then(|p| p.get_str(FILTER_EXPR))
-                .is_none_or(str::is_empty)
+        if self.request_replays.contains_key(&request_id)
+            && let Some(start) = parent_request_window(Some(req)).0
         {
-            replay.covered = Some(end.map_or(dispatched, |end| end.min(dispatched)));
-        }
-        if let Some(start) = start {
             self.arm_replay(request_id, start);
         }
     }
 
     pub(super) fn mark_bare_response(&mut self, request_id: UUID4) {
-        if let Some(replay) = self.request_replays.get_mut(&request_id) {
-            replay.covered = None;
+        let owner = self
+            .time_range_pipeline_parent_request_id
+            .get(&request_id)
+            .unwrap_or(&request_id);
+        if let Some(state) = self.request_bar_aggregations.get_mut(owner) {
+            state.covered = None;
         }
     }
 
@@ -550,9 +559,10 @@ impl DataEngine {
 
     fn end_replay_coverage(&self, request_id: UUID4) {
         if let Some(covered) = self
-            .request_replays
+            .request_bar_aggregations
             .get(&request_id)
-            .and_then(|r| r.covered)
+            .filter(|state| state.unfetched.is_empty())
+            .and_then(|state| state.covered)
         {
             self.drive_replay(request_id, covered);
         }
@@ -801,7 +811,8 @@ impl DataEngine {
     /// request still held here goes with them, its bars undelivered: only
     /// [`Self::finish_interleaved`], which takes the entry first, delivers them.
     ///
-    /// A request's own builders stop with it. Builders kept by request (`update_subscriptions`)
+    /// A successful private request closes through its covered end, at most its dispatch time.
+    /// Builders kept by request (`update_subscriptions`)
     /// finish their historical data, sources first, so the bars of a source's held live data
     /// reach its dependents still in historical mode (see
     /// [`Self::finish_historical_bar_aggregator`]); after a success each first fires the closes
@@ -822,7 +833,13 @@ impl DataEngine {
             for bar_type in sources_before_dependents(&state.bar_types) {
                 // A close at the last record is deferred until all same-stamp updates arrive.
                 let key = bar_aggregator_key(bar_type, Some(*request_id));
-                self.finish_historical_bar_aggregator(&key, false, None);
+                // Interleaved requests already drove their common replay clock before delivery.
+                let through = state.covered.filter(|_| {
+                    succeeded
+                        && !state.interleave
+                        && !state.unfetched.contains(&bar_type.instrument_id())
+                });
+                self.finish_historical_bar_aggregator(&key, false, through);
                 if let Err(e) = self.stop_bar_aggregator(bar_type, Some(*request_id)) {
                     log::error!("Error stopping request bar aggregator for {bar_type}: {e}");
                 }
@@ -914,6 +931,7 @@ impl DataEngine {
             && let Some(state) = self.request_bar_aggregations.get_mut(&resp.correlation_id)
         {
             state.end_ns = Some(state.end_ns.map_or(real_end, |end| end.min(real_end)));
+            state.covered = state.covered.map(|end| end.min(real_end));
         }
     }
 

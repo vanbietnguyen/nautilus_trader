@@ -2151,7 +2151,7 @@ impl DataEngine {
     ///
     /// Payload-only replies do not certify coverage for catalog write-back. Use
     /// [`Self::response_envelope`] to report explicit source completion.
-    /// A bare response cannot establish the last close of an interleaved replay.
+    /// A bare response cannot certify a quiet close beyond its last record.
     pub fn response(&mut self, resp: DataResponse) {
         self.mark_bare_response(*resp.correlation_id());
         self.payload_response(resp);

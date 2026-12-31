@@ -64,6 +64,8 @@ pub(super) struct RequestBarAggregation {
     pub(super) requested_ns: UnixNanos,
     /// The latest time the request history can reach, or `None` for the present.
     pub(super) end_ns: Option<UnixNanos>,
+    /// A private clock can run past the last record only for a complete window.
+    pub(super) covered: Option<UnixNanos>,
     /// Instruments with data missing at the end of the last window, which no client can fetch.
     pub(super) unfetched: AHashSet<InstrumentId>,
     /// Answer a trades request as trades and aggregated bars parts in live order (admitted by
@@ -268,6 +270,19 @@ pub(super) fn request_dates(req: &RequestCommand) -> (Option<Timestamp>, Option<
     }
 }
 
+pub(super) fn request_limit(request: &RequestCommand) -> Option<std::num::NonZeroUsize> {
+    match request {
+        RequestCommand::Quotes(r) => r.limit,
+        RequestCommand::Trades(r) => r.limit,
+        RequestCommand::Bars(r) => r.limit,
+        RequestCommand::FundingRates(r) => r.limit,
+        RequestCommand::BookDeltas(r) => r.limit,
+        RequestCommand::BookDepth(r) => r.limit,
+        RequestCommand::Data(r) => r.limit,
+        _ => None,
+    }
+}
+
 pub(super) fn request_params(req: &RequestCommand) -> Option<&Params> {
     match req {
         RequestCommand::Data(cmd) => cmd.params.as_ref(),
@@ -329,6 +344,7 @@ pub(super) fn request_bar_aggregation_from_params(
         time_zone: time_zone_from_params(Some(params))?,
         time_bars_origin_offset: origin_offset_from_params(Some(params))?,
         requested_ns: UnixNanos::default(),
+        covered: None,
         end_ns: None,
         unfetched: AHashSet::new(),
         interleave,
@@ -689,6 +705,7 @@ fn parse_continuous_future(
             time_zone: time_zone_from_params(Some(params))?,
             time_bars_origin_offset: origin_offset_from_params(Some(params))?,
             requested_ns: UnixNanos::default(),
+            covered: None,
             end_ns: None,
             unfetched: AHashSet::new(),
             interleave: false,

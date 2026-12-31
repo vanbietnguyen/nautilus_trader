@@ -57,8 +57,8 @@ use super::{
     DataEngine,
     live_tail::HOLD_LIVE_TO_COMPLETION,
     requests::{
-        FILTER_EXPR, QUOTES_REFUSED, has_continuous_future_params, request_dates, request_params,
-        sets_quotes, uncovered_window_reason,
+        FILTER_EXPR, QUOTES_REFUSED, has_continuous_future_params, request_dates, request_limit,
+        request_params, sets_quotes, uncovered_window_reason,
     },
     responses::{
         PlacedSource, WindowSource, append_failure, datetime_to_unix_nanos_or_zero,
@@ -2347,19 +2347,6 @@ fn order_book_depths_from_query_result(
     match data {
         DataBatch::BookDepth(data) => Ok(data),
         _ => anyhow::bail!("expected a BookDepth batch, found another data batch variant"),
-    }
-}
-
-fn request_limit(request: &RequestCommand) -> Option<std::num::NonZeroUsize> {
-    match request {
-        RequestCommand::Quotes(r) => r.limit,
-        RequestCommand::Trades(r) => r.limit,
-        RequestCommand::Bars(r) => r.limit,
-        RequestCommand::FundingRates(r) => r.limit,
-        RequestCommand::BookDeltas(r) => r.limit,
-        RequestCommand::BookDepth(r) => r.limit,
-        RequestCommand::Data(r) => r.limit,
-        _ => None,
     }
 }
 
