@@ -5153,9 +5153,9 @@ mod quotes_sessions {
         while actor::drain_callbacks(1).unwrap() {}
         let tapped = tapped.borrow();
         assert_eq!(tapped.sent.len(), 2 * rows as usize + 1);
-        for (row, pair) in tapped.sent.chunks_exact(2).enumerate() {
+        for (row, pair) in tapped.sent.as_chunks::<2>().0.iter().enumerate() {
             let stamp = T0 + 2 * row as u64;
-            assert_eq!(pair, [quotes_of(&[stamp]), trades_of(&[stamp + 1])]);
+            assert_eq!(*pair, [quotes_of(&[stamp]), trades_of(&[stamp + 1])]);
         }
         assert_eq!(tapped.sent.last(), Some(&Sent::End(None)));
         assert_eq!(fixture.counts.dropped(), 2);

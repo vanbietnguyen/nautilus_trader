@@ -13130,32 +13130,31 @@ fn still_open(open: bool) -> Vec<Quantity> {
 /// its bar once. A later subscription cannot certify the gap, so it must neither publish
 /// that interval nor carry its volume into the next minute or session.
 #[rstest]
-#[case::inside_the_minute("1-MINUTE", 3_660_000_000_000, -200, 60_000, &[1_000, 2_000])]
-#[case::after_the_minute("1-MINUTE", 3_660_000_000_000, 1_000, 60_000, &[2_000])]
-#[case::inside_the_day("1-DAY", 169_199_999_999_999, -200, 60_000, &[1_000])]
-#[case::after_the_day("1-DAY", 169_199_999_999_999, 1_000, 60_000, &[])]
-#[case::inside_new_york("1-SESSION_NEW_YORK", 161_999_999_999_999, -200, 60_000, &[1_000])]
-#[case::after_new_york("1-SESSION_NEW_YORK", 161_999_999_999_999, 1_000, 60_000, &[])]
-#[case::inside_london("1-SESSION_LONDON", 142_199_999_999_999, -200, 60_000, &[1_000])]
-#[case::after_london("1-SESSION_LONDON", 142_199_999_999_999, 1_000, 60_000, &[])]
-#[case::inside_asia("1-SESSION_ASIA", 107_999_999_999_999, -200, 60_000, &[1_000])]
-#[case::after_asia("1-SESSION_ASIA", 107_999_999_999_999, 1_000, 60_000, &[])]
+#[case::inside_the_minute(("1-MINUTE", 3_660_000_000_000), -200, &[1_000, 2_000])]
+#[case::after_the_minute(("1-MINUTE", 3_660_000_000_000), 1_000, &[2_000])]
+#[case::inside_the_day(("1-DAY", 169_199_999_999_999), -200, &[1_000])]
+#[case::after_the_day(("1-DAY", 169_199_999_999_999), 1_000, &[])]
+#[case::inside_new_york(("1-SESSION_NEW_YORK", 161_999_999_999_999), -200, &[1_000])]
+#[case::after_new_york(("1-SESSION_NEW_YORK", 161_999_999_999_999), 1_000, &[])]
+#[case::inside_london(("1-SESSION_LONDON", 142_199_999_999_999), -200, &[1_000])]
+#[case::after_london(("1-SESSION_LONDON", 142_199_999_999_999), 1_000, &[])]
+#[case::inside_asia(("1-SESSION_ASIA", 107_999_999_999_999), -200, &[1_000])]
+#[case::after_asia(("1-SESSION_ASIA", 107_999_999_999_999), 1_000, &[])]
 fn test_time_bar_takeover_publishes_only_a_covered_close(
     audusd_sim: CurrencyPair,
     stub_msgbus: Rc<RefCell<MessageBus>>,
     client_id: ClientId,
     venue: Venue,
-    #[case] spec: &str,
-    #[case] close: u64,
+    #[case] interval: (&str, u64),
     #[case] taken_over: i64,
-    #[case] until: i64,
     #[case] volumes: &[u64],
 ) {
     let _ = stub_msgbus;
+    let (_, close) = interval;
     let (bars, open) = bars_taken_over(
         (audusd_sim, client_id, venue),
-        (spec, close),
-        (taken_over, until),
+        interval,
+        (taken_over, 60_000),
         0,
     );
     let first = u64::from(taken_over > 0);

@@ -236,19 +236,12 @@ impl Rig {
 
     /// Sends a kept, interleaved trades request over `[OPEN + 240 s, SENT]` with `extra` params,
     /// and returns its ID and the saver of the envelopes it is answered with.
-    fn request(
-        &mut self,
-        extra: &Value,
-    ) -> (UUID4, TypedMessageSavingHandler<DataResponseEnvelope>) {
+    fn request(&self, extra: &Value) -> (UUID4, TypedMessageSavingHandler<DataResponseEnvelope>) {
         let (handler, saver) = get_typed_message_saving_handler::<DataResponseEnvelope>(None);
         (self.request_with(extra, handler), saver)
     }
 
-    fn request_with(
-        &mut self,
-        extra: &Value,
-        handler: TypedHandler<DataResponseEnvelope>,
-    ) -> UUID4 {
+    fn request_with(&self, extra: &Value, handler: TypedHandler<DataResponseEnvelope>) -> UUID4 {
         let mut params = json!({
             "bar_types": [self.minute.to_string()],
             "interleave": true,
@@ -277,7 +270,7 @@ impl Rig {
     }
 
     /// Subscribes the request's minute bars, as a member does after its last request.
-    fn subscribe_minute_bars(&mut self) {
+    fn subscribe_minute_bars(&self) {
         self.engine
             .borrow_mut()
             .execute(DataCommand::Subscribe(SubscribeCommand::Bars(
@@ -293,12 +286,12 @@ impl Rig {
             )));
     }
 
-    fn live_trade(&mut self, trade_id: &str, second: u64) {
+    fn live_trade(&self, trade_id: &str, second: u64) {
         let trade = make_trade(self.instrument_id, "100.00", 10, trade_id, at(second));
         self.engine.borrow_mut().process_data(Data::Trade(trade));
     }
 
-    fn live_quote(&mut self, second: u64) {
+    fn live_quote(&self, second: u64) {
         let quote = make_quote(self.instrument_id, "99.99", "100.01", at(second));
         self.engine.borrow_mut().process_data(Data::Quote(quote));
     }
@@ -307,7 +300,7 @@ impl Rig {
     /// last trade's exchange time and, when clamped, the available end `E` in UNIX nanoseconds
     /// (its `end` then `E` minus 1 ns), at `now` seconds after `OPEN`.
     fn answer(
-        &mut self,
+        &self,
         request_id: UUID4,
         history: &[(&str, u64)],
         last_trade_second: Option<u64>,
@@ -443,7 +436,7 @@ fn test_overlapping_answer_delivers_the_cut_live_tail_then_goes_live(
     client_id: ClientId,
 ) {
     let _ = stub_msgbus;
-    let mut rig = Rig::new(true, client_id);
+    let rig = Rig::new(true, client_id);
     let (request_id, saver) = rig.request(&json!({ "hold_live": true }));
     rig.subscribe_minute_bars();
 
@@ -540,7 +533,7 @@ fn test_queued_tail_precedes_the_first_live_trade(
     client_id: ClientId,
 ) {
     let _ = stub_msgbus;
-    let mut rig = Rig::new(true, client_id);
+    let rig = Rig::new(true, client_id);
     let seen = Rc::new(RefCell::new(Vec::new()));
     let mut observer = TailObserver {
         core: DataActorCore::new(DataActorConfig::default()),
@@ -549,7 +542,7 @@ fn test_queued_tail_precedes_the_first_live_trade(
     observer
         .register(
             TraderId::test_default(),
-            rig.clock.clone(),
+            Rc::clone(&rig.clock) as Rc<RefCell<dyn Clock>>,
             Rc::clone(&rig.cache),
         )
         .unwrap();
@@ -565,7 +558,7 @@ fn test_queued_tail_precedes_the_first_live_trade(
     msgbus::subscribe_trades(
         switchboard::get_trades_topic(rig.instrument_id).into(),
         TypedHandler::from(move |trade: &TradeTick| {
-            assert!(deliver(id, trade, TailObserver::live))
+            assert!(deliver(id, trade, TailObserver::live));
         }),
         None,
     );
@@ -588,9 +581,11 @@ fn test_queued_tail_precedes_the_first_live_trade(
         let mut seen = seen.borrow_mut();
         assert_eq!(seen.len(), 2 * pairs + 4);
         assert!(
-            seen[1..1 + 2 * pairs]
-                .chunks_exact(2)
-                .all(|pair| pair == ["quote", "held"])
+            seen[1..=2 * pairs]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .all(|pair| *pair == ["quote", "held"])
         );
         assert_eq!(&seen[1 + 2 * pairs..], &["tail", "during", "terminal"]);
         seen.clear();
@@ -619,7 +614,7 @@ fn test_answer_short_of_the_first_held_trade_is_refused_and_drops_the_hold(
     client_id: ClientId,
 ) {
     let _ = stub_msgbus;
-    let mut rig = Rig::new(true, client_id);
+    let rig = Rig::new(true, client_id);
     let (request_id, saver) = rig.request(&json!({ "hold_live": true }));
 
     rig.live_quote(294);
@@ -665,7 +660,7 @@ fn test_answer_with_no_trade_held_is_admitted_only_through_the_venues_close(
     client_id: ClientId,
 ) {
     let _ = stub_msgbus;
-    let mut rig = Rig::new(true, client_id);
+    let rig = Rig::new(true, client_id);
     let mut extra = json!({ "hold_live": true });
     if let Some(second) = close_second {
         extra["hold_live_close"] = json!(at(second));
@@ -717,7 +712,7 @@ fn test_open_session_answer_whose_legs_report_no_reach_is_held_to_the_overlap(
 ) {
     let _ = stub_msgbus;
     capture_engine_logs();
-    let mut rig = Rig::new(true, client_id);
+    let rig = Rig::new(true, client_id);
     let (request_id, saver) = rig.request(&json!({ "hold_live": true }));
 
     rig.live_quote(290);
@@ -762,7 +757,7 @@ fn test_open_session_answer_whose_legs_report_no_reach_is_held_to_the_overlap(
 #[rstest]
 fn test_failed_request_drops_its_hold(stub_msgbus: Rc<RefCell<MessageBus>>, client_id: ClientId) {
     let _ = stub_msgbus;
-    let mut rig = Rig::new(true, client_id);
+    let rig = Rig::new(true, client_id);
     let (request_id, saver) = rig.request(&json!({ "hold_live": true }));
 
     rig.live_trade("t0", 301);
@@ -797,7 +792,7 @@ fn test_hold_live_request_refused_before_dispatch(
     client_id: ClientId,
 ) {
     let _ = stub_msgbus;
-    let mut rig = Rig::new(shape != "virtual", client_id);
+    let rig = Rig::new(shape != "virtual", client_id);
     let mut extra = json!({ "hold_live": true });
     match shape {
         "second" => {
@@ -816,7 +811,7 @@ fn test_hold_live_request_refused_before_dispatch(
                         None,
                         None,
                     ),
-                )))
+                )));
         }
         "not_interleaved" => extra["interleave"] = json!(false),
         "not_a_boolean" => extra["hold_live"] = json!("yes"),
@@ -1281,7 +1276,7 @@ fn test_quiet_minute_at_a_held_handoff(
     client_id: ClientId,
 ) {
     let _ = stub_msgbus;
-    let mut rig = Rig::new(true, client_id);
+    let rig = Rig::new(true, client_id);
     rig.advance_to(330);
     let (request_id, saver) = rig.request(&json!({ "hold_live": true }));
     rig.subscribe_minute_bars();
