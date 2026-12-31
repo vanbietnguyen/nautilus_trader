@@ -1835,10 +1835,11 @@ impl TimeBarAggregator {
     /// An engine restart resumes its open interval, without publishing a close for a
     /// cancelled deadline. Updates received during Stop have already advanced the grid.
     pub(crate) fn resume_timer(&mut self, aggregator: Rc<RefCell<Box<dyn BarAggregator>>>) {
-        if !self.timer_active.get() {
+        let now = self.clock.borrow().timestamp_ns();
+        if !self.timer_active.get() && self.next_close_ns < now {
             self.next_close_ns = UnixNanos::default();
         }
-        self.start_timer_internal(Some(aggregator));
+        self.start_timer_from(now, Some(aggregator));
     }
 
     fn start_timer_from(
@@ -3972,6 +3973,7 @@ mod tests {
     fn test_composite_time_bar_keeps_standard_timer_name_and_grid_on_restart(
         equity_aapl: Equity,
         #[values(false, true)] skip_partial: bool,
+        #[values(false, true)] engine_restart: bool,
     ) {
         let instrument = InstrumentAny::Equity(equity_aapl);
         let bar_type = BarType::new_composite(
@@ -4030,7 +4032,15 @@ mod tests {
             ));
         }
         assert!(clock.borrow().timer_names().is_empty());
-        rc.borrow_mut().start_timer(Some(Rc::clone(&rc)));
+        if engine_restart {
+            rc.borrow_mut()
+                .as_any_mut()
+                .downcast_mut::<TimeBarAggregator>()
+                .unwrap()
+                .resume_timer(Rc::clone(&rc));
+        } else {
+            rc.borrow_mut().start_timer(Some(Rc::clone(&rc)));
+        }
         advance_and_fire(&clock, minute(15));
         let actual: Vec<_> = bars
             .lock()

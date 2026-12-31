@@ -2533,6 +2533,24 @@ const GAP_AFTER_WARMUP_BARS: &[(&str, &str, i64)] = &[
         ("1-MINUTE-LAST-INTERNAL", "0.65030", "0.65030", "4000", 180, 180),
     ],
 })]
+#[case::keeps_interval_advanced_by_trade_while_stopped(WarmupToLive {
+    config: coverage_config(true),
+    bar_types: MINUTE_BARS,
+    route: Route::Client,
+    requested: 5,
+    end: None,
+    warmup: &[("0.65000", "1000", 2)],
+    steps: &[
+        (5, LiveStep::Subscribe(0)),
+        (5, LiveStep::Respond),
+        (10, LiveStep::Stop),
+        (70, LiveStep::Trade("0.65020", "3000")),
+        (80, LiveStep::Start),
+    ],
+    until: 120,
+    cached: &[("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 120, 120)],
+    published: &[("1-MINUTE-LAST-INTERNAL", "0.65020", "0.65020", "3000", 120, 120)],
+})]
 #[case::skips_partial_interval_after_response_before_stop(WarmupToLive {
     config: coverage_config(true),
     bar_types: MINUTE_BARS,
