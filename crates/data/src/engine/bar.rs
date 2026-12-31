@@ -616,6 +616,11 @@ impl DataEngine {
 
         for bar_type in &state.bar_types {
             self.update_request_bar_aggregator(*bar_type, None, |aggregator| {
+                // A retained builder may still have the previous window's cutoff. The
+                // record at ts also covers a right-open close triggered by that record.
+                if let Some(time) = aggregator.as_any_mut().downcast_mut::<TimeBarAggregator>() {
+                    time.extend_history(ts);
+                }
                 aggregator.advance_historical(through);
             });
         }

@@ -10760,22 +10760,32 @@ fn monday(time: &str) -> u64 {
 }
 
 #[rstest]
+#[case::kept(false, LeftOpen, "10:12:00")]
+#[case::subscribed(true, LeftOpen, "10:12:00")]
+#[case::subscribed_at_close(true, RightOpen, "10:10:00")]
 fn test_kept_request_continues_its_replay_with_every_handler_on_the_new_answer(
     audusd_sim: CurrencyPair,
     stub_msgbus: Rc<RefCell<MessageBus>>,
     client_id: ClientId,
     venue: Venue,
+    #[case] subscribe: bool,
+    #[case] interval: BarIntervalType,
+    #[case] last: &str,
 ) {
     let _ = stub_msgbus;
     let id = audusd_sim.id;
     let (five, tick) = (bar_type_of(id, "5-MINUTE"), bar_type_of(id, "3-TICK"));
-    let mut fixture = KeptFixture::new(
-        audusd_sim,
-        client_id,
-        venue,
-        monday("12:00:00"),
-        &[five, tick],
-    );
+    let config = DataEngineConfig {
+        time_bars_interval_type: interval,
+        ..without_flat_bars()
+    };
+    let now = if subscribe {
+        monday("10:15:00") - 1
+    } else {
+        monday("12:00:00")
+    };
+    let mut fixture =
+        KeptFixture::with_config(audusd_sim, client_id, venue, config, now, &[five, tick]);
 
     let first = fixture
         .request(
@@ -10794,14 +10804,17 @@ fn test_kept_request_continues_its_replay_with_every_handler_on_the_new_answer(
             kept_window(monday("10:08:00"), monday("10:15:00")),
         )
         .unwrap();
+    if subscribe {
+        fixture.subscribe(five, None);
+    }
     fixture.answer(
         second,
-        &[(monday("10:09:00"), 4, "b1"), (monday("10:12:00"), 8, "b2")],
+        &[(monday("10:09:00"), 4, "b1"), (monday(last), 8, "b2")],
         None,
     );
 
-    // b1 completes the tick bar a1 and a2 opened; then the 10:10 close, a2's and b1's, fires
-    // before b2 into the second answer, though no trade of it completes the 5-MINUTE bar
+    // A subscription while the second window is in flight must not leave the first
+    // window's cutoff in force for the bar spanning both answers.
     assert_eq!(
         fixture.delivered(),
         vec![
