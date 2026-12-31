@@ -11986,30 +11986,22 @@ mod tests {
         /// The topic the client publishes on when the kernel's finalize stops it.
         const FINALIZE_TOPIC: &str = "data.quotes.FINALIZE";
 
-        /// A node whose way out records its steps, with an inbound key listed when `inbound` is set, and
-        /// one data client that publishes while it disconnects, failing its disconnect when
-        /// `fail_disconnect` is set.
-        fn stop_recording_node(inbound: bool, fail_disconnect: bool) -> (LiveNode, StopSteps) {
-            sending_stop_recording_node(inbound, fail_disconnect, false)
-        }
-
-        /// The node of [`stop_recording_node`], whose client also sends one quote through the node's data
-        /// event sender while it disconnects when `send_on_disconnect` is set.
-        fn sending_stop_recording_node(
-            inbound: bool,
+        /// An inbound stream requires a live receiver until the node stops reading.
+        fn stop_recording_node(
+            inbound: Option<MessageBusExternalReceiver>,
             fail_disconnect: bool,
             send_on_disconnect: bool,
         ) -> (LiveNode, StopSteps) {
             let steps = StopSteps::default();
-            let factory = StopRecordingBackingFactory {
-                steps: steps.clone(),
-                close_gate: Mutex::default(),
-                receiver: Mutex::default(),
-            };
-            let msgbus = inbound.then(|| MessageBusConfig {
+            let msgbus = inbound.as_ref().map(|_| MessageBusConfig {
                 external_streams: Some(vec!["operator".to_string()]),
                 ..Default::default()
             });
+            let factory = StopRecordingBackingFactory {
+                steps: steps.clone(),
+                close_gate: Mutex::default(),
+                receiver: Mutex::new(inbound),
+            };
             let node = recording_node(msgbus, fail_disconnect, send_on_disconnect, false, factory);
             (node, steps)
         }
@@ -12068,7 +12060,8 @@ mod tests {
 
         #[tokio::test(flavor = "current_thread")]
         async fn test_run_stops_read_then_disconnects_then_closes_way_out() {
-            let (mut node, steps) = stop_recording_node(true, false);
+            let (sender, receiver) = tokio::sync::mpsc::channel(1);
+            let (mut node, steps) = stop_recording_node(Some(receiver), false, false);
             let handle = node.handle();
             let stop = tokio::spawn(async move {
                 while !handle.is_running() {
@@ -12081,6 +12074,7 @@ mod tests {
             let seen = steps.lock().clone();
             node.dispose();
 
+            assert!(sender.is_closed());
             assert_eq!(seen, stop_steps());
         }
 
@@ -12126,7 +12120,7 @@ mod tests {
         async fn test_run_writes_record_sent_during_disconnect_before_closing_way_out(
             #[values(false, true)] fail_disconnect: bool,
         ) {
-            let (mut node, steps) = sending_stop_recording_node(false, fail_disconnect, true);
+            let (mut node, steps) = stop_recording_node(None, fail_disconnect, true);
             let handle = node.handle();
             let stop = tokio::spawn(async move {
                 while !handle.is_running() {
@@ -12171,7 +12165,7 @@ mod tests {
         async fn test_failed_start_writes_record_sent_during_disconnect_before_closing_way_out(
             #[values(StartFailure::StopRequested, StartFailure::TraderStart)] failure: StartFailure,
         ) {
-            let (mut node, steps) = sending_stop_recording_node(false, false, true);
+            let (mut node, steps) = stop_recording_node(None, false, true);
             match failure {
                 StartFailure::StopRequested => node.handle().stop(),
                 StartFailure::TraderStart => {
