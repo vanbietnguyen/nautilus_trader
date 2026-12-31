@@ -2189,6 +2189,20 @@ impl DataEngine {
 
     /// Processes an adapter envelope, retaining intermediate request handlers.
     pub fn response_envelope(&mut self, mut envelope: DataResponseEnvelope) {
+        // Trimming a reversed window would erase the offending rows before catalog validation
+        #[cfg(feature = "streaming")]
+        if envelope.completed()
+            && envelope.failure_reason().is_none()
+            && let Some(response) = envelope.response()
+            && let Some(request) = self.inflight_requests.get(envelope.correlation_id())
+            && streaming::unavailable_writeback_rows(request, response)
+        {
+            envelope = envelope.with_failure(
+                "Catalog write-back failed: response contains data outside provider availability"
+                    .to_owned(),
+            );
+        }
+
         if let Some(response) = envelope.response_mut() {
             live_tail::trim_to_reach(response);
         }

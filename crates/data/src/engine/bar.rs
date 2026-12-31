@@ -788,7 +788,7 @@ impl DataEngine {
                     }
                 }
                 None => {
-                    self.setup_bar_aggregator(*bar_type, true, aggregator_request_id, Weak::new())?
+                    self.setup_bar_aggregator(*bar_type, true, aggregator_request_id, Weak::new())?;
                 }
             }
 

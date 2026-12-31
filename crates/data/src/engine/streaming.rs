@@ -334,13 +334,7 @@ impl DataEngine {
         };
 
         let mut bounds = response_write_bounds(request, response);
-        // The provider's cutoff is exclusive. Before the first requested instant there is
-        // no interval to certify, even when an inclusive end saturates at the epoch.
-        if let Some(until) = response
-            .params()
-            .and_then(|p| p.get_u64(PARAMS_AVAILABLE_END))
-            && until <= bounds.0.unwrap_or_default().as_u64()
-        {
+        if outside_availability(response, bounds.0) {
             anyhow::ensure!(
                 batches.iter().all(|(_, batch)| batch.is_empty()),
                 "Catalog write-back failed: response contains data outside provider availability"
@@ -1846,6 +1840,28 @@ impl DataEngine {
 struct RequestCatalogKey {
     data_type: NautilusDataType,
     identifier: Option<String>,
+}
+
+// The exclusive cutoff can precede the first requested instant, even at the epoch
+fn outside_availability(response: &DataResponse, start: Option<UnixNanos>) -> bool {
+    response
+        .params()
+        .and_then(|p| p.get_u64(PARAMS_AVAILABLE_END))
+        .is_some_and(|until| until <= start.unwrap_or_default().as_u64())
+}
+
+pub(super) fn unavailable_writeback_rows(
+    request: &RequestCommand,
+    response: &DataResponse,
+) -> bool {
+    request_params(request).and_then(|p| p.get_bool(PARAM_UPDATE_CATALOG)) == Some(true)
+        && response
+            .params()
+            .and_then(|p| p.get_bool(PARAM_UPDATE_CATALOG))
+            != Some(false)
+        && response.record_count().is_some_and(|count| count > 0)
+        && !matches!(response, DataResponse::Instruments(_))
+        && outside_availability(response, response_write_bounds(request, response).0)
 }
 
 // The stretch a response covers: its request's, ending at the response's own end when its

@@ -5765,6 +5765,7 @@ fn test_request_bar_aggregation_after_batch_unsubscribe(
 
 #[rstest]
 fn test_update_subscriptions_request_aggregator_replays_live_quotes_after_response(
+    #[values(true, false)] completed: bool,
     audusd_sim: CurrencyPair,
     stub_msgbus: Rc<RefCell<MessageBus>>,
     client_id: ClientId,
@@ -5852,7 +5853,7 @@ fn test_update_subscriptions_request_aggregator_replays_live_quotes_after_respon
     let history: Vec<QuoteTick> = (1..=30)
         .map(|i| make_quote(t0 - 300 * SEC + i * 10 * SEC - 1, "0.65000", "0.65010"))
         .collect();
-    data_engine.response(DataResponse::Quotes(QuotesResponse::new(
+    let response = DataResponse::Quotes(QuotesResponse::new(
         request_id,
         client_id,
         instrument_id,
@@ -5861,13 +5862,23 @@ fn test_update_subscriptions_request_aggregator_replays_live_quotes_after_respon
         None,
         UnixNanos::from(t0 + 30 * SEC),
         Some(params),
-    )));
+    ));
+    if completed {
+        data_engine.response_envelope(DataResponseEnvelope::new(response, true, None));
+    } else {
+        data_engine.response(response);
+    }
 
-    // The held quote closes the last historical bar and the stale quote is not applied
+    // The bare reply stops one nanosecond short of the close, before the held live quote
     let cache_ref = cache.borrow();
     let bars = cache_ref.bars(&bar_type).unwrap();
-    assert_eq!(bars.len(), 5);
-    assert_eq!(bars[0].ts_event, UnixNanos::from(t0));
+    if completed {
+        assert_eq!(bars.len(), 5);
+        assert_eq!(bars[0].ts_event, UnixNanos::from(t0));
+    } else {
+        assert_eq!(bars.len(), 4);
+        assert_eq!(bars[0].ts_event, UnixNanos::from(t0 - 60 * SEC));
+    }
     assert_eq!(bars[0].close, Price::from("0.65005"));
     assert_eq!(bars[0].low, Price::from("0.65005"));
 }
@@ -10800,7 +10811,7 @@ fn test_merged_warmup_incomplete_trade_leg_never_fabricates_quiet_close_past_gap
             match reply {
                 TradeReply::Bare => engine.response(response),
                 TradeReply::Clamped => {
-                    engine.response_envelope(DataResponseEnvelope::new(response, true, None))
+                    engine.response_envelope(DataResponseEnvelope::new(response, true, None));
                 }
                 TradeReply::Failed => engine.response_envelope(
                     DataResponseEnvelope::new(response, true, None)
