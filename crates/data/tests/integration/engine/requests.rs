@@ -4253,7 +4253,7 @@ fn assert_warmup_to_live(
                 data_engine.response_envelope(partial);
             }
             LiveStep::RespondEmpty => {
-                data_engine.response_envelope(DataResponseEnvelope::new(respond(&[]), true, None))
+                data_engine.response_envelope(DataResponseEnvelope::new(respond(&[]), true, None));
             }
             LiveStep::Fail => data_engine.request_failed(DataRequestFailed {
                 request_id: response_id(),
