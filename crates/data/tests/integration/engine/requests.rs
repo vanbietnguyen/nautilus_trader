@@ -518,6 +518,130 @@ fn test_request_scoped_time_bar_aggregation_handles_trade_response(
 }
 
 #[rstest]
+#[case::complete(false, false, None, 3)]
+#[case::exhausted(true, false, None, 2)]
+#[case::bare(false, true, None, 1)]
+#[case::clamped(false, false, Some(2 * SEC - 1), 1)]
+#[case::bare_then_empty(true, true, None, 1)]
+fn test_private_time_range_closes_only_through_certified_windows(
+    #[case] exhausted: bool,
+    #[case] bare: bool,
+    #[case] clamp: Option<u64>,
+    #[case] last: u64,
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let fixture = join_fixture(audusd_sim, client_id, venue, 3 * SEC);
+    let id = fixture.instrument_id;
+    let bar = second_bars(id);
+    let mut params = json!({
+        "bar_types": [bar.to_string()],
+        "update_subscriptions": false,
+        "time_range_generator": "",
+    });
+    if exhausted {
+        params["durations_seconds"] = json!([1]);
+    }
+    let mut engine = fixture.engine.borrow_mut();
+    engine
+        .execute_request(trades_request(vec![id], None, client_id, params))
+        .unwrap();
+    let child = || match fixture.recorder.borrow().last().unwrap() {
+        DataCommand::Request(RequestCommand::Trades(req)) => req.request_id,
+        other => panic!("expected a trades window, received {other:?}"),
+    };
+    let first = child();
+    let answer = DataResponse::Trades(TradesResponse::new(
+        first,
+        client_id,
+        id,
+        [0, SEC]
+            .map(|ts| make_boundary_trade(id, "0.65000", "1000", ts))
+            .to_vec(),
+        None,
+        clamp.map(UnixNanos::from),
+        UnixNanos::from(3 * SEC),
+        clamp.map(|end| serde_json::from_value(json!({"available_end": end + 1})).unwrap()),
+    ));
+    if bare {
+        engine.response(answer);
+    } else {
+        engine.response_envelope(DataResponseEnvelope::new(answer, true, None));
+    }
+    if exhausted {
+        assert_ne!(child(), first);
+        engine.response_envelope(DataResponseEnvelope::terminal(child(), None));
+    }
+    assert_eq!(
+        engine.cache().borrow().bar(&bar).unwrap().ts_event,
+        UnixNanos::from(last * SEC)
+    );
+}
+
+#[cfg(feature = "streaming")]
+#[rstest]
+fn test_private_catalog_leg_needs_explicit_completion(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+    #[values(false, true)] nested: bool,
+    #[values(false, true)] bare: bool,
+) {
+    let _ = stub_msgbus;
+    let fixture = join_fixture(audusd_sim, client_id, venue, 2 * SEC);
+    let id = fixture.instrument_id;
+    let bar = second_bars(id);
+    let _catalog = register_quoted_catalog(
+        &fixture,
+        "private-coverage",
+        &[QuotedRun {
+            interval: (0, SEC - 1),
+            quotes: &[],
+            trades: &[(0, "catalog")],
+        }],
+    );
+    let mut params = json!({
+        "bar_types": [bar.to_string()],
+        "update_subscriptions": false,
+    });
+    if nested {
+        params["time_range_generator"] = json!("");
+    }
+    let request = windowed_trades_request(&fixture, (0, 2 * SEC), params);
+    let parent = *request.request_id();
+    let mut engine = fixture.engine.borrow_mut();
+    engine.execute_request(request).unwrap();
+    let legs = client_legs(&fixture);
+    assert_eq!(leg_windows(&legs), vec![("trades", SEC, 2 * SEC)]);
+    let leg = legs[0].3;
+    assert_ne!(leg, parent);
+    let answer = DataResponse::Trades(TradesResponse::new(
+        leg,
+        client_id,
+        id,
+        vec![make_boundary_trade(id, "0.65000", "1000", SEC)],
+        Some(UnixNanos::from(SEC)),
+        Some(UnixNanos::from(2 * SEC)),
+        UnixNanos::from(2 * SEC),
+        None,
+    ));
+    if bare {
+        engine.response(answer);
+    } else {
+        engine.response_envelope(DataResponseEnvelope::new(answer, true, None));
+    }
+    let expected = if bare { SEC } else { 2 * SEC };
+    assert_eq!(
+        engine.cache().borrow().bar(&bar).unwrap().ts_event,
+        UnixNanos::from(expected)
+    );
+}
+
+#[rstest]
 #[case::configured(None, 10_100_000_000)]
 #[case::override_positive(Some(500_000_000_i64), 10_500_000_000)]
 #[case::override_negative(Some(-300_000_000_i64), 10_700_000_000)]

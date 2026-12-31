@@ -1090,6 +1090,17 @@ impl DatabentoHistoricalClient {
         aggregation: BarAggregation,
         timestamp_on_close: bool,
     ) -> anyhow::Result<Vec<Bar>> {
+        self.get_range_bars_with_end(params, aggregation, timestamp_on_close)
+            .await
+            .map(|(bars, _)| bars)
+    }
+
+    pub(crate) async fn get_range_bars_with_end(
+        &self,
+        params: RangeQueryParams,
+        aggregation: BarAggregation,
+        timestamp_on_close: bool,
+    ) -> anyhow::Result<(Vec<Bar>, Option<UnixNanos>)> {
         let (raw_symbols, requested_symbols) = self.prepare_symbols(&params);
         let symbols: Vec<&str> = raw_symbols.iter().map(String::as_str).collect();
         check_consistent_symbology(&symbols)?;
@@ -1115,8 +1126,11 @@ impl DatabentoHistoricalClient {
 
         let price_precision_arg = params.price_precision;
 
-        let Some((mut decoder, _)) = self.get_range_clamped(range_params).await? else {
-            return Ok(Vec::new());
+        let (mut decoder, range_end) = match self.get_range_answer(range_params).await? {
+            RangeAnswer::Data(decoder, end) => (decoder, end),
+            RangeAnswer::Unavailable(end) => {
+                return Ok((Vec::new(), Some(unavailable_from(end, params.start)?)));
+            }
         };
 
         let metadata = decoder.metadata().clone();
@@ -1150,7 +1164,7 @@ impl DatabentoHistoricalClient {
             }
         }
 
-        Ok(result)
+        Ok((result, clamped_end(range_end)?))
     }
 
     /// Fetches imbalance data for the given parameters.

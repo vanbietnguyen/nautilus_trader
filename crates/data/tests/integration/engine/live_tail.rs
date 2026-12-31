@@ -694,6 +694,26 @@ fn test_answer_with_no_trade_held_is_admitted_only_through_the_venues_close(
     }
 }
 
+#[rstest]
+fn test_empty_completion_cannot_certify_past_the_requested_end(
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+) {
+    let _ = stub_msgbus;
+    let rig = Rig::new(true, client_id);
+    let (request_id, saver) = rig.request(&json!({"hold_live": true, "hold_live_close": at(301)}));
+    rig.live_quote(340);
+    rig.engine
+        .borrow_mut()
+        .response_envelope(DataResponseEnvelope::terminal(request_id, None));
+    assert!(
+        failure(&saver)
+            .unwrap()
+            .contains("its answer ends before the venue's close")
+    );
+    rig.assert_nothing_live_seen();
+}
+
 /// In an open session whose answer's legs report no reach (`replay_end`; here its client answers
 /// the request itself), the answer ends at the request's end (300 s) and is held to the overlap
 /// rule however late a held trade was received: a held trade (305 s, received after that end)

@@ -331,9 +331,7 @@ impl DataEngine {
 
         // The durations can run out before the end, which leaves the rest unrequested
         if let Some(aggregation) = self.request_bar_aggregations.get_mut(&parent_id) {
-            aggregation.end_ns = aggregation
-                .end_ns
-                .min(Some(state.generator.last_window_end_ns));
+            aggregation.limit_history(state.generator.last_window_end_ns);
         }
 
         if matches!(state.parent, RequestCommand::Join(_)) && state.last_response.is_none() {
@@ -352,7 +350,7 @@ impl DataEngine {
             log::error!("Cannot emit empty time-range response for parent {parent_id}");
             return;
         };
-        self.response(response);
+        self.payload_response(response);
     }
 }
 

@@ -24,8 +24,8 @@ use nautilus_common::{
     cache::Cache,
     clock::{Clock, VirtualClock},
     messages::data::{
-        BarsResponse, DataResponseEnvelope, PARAMS_AVAILABLE_END, QuoteRouting, QuotesResponse,
-        SubscribeBars, SubscribeCommand, SubscribeIndexPrices, SubscribeMarkPrices, TradesResponse,
+        BarsResponse, DataResponseEnvelope, QuoteRouting, QuotesResponse, SubscribeBars,
+        SubscribeCommand, SubscribeIndexPrices, SubscribeMarkPrices, TradesResponse,
         ensure_valid_quote_bar_params, quote_routing,
     },
     msgbus::{self, MStr, Topic, TypedHandler},
@@ -464,13 +464,36 @@ impl DataEngine {
         }
     }
 
-    pub(super) fn mark_bare_response(&mut self, request_id: UUID4) {
-        let owner = self
-            .time_range_pipeline_parent_request_id
-            .get(&request_id)
-            .unwrap_or(&request_id);
-        if let Some(state) = self.request_bar_aggregations.get_mut(owner) {
-            state.covered = None;
+    // A leg loses its parent link when the pipeline takes its answer. Apply any restriction
+    // before that happens, including when a date window itself fans out into catalog legs.
+    pub(super) fn restrict_bar_history(&mut self, mut id: UUID4, through: Option<UnixNanos>) {
+        let mut visited = ahash::AHashSet::new();
+        loop {
+            if let Some(state) = self.request_bar_aggregations.get_mut(&id) {
+                match through {
+                    Some(end) => state.limit_history(end),
+                    None => state.covered = None,
+                }
+            }
+
+            let parent = self
+                .request_pipeline_parent_request_id
+                .get(&id)
+                .map(|(parent, _)| parent)
+                .or_else(|| self.parent_join_request_id.get(&id))
+                .or_else(|| self.time_range_pipeline_parent_request_id.get(&id))
+                .or_else(|| {
+                    self.continuous_future_child_requests
+                        .get(&id)
+                        .map(|(parent, _)| parent)
+                });
+            let Some(&parent) = parent else {
+                break;
+            };
+            if !visited.insert(id) {
+                break;
+            }
+            id = parent;
         }
     }
 
@@ -917,24 +940,6 @@ impl DataEngine {
         }
     }
 
-    /// Lowers the `end` of the bar aggregation of `resp`'s request, through which the builders
-    /// it keeps are drained (see [`Self::release_request_bar_aggregators`]), to the answer's real
-    /// end: its `end`, when its source's data ended before the request's (it carries
-    /// [`PARAMS_AVAILABLE_END`]). An answer without it leaves the request's `end`.
-    pub(super) fn end_request_bar_aggregation_at_real_end(&mut self, resp: &TradesResponse) {
-        let ended_early = resp
-            .params
-            .as_ref()
-            .is_some_and(|params| params.contains_key(PARAMS_AVAILABLE_END));
-
-        if let (true, Some(real_end)) = (ended_early, resp.end)
-            && let Some(state) = self.request_bar_aggregations.get_mut(&resp.correlation_id)
-        {
-            state.end_ns = Some(state.end_ns.map_or(real_end, |end| end.min(real_end)));
-            state.covered = state.covered.map(|end| end.min(real_end));
-        }
-    }
-
     pub(super) fn feed_request_bar_aggregators(
         &self,
         state: &RequestBarAggregation,
@@ -1283,11 +1288,7 @@ impl DataEngine {
     /// Ends the history of a request by its own time, for the paths which fetch no later data.
     pub(super) fn cap_request_history(&mut self, request_id: &UUID4) {
         if let Some(state) = self.request_bar_aggregations.get_mut(request_id) {
-            state.end_ns = Some(
-                state
-                    .end_ns
-                    .map_or(state.requested_ns, |end| end.min(state.requested_ns)),
-            );
+            state.limit_history(state.requested_ns);
         }
     }
 

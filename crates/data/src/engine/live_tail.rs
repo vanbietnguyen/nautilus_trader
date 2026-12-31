@@ -375,7 +375,8 @@ impl DataEngine {
         }
 
         let answer = closing.as_ref().map(|closing| closing.resp);
-        match hold.admit(answer) {
+        let now = self.clock.borrow().timestamp_ns();
+        match hold.admit(answer, now) {
             Ok(Some(note)) => log::info!("{note}"),
             Ok(None) => {}
             Err(reason) => {
@@ -691,13 +692,19 @@ impl LiveHold {
     ///   overlap", with the time from the first held record's `ts_init` to the answer's real
     ///   end. Any other open session's answer is held to the rules above.
     /// - Otherwise it is refused.
-    fn admit(&self, answer: Option<&TradesResponse>) -> Result<Option<String>, String> {
+    fn admit(
+        &self,
+        answer: Option<&TradesResponse>,
+        now: UnixNanos,
+    ) -> Result<Option<String>, String> {
         let params = answer.and_then(|answer| answer.params.as_ref());
         let clamped = params.is_some_and(|params| params.contains_key(PARAMS_AVAILABLE_END));
         let available_end = params
             .and_then(|params| params.get_u64(PARAMS_AVAILABLE_END))
             .map(UnixNanos::from);
         let real_end = answer.and_then(|answer| answer.end);
+        // A payload-free completion certifies its request window. Open-ended history reaches the present.
+        let through = real_end.or(self.window.1).unwrap_or(now);
         let last_trade = answer.and_then(last_trade_exchange_ts);
         let first_trade = self.held.iter().find_map(Held::trade).map(|t| t.ts_event);
         let trade_received_by_the_end = self
@@ -721,9 +728,7 @@ impl LiveHold {
             (None, Some(close)) if clamped && available_end.is_none_or(|end| end < close) => {
                 "no trade is held and its available end is before the venue's close"
             }
-            (None, Some(close))
-                if real_end.is_some_and(|end| end.as_u64().saturating_add(1) < close.as_u64()) =>
-            {
+            (None, Some(close)) if through.as_u64().saturating_add(1) < close.as_u64() => {
                 "no trade is held and its answer ends before the venue's close"
             }
             (None, Some(_)) => return Ok(None),

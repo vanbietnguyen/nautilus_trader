@@ -1095,6 +1095,7 @@ impl DataClient for DatabentoDataClient {
             let mut data = Vec::new();
             let mut failures = Vec::new();
             let mut replay_end: Option<UnixNanos> = None;
+            let mut available_end = None;
 
             for (dataset, ids) in groups {
                 for &id in &ids {
@@ -1141,6 +1142,10 @@ impl DataClient for DatabentoDataClient {
                                 }
                             }
                         }
+                        available_end = earliest(
+                            available_end,
+                            range.available_end.or(range.unavailable_from),
+                        );
                         data.extend(range.quotes);
                     }
                     Err(e) => failures.push(format!("Dataset {dataset}: {e}")),
@@ -1148,6 +1153,7 @@ impl DataClient for DatabentoDataClient {
             }
 
             data.sort_by_key(|row| (row.ts_init, row.instrument_id));
+            let (end, params) = real_end(end, request.params, available_end, None);
             let response = DataResponse::Quotes(QuotesResponse::new(
                 request.request_id,
                 client_id,
@@ -1156,7 +1162,7 @@ impl DataClient for DatabentoDataClient {
                 start,
                 end,
                 get_atomic_clock_realtime().get_time_ns(),
-                with_nanos_params(request.params, &[(PARAMS_REPLAY_END, replay_end)]),
+                with_nanos_params(params, &[(PARAMS_REPLAY_END, replay_end)]),
             ));
             send_request_result(&data_sender, request.request_id, Some(response), &failures);
         });
@@ -1243,10 +1249,10 @@ impl DataClient for DatabentoDataClient {
                         }
                         data.extend(range.trades);
                         // The answer ends with the dataset whose data ends first
-                        if let Some(group_end) = range.available_end {
-                            available_end =
-                                Some(available_end.map_or(group_end, |e| e.min(group_end)));
-                        }
+                        available_end = earliest(
+                            available_end,
+                            range.available_end.or(range.unavailable_from),
+                        );
                         last_trade_exchange_ts =
                             last_trade_exchange_ts.max(range.last_trade_exchange_ts);
                     }
@@ -1340,10 +1346,13 @@ impl DataClient for DatabentoDataClient {
             };
 
             match historical_client
-                .get_range_bars(params, aggregation, timestamp_on_close)
+                .get_range_bars_with_end(params, aggregation, timestamp_on_close)
                 .await
             {
-                Ok(bars) => {
+                Ok((bars, available_end)) => {
+                    // The query and its exclusive cutoff use opens, but the engine bounds closes
+                    let through = available_end.map(|open| open.saturating_add(interval));
+                    let (end, params) = real_end(end_nanos, request_params, through, None);
                     log::debug!("Retrieved {} bars", bars.len());
                     let response = DataResponse::Bars(BarsResponse::new(
                         request_id,
@@ -1351,9 +1360,9 @@ impl DataClient for DatabentoDataClient {
                         bar_type,
                         bars,
                         start_nanos,
-                        end_nanos,
+                        end,
                         get_atomic_clock_realtime().get_time_ns(),
-                        request_params,
+                        params,
                     ));
 
                     send_data_response(&data_sender, response, "bars");
@@ -1817,7 +1826,7 @@ fn requested_instrument(
         .cloned()
 }
 
-/// Returns the `end` and params of a trades answer: its request's `end`, or, when a dataset's
+/// Returns the `end` and params of a historical answer: its request's `end`, or, when a dataset's
 /// data ended first (`available_end`, which Databento excludes), the instant before it, with
 /// [`PARAMS_AVAILABLE_END`] added to the request's params; and [`PARAMS_LAST_TRADE_EXCHANGE_TS`]
 /// added when a trade was decoded.
@@ -1911,6 +1920,7 @@ impl HeldLeg {
             .last_trade_exchange_ts
             .or(range.last_trade_exchange_ts);
         range.available_end = None;
+        range.unavailable_from = None;
         Ok(replayed.replay_end)
     }
 
@@ -1931,6 +1941,7 @@ impl HeldLeg {
 
         range.quotes.extend(replayed.quotes);
         range.available_end = None;
+        range.unavailable_from = None;
         Ok(replayed.replay_end)
     }
 
@@ -4509,6 +4520,86 @@ mod tests {
             panic!("expected trades, received {:?}", failed.response);
         };
         assert!(response.data.is_empty());
+    }
+
+    #[rstest]
+    #[case::quotes(false, false)]
+    #[case::bars(true, false)]
+    #[case::unavailable_quotes(false, true)]
+    #[case::unavailable_bars(true, true)]
+    #[tokio::test]
+    async fn test_private_history_reports_cutoff_in_engine_time(
+        #[case] bars: bool,
+        #[case] unavailable: bool,
+    ) {
+        let historical = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, mut receiver) = held_client(
+            &historical,
+            "127.0.0.1:0".to_string(),
+            ReplayLimits::default(),
+        );
+        let responses = if unavailable {
+            vec![api_error(
+                "data_start_after_available_end",
+                &json!({ "available_end": AVAILABLE_END }),
+            )]
+        } else {
+            let mut replies = clamped_historical();
+            if bars {
+                replies[1] = MockResponse::dbn(encode_schema_response::<dbn::OhlcvMsg>(
+                    dbn::Schema::Ohlcv1S,
+                    &[],
+                ));
+            }
+            replies
+        };
+        let server = tokio::spawn(serve_responses(historical, responses));
+        let start = Some(
+            UnixNanos::from(if unavailable { T0 + 15 * SECOND } else { T0 }).to_datetime_utc(),
+        );
+        let end = Some(UnixNanos::from(T0 + 20 * SECOND).to_datetime_utc());
+        let params = Some(leg_params(&[]));
+        if bars {
+            client
+                .request_bars(RequestBars::new(
+                    BarType::from("ESM24.GLBX-1-SECOND-LAST-EXTERNAL"),
+                    start,
+                    end,
+                    None,
+                    None,
+                    UUID4::new(),
+                    UnixNanos::from(37),
+                    params,
+                ))
+                .unwrap();
+        } else {
+            client
+                .request_quotes(RequestQuotes::new(
+                    InstrumentId::from("ESM24.GLBX"),
+                    start,
+                    end,
+                    None,
+                    None,
+                    UUID4::new(),
+                    UnixNanos::from(37),
+                    params,
+                ))
+                .unwrap();
+        }
+        let event = next_event(&mut receiver).await;
+        server.await.unwrap();
+        let DataEvent::ResponseEnvelope(envelope) = event else {
+            panic!("expected completed response, received {event:?}");
+        };
+        assert!(envelope.completed());
+        assert_eq!(envelope.failure_reason(), None);
+        let response = envelope.response().unwrap();
+        let cutoff = T0 + if bars { 11 } else { 10 } * SECOND;
+        assert_eq!(
+            response.params().unwrap().get_u64(PARAMS_AVAILABLE_END),
+            Some(cutoff)
+        );
+        assert_eq!(response.end(), Some(UnixNanos::from(cutoff - 1)));
     }
 
     /// A trades leg opens no live session when it does not hold live data, when its venue

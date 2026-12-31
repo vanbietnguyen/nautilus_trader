@@ -93,12 +93,12 @@ use nautilus_common::{
     messages::data::{
         BarsResponse, BookDeltasResponse, BookDepthResponse, CustomDataResponse, DataCommand,
         DataRequestFailed, DataResponse, DataResponseEnvelope, IdentifierCountError,
-        OptionChainReferencePriceResponse, PARAMS_IS_PARENT, QuoteRouting, QuotesResponse,
-        RequestBars, RequestCommand, RequestJoin, RequestOptionChainReferencePrice, RequestQuotes,
-        RequestTrades, SubscribeBars, SubscribeBookDeltas, SubscribeBookDepth, SubscribeCommand,
-        SubscribeOptionChain, SubscribeOptionGreeks, SubscribeQuotes, SubscribeTrades,
-        TradesResponse, UnsubscribeBars, UnsubscribeBookDeltas, UnsubscribeBookDepth,
-        UnsubscribeBookSnapshots, UnsubscribeCommand, UnsubscribeOptionChain,
+        OptionChainReferencePriceResponse, PARAMS_AVAILABLE_END, PARAMS_IS_PARENT, QuoteRouting,
+        QuotesResponse, RequestBars, RequestCommand, RequestJoin, RequestOptionChainReferencePrice,
+        RequestQuotes, RequestTrades, SubscribeBars, SubscribeBookDeltas, SubscribeBookDepth,
+        SubscribeCommand, SubscribeOptionChain, SubscribeOptionGreeks, SubscribeQuotes,
+        SubscribeTrades, TradesResponse, UnsubscribeBars, UnsubscribeBookDeltas,
+        UnsubscribeBookDepth, UnsubscribeBookSnapshots, UnsubscribeCommand, UnsubscribeOptionChain,
         UnsubscribeOptionGreeks, UnsubscribeQuotes, UnsubscribeTrades, ensure_routable_bar_types,
         ensure_routable_instrument_ids, is_parent_subscription, quote_routing,
     },
@@ -2153,7 +2153,7 @@ impl DataEngine {
     /// [`Self::response_envelope`] to report explicit source completion.
     /// A bare response cannot certify a quiet close beyond its last record.
     pub fn response(&mut self, resp: DataResponse) {
-        self.mark_bare_response(*resp.correlation_id());
+        self.restrict_bar_history(*resp.correlation_id(), None);
         self.payload_response(resp);
     }
 
@@ -2201,6 +2201,13 @@ impl DataEngine {
     fn process_response(&mut self, mut envelope: DataResponseEnvelope, catalog_writeback: bool) {
         let request = self.inflight_requests.remove(envelope.correlation_id());
         let source_completed = envelope.completed();
+        if let Some(resp) = envelope.response()
+            && resp
+                .params()
+                .is_some_and(|params| params.contains_key(PARAMS_AVAILABLE_END))
+        {
+            self.restrict_bar_history(*envelope.correlation_id(), resp.end());
+        }
 
         #[cfg(feature = "streaming")]
         if !catalog_writeback
@@ -2445,10 +2452,6 @@ impl DataEngine {
             );
         } else if !self.handle_response_payload(&resp) {
             return;
-        }
-
-        if let DataResponse::Trades(trades) = &resp {
-            self.end_request_bar_aggregation_at_real_end(trades);
         }
 
         if let DataResponse::Trades(trades) = &resp

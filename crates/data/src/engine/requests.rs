@@ -75,6 +75,11 @@ pub(super) struct RequestBarAggregation {
 }
 
 impl RequestBarAggregation {
+    pub(super) fn limit_history(&mut self, through: UnixNanos) {
+        self.end_ns = Some(self.end_ns.map_or(through, |end| end.min(through)));
+        self.covered = self.covered.map(|end| end.min(through));
+    }
+
     pub(super) const fn aggregator_request_id(&self, request_id: UUID4) -> Option<UUID4> {
         if self.update_subscriptions {
             None
