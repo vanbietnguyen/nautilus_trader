@@ -10788,7 +10788,7 @@ fn test_merged_warmup_incomplete_trade_leg_never_fabricates_quiet_close_past_gap
                     .response_envelope(DataResponseEnvelope::new(response, true, None));
             }
         } else {
-            let quotes = [t("10:00:01"), t("10:01:30")]
+            let quotes: Vec<_> = [t("10:00:01"), t("10:01:30")]
                 .into_iter()
                 .map(|ts| {
                     let (ts, bid, ask) = quote_at(ts);
