@@ -518,16 +518,15 @@ fn test_request_scoped_time_bar_aggregation_handles_trade_response(
 }
 
 #[rstest]
-#[case::complete(false, false, None, 3)]
-#[case::exhausted(true, false, None, 2)]
-#[case::bare(false, true, None, 1)]
-#[case::clamped(false, false, Some(2 * SEC - 1), 1)]
-#[case::bare_then_empty(true, true, None, 1)]
+#[case::complete(false, false, (None, 3))]
+#[case::exhausted(true, false, (None, 2))]
+#[case::bare(false, true, (None, 1))]
+#[case::clamped(false, false, (Some(2 * SEC - 1), 1))]
+#[case::bare_then_empty(true, true, (None, 1))]
 fn test_private_time_range_closes_only_through_certified_windows(
     #[case] exhausted: bool,
     #[case] bare: bool,
-    #[case] clamp: Option<u64>,
-    #[case] last: u64,
+    #[case] (clamp, last): (Option<u64>, u64),
     audusd_sim: CurrencyPair,
     stub_msgbus: Rc<RefCell<MessageBus>>,
     client_id: ClientId,
