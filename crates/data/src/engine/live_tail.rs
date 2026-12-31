@@ -681,9 +681,8 @@ impl LiveHold {
     /// Admits the answer when it reaches the held data, or returns the reason it does not:
     /// - With a trade held, its last trade's exchange time is at or after the first held trade's
     ///   `ts_event` (the history overlaps the live stream).
-    /// - With no trade held and a venue close given, it was not clamped, or its available end
-    ///   ([`PARAMS_AVAILABLE_END`], which the source excludes) is at or after the close: it then
-    ///   holds every trade before the close.
+    /// - With no trade held, the inclusive answer end and any exclusive available end
+    ///   ([`PARAMS_AVAILABLE_END`]) must cover every instant before the venue close.
     /// - In an open session whose answer ends where its legs reported their records reach
     ///   ([`PARAMS_REPLAY_END`]), a trade held is required to overlap only when it was received
     ///   (`ts_init`) at or before the answer's real end, its `end`. With none so received and
@@ -719,10 +718,15 @@ impl LiveHold {
             (None, None) if replayed && !self.held.is_empty() => {
                 return Ok(Some(self.no_trade_overlap(real_end)));
             }
-            (None, Some(close)) if !clamped || available_end.is_some_and(|end| end >= close) => {
-                return Ok(None);
+            (None, Some(close)) if clamped && available_end.is_none_or(|end| end < close) => {
+                "no trade is held and its available end is before the venue's close"
             }
-            (None, Some(_)) => "no trade is held and its available end is before the venue's close",
+            (None, Some(close))
+                if real_end.is_some_and(|end| end.as_u64().saturating_add(1) < close.as_u64()) =>
+            {
+                "no trade is held and its answer ends before the venue's close"
+            }
+            (None, Some(_)) => return Ok(None),
             (None, None) => "no trade is held and no venue close was given",
         };
 

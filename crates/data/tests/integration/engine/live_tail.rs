@@ -639,7 +639,7 @@ fn test_answer_short_of_the_first_held_trade_is_refused_and_drops_the_hold(
 }
 
 /// With no trade held (a closed session: the venue closed at 280 s, before the request), an
-/// answer is admitted when the request gave the venue's close and the answer was not clamped or
+/// answer must cover every instant before the close. If the answer was clamped,
 /// its available end `E`, which the source excludes, is at or after the close (`E` at the close
 /// holds every trade before it); the held quote follows the mark, after the bar due before it.
 /// A clamped answer whose `E` is short of the close, by 1 ns included, is refused.
@@ -647,6 +647,11 @@ fn test_answer_short_of_the_first_held_trade_is_refused_and_drops_the_hold(
 #[case::clamped_past_the_close(Some(280), Some(at(290)), None)]
 #[case::clamped_at_the_close(Some(280), Some(at(280)), None)]
 #[case::not_clamped(Some(280), None, None)]
+#[case::unclamped_request_ends_before_close(
+    Some(301),
+    None,
+    Some("no trade is held and its answer ends before the venue's close")
+)]
 #[case::clamped_one_ns_short_of_the_close(
     Some(280),
     Some(at(280) - 1),
