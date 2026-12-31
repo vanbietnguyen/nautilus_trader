@@ -942,11 +942,6 @@ impl SharedRig {
         self.engine.borrow_mut().process_data(Data::Trade(trade));
     }
 
-    fn live_quote(&self, second: u64) {
-        let quote = make_quote(self.instrument_id, "99.99", "100.01", at(second));
-        self.engine.borrow_mut().process_data(Data::Quote(quote));
-    }
-
     /// Moves the engine clock to `second` after `OPEN`, firing its timers and alerts.
     fn advance_to(&self, second: u64) {
         let events = self
@@ -974,43 +969,6 @@ impl SharedRig {
                 _ => None,
             })
             .collect()
-    }
-
-    /// Answers `request_id` as its client would through `end` (seconds after `OPEN`) with
-    /// `history`'s trades, each with its size, and its last trade's exchange time, at `now`.
-    fn answer_sized(
-        &self,
-        request_id: UUID4,
-        history: &[(&str, u64, u64)],
-        last_trade_second: u64,
-        end: u64,
-        now: u64,
-    ) {
-        self.advance_to(now);
-        let trades: Vec<TradeTick> = history
-            .iter()
-            .map(|&(id, second, size)| {
-                make_trade(self.instrument_id, "100.00", size, id, at(second))
-            })
-            .collect();
-        self.engine
-            .borrow_mut()
-            .response_envelope(DataResponseEnvelope::new(
-                DataResponse::Trades(TradesResponse::new(
-                    request_id,
-                    self.client_id,
-                    self.instrument_id,
-                    trades,
-                    Some(UnixNanos::from(OPEN + 240 * SECOND)),
-                    Some(UnixNanos::from(at(end))),
-                    UnixNanos::from(at(now)),
-                    Some(params_from_json(
-                        json!({ PARAMS_LAST_TRADE_EXCHANGE_TS: at(last_trade_second) }),
-                    )),
-                )),
-                true,
-                None,
-            ));
     }
 
     /// Answers `request_id` as its client would through `end` with `history`'s trades, each with

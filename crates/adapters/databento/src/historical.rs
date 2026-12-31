@@ -1570,14 +1570,14 @@ pub(crate) mod tests {
     }
 
     fn encode_trades_response(records: &[dbn::TradeMsg]) -> Vec<u8> {
-        encode_response(dbn::Schema::Trades, records)
+        encode_schema_response(dbn::Schema::Trades, records)
     }
 
     fn encode_mbo_response(records: &[dbn::MboMsg]) -> Vec<u8> {
-        encode_response(dbn::Schema::Mbo, records)
+        encode_schema_response(dbn::Schema::Mbo, records)
     }
 
-    pub(crate) fn encode_response<R: dbn::encode::DbnEncodable>(
+    pub(crate) fn encode_schema_response<R: DbnEncodable>(
         schema: dbn::Schema,
         records: &[R],
     ) -> Vec<u8> {
@@ -2795,7 +2795,7 @@ pub(crate) mod tests {
     ) {
         let ts_recv = 1_609_160_400_000_000_000;
         let exchange_ts = ts_recv - 3_000_000;
-        let body = || encode_response(dbn::Schema::Tbbo, &[tbbo_record(ts_recv, 1)]);
+        let body = || encode_schema_response(dbn::Schema::Tbbo, &[tbbo_record(ts_recv, 1)]);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = mock_client(&listener);
         let server = tokio::spawn(serve_responses(

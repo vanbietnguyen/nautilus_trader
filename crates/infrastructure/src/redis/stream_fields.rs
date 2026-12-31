@@ -28,15 +28,15 @@ use nautilus_common::msgbus::{BusMessage, BusMessageSource};
 use redis::{RedisWrite, ToRedisArgs};
 
 /// The field marking the payload type of a typed message.
-pub const PAYLOAD_KIND_FIELD: &str = "payload_kind";
+pub(super) const PAYLOAD_KIND_FIELD: &str = "payload_kind";
 /// The value of [`PAYLOAD_KIND_FIELD`] for a typed message.
-pub const PAYLOAD_KIND_TYPED: &str = "typed";
+pub(super) const PAYLOAD_KIND_TYPED: &str = "typed";
 /// The field carrying the trader ID of an entry's publisher.
-pub const PUBLISHER_ID_FIELD: &str = "publisher_id";
+pub(super) const PUBLISHER_ID_FIELD: &str = "publisher_id";
 /// The field carrying the instance ID of an entry's publisher.
-pub const INSTANCE_ID_FIELD: &str = "instance_id";
+pub(super) const INSTANCE_ID_FIELD: &str = "instance_id";
 /// The field carrying an entry's number.
-pub const SEQUENCE_FIELD: &str = "sequence";
+pub(super) const SEQUENCE_FIELD: &str = "sequence";
 const FIELD_COUNT_BASE: usize = 4;
 const FIELD_COUNT_TYPED: usize = 5;
 
@@ -47,7 +47,7 @@ type BusMessageField<'a> = (&'static str, &'a [u8]);
 /// As [`ToRedisArgs`] it writes every field of the entry as field and value pairs: those of
 /// [`Self::as_slice`], then the three of the message's source when it has one.
 #[derive(Debug)]
-pub struct BusMessageFields<'a> {
+pub(super) struct BusMessageFields<'a> {
     fields: [BusMessageField<'a>; FIELD_COUNT_TYPED],
     len: usize,
     source: Option<&'a BusMessageSource>,
@@ -57,7 +57,7 @@ impl<'a> BusMessageFields<'a> {
     /// Returns the fields of the message itself: four, or five for a typed message, without the
     /// fields of its source.
     #[must_use]
-    pub fn as_slice(&self) -> &[BusMessageField<'a>] {
+    pub(super) fn as_slice(&self) -> &[BusMessageField<'a>] {
         &self.fields[..self.len]
     }
 }
@@ -85,7 +85,10 @@ impl ToRedisArgs for BusMessageFields<'_> {
 
 /// Returns the fields of the stream entry of `message`, its payload encoded as `encoding`.
 #[must_use]
-pub fn bus_message_fields<'a>(message: &'a BusMessage, encoding: &'a str) -> BusMessageFields<'a> {
+pub(super) fn bus_message_fields<'a>(
+    message: &'a BusMessage,
+    encoding: &'a str,
+) -> BusMessageFields<'a> {
     let len = if message.payload_type.is_typed_message() {
         FIELD_COUNT_TYPED
     } else {

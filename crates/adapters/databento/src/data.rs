@@ -2167,7 +2167,7 @@ mod tests {
     use crate::{
         enums::{DatabentoStatisticType, DatabentoStatisticUpdateAction},
         historical::tests::{
-            MockResponse, api_error, encode_response, serve_responses, tbbo_record,
+            MockResponse, api_error, encode_schema_response, serve_responses, tbbo_record,
         },
         replay::mock_server::MockLsgServer,
     };
@@ -4133,7 +4133,7 @@ mod tests {
                 "data_end_after_available_end",
                 &json!({ "available_end": AVAILABLE_END }),
             ),
-            MockResponse::dbn(encode_response(
+            MockResponse::dbn(encode_schema_response(
                 dbn::Schema::Tbbo,
                 &[tbbo_record(T0 + SECOND, 1), tbbo_record(T0 + 5 * SECOND, 2)],
             )),

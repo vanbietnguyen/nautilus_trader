@@ -3413,6 +3413,7 @@ mod tests {
         let instance_id = UUID4::new();
         let config = MessageBusConfig {
             stream_per_topic,
+            autotrim_maxlen: Some(100_000),
             ..Default::default()
         };
         install_way_out(fake.config(), instance_id, config);
@@ -3435,6 +3436,7 @@ mod tests {
         );
         assert_eq!(sequences, expected_sequences);
         for xadd in &written {
+            assert_eq!(xadd.maxlen.as_deref(), Some("100000"));
             assert_eq!(
                 xadd.field(PUBLISHER_ID_FIELD).as_deref(),
                 Some("TESTER-007")

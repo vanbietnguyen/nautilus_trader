@@ -9392,18 +9392,13 @@ instance = ResetStrategy(config)
 
         fn on_time_event(&mut self, event: &TimeEvent) -> anyhow::Result<()> {
             if event.name == "submit" {
-                let order = self.order().market(
-                    self.instrument_id,
-                    OrderSide::Buy,
-                    Quantity::from("1.000"),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                );
+                let order = self
+                    .order()
+                    .market()
+                    .instrument_id(self.instrument_id)
+                    .order_side(OrderSide::Buy)
+                    .quantity(Quantity::from("1.000"))
+                    .call();
                 self.submit_order(order, None, None, None)?;
             }
             Ok(())
