@@ -3317,6 +3317,47 @@ fn test_queued_skipped_close_precedes_the_first_trade_after_silence(
     assert_eq!(seen, ["t1", "t2", "bar", "skip", "t3"]);
 }
 
+#[rstest]
+fn test_queued_composite_close_precedes_a_later_skipped_close(
+    audusd_sim: CurrencyPair,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let _ = stub_msgbus;
+    let instrument = audusd_sim.id;
+    let (mut engine, cache) = bar_test_engine(
+        audusd_sim,
+        client_id,
+        venue,
+        DataEngineConfig {
+            time_bars_timer_grace_ms: Some(17),
+            time_bars_build_with_no_updates: false,
+            ..DataEngineConfig::default()
+        },
+    );
+    let target =
+        BarType::from(format!("{instrument}-5-SECOND-LAST-INTERNAL@1-SECOND-INTERNAL").as_str());
+    subscribe_bars(&mut engine, target.composite(), client_id, venue);
+    subscribe_bars(&mut engine, target, client_id, venue);
+
+    // With timers undelivered, the source bar at 11 s closes both the filled 5 s interval
+    // and the empty 10 s interval in the composite.
+    let second = NANOSECONDS_IN_SECOND;
+    let seen = queued_order(
+        &mut engine,
+        cache,
+        target.standard(),
+        [
+            second / 2,
+            10 * second + second / 2,
+            11 * second + second / 2,
+        ],
+    );
+
+    assert_eq!(seen, ["t1", "t2", "t3", "bar", "skip"]);
+}
+
 /// A time bar built from ticks, closed by the first tick after its close with its timer not yet
 /// run, reaches a queued recipient before that tick. A tick stamped on the close is in the bar.
 #[rstest]

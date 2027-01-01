@@ -2391,10 +2391,13 @@ impl DataEngine {
                     if let Some(skips) = handover.upgrade() {
                         skips.borrow_mut().0.push((standard, close));
                     } else {
-                        msgbus::publish_skipped_close(
-                            switchboard::get_bars_skipped_topic(standard),
-                            &close,
-                        );
+                        let topic = switchboard::get_bars_skipped_topic(standard);
+                        // Sharing the source ordinal would let a skip overtake an earlier composite bar
+                        if bar_type.is_composite() {
+                            msgbus::publish_any(topic, &close);
+                        } else {
+                            msgbus::publish_skipped_close(topic, &close);
+                        }
                     }
                 });
             }
